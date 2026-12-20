@@ -46,6 +46,13 @@ pushes publish to `ghcr.io/<owner>/<repository>` (lowercase) using the workflow
 token with package write access. Each push gets a `sha-<full-commit>` tag.
 Main also updates `latest` and version tags retain their names.
 
+Push a version tag such as `v0.1.0` to create a GitHub Release. The binary
+workflow calls the container workflow for that tag and waits for both the
+archive and the tested GHCR image. It verifies the checksum, attaches the
+archive and checksum to the release, and adds the image link and pull command
+to GitHub's generated notes. Tags containing a hyphen, such as `v0.1.0-rc.1`,
+produce prereleases. Manual runs and branch pushes do not create releases.
+
 Build and run the headless daemon locally with Docker BuildKit:
 
 ```bash

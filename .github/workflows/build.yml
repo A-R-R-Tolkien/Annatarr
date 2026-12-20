@@ -27,3 +27,44 @@ jobs:
           name: annatarr-linux-amd64
           path: annatarr-linux-amd64.tar.gz*
           if-no-files-found: error
+
+  image:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/container.yml
+
+  release:
+    needs: [linux, image]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: annatarr-linux-amd64
+      - name: Verify archive and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OWNER_TYPE: ${{ github.event.repository.owner.type }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          sha256sum --check annatarr-linux-amd64.tar.gz.sha256
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:$GITHUB_REF_NAME"
+          scope=users
+          if [[ "$OWNER_TYPE" == Organization ]]; then
+            scope=orgs
+          fi
+          package="${GITHUB_REPOSITORY##*/}"
+          packages="$GITHUB_SERVER_URL/$scope/$GITHUB_REPOSITORY_OWNER/packages/container/${package,,}?tag=$GITHUB_REF_NAME"
+          printf '[Container image](%s)\n\n```sh\ndocker pull %s\n```\n\n' \
+            "$packages" "$image" > notes.md
+          flags=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            flags+=(--prerelease)
+          fi
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
+            --notes-file notes.md --title "$GITHUB_REF_NAME" "${flags[@]}" \
+            annatarr-linux-amd64.tar.gz annatarr-linux-amd64.tar.gz.sha256
