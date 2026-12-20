@@ -1,0 +1,55 @@
+[package]
+name = "annatarr-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Headless media monitoring core: config, DB, scheduler, policy, safe HTTP, WASM plugin runtime, clients, and local API"
+
+[features]
+default = ["fs-watch", "qbittorrent", "sabnzbd", "torznab"]
+fs-watch = ["dep:notify"]
+qbittorrent = []
+sabnzbd = []
+torznab = ["dep:quick-xml"]
+api-http = ["dep:axum", "dep:tower"]
+
+[dependencies]
+tempfile = "3"
+anyhow.workspace = true
+async-trait.workspace = true
+axum = { workspace = true, optional = true }
+bytes.workspace = true
+chrono.workspace = true
+constant_time_eq.workspace = true
+feed-rs.workspace = true
+hex.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+notify = { workspace = true, optional = true }
+quick-xml = { workspace = true, optional = true, features = ["serialize"] }
+rand.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sha1 = "0.10"
+data-encoding = "2"
+sqlx.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tower = { workspace = true, optional = true }
+tracing.workspace = true
+url.workspace = true
+wasmtime.workspace = true
+wasmtime-wasi.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+tower = { workspace = true, features = ["util"] }
+
+[build-dependencies]
+cc = "1"
+pkg-config = "0.3"

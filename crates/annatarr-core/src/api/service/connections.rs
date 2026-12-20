@@ -1,0 +1,470 @@
+//! Connections maintained by the daemon independently of read-only Pkl/TOML settings.
+use super::*;
+use crate::config::IndexerConfig;
+use std::{fs, io::Write, os::unix::fs::PermissionsExt};
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Spec {
+    pub name: String,
+    pub kind: String,
+    pub url: String,
+    pub category: String,
+    pub enabled: bool,
+    pub priority: u8,
+    pub interval: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+pub enum Request {
+    List,
+    Test {
+        spec: Spec,
+        key: String,
+        editing: bool,
+    },
+    Save {
+        spec: Spec,
+        key: String,
+        editing: bool,
+    },
+    Remove {
+        name: String,
+    },
+}
+
+#[derive(Serialize, Deserialize, Default)]
+pub struct Reply {
+    pub managed: Vec<Spec>,
+    pub external: Vec<(String, String)>,
+    pub message: String,
+    pub categories: Vec<(String, String)>,
+    pub success: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Saved {
+    spec: Spec,
+    key: String,
+}
+
+impl Spec {
+    fn sab(&self) -> bool {
+        self.kind == "sabnzbd"
+    }
+    fn validate(&self) -> Result<()> {
+        anyhow::ensure!(
+            matches!(self.kind.as_str(), "torznab" | "newznab" | "sabnzbd"),
+            "Unknown protocol"
+        );
+        anyhow::ensure!(
+            !self.name.trim().is_empty()
+                && self.name.len() <= 100
+                && !self.name.contains(char::is_control),
+            "Invalid name"
+        );
+        let url = url::Url::parse(&self.url)?;
+        anyhow::ensure!(
+            self.url.len() <= 2048
+                && url.host_str().is_some()
+                && (url.scheme() == "https" || (self.sab() && url.scheme() == "http"))
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.fragment().is_none()
+                && url.query().is_none(),
+            "Invalid endpoint"
+        );
+        anyhow::ensure!(
+            (1..=86400).contains(&self.interval)
+                && self.priority > 0
+                && self.category.len() <= 128
+                && !self.category.contains(char::is_control),
+            "Invalid options"
+        );
+        if self.sab() {
+            anyhow::ensure!(self.name == "SABnzbd", "Invalid client name");
+        } else {
+            anyhow::ensure!(
+                self.name != "SABnzbd"
+                    && (self.category.is_empty()
+                        || self.category.split(',').all(|s| s.parse::<u32>().is_ok())),
+                "Invalid indexer"
+            );
+        }
+        Ok(())
+    }
+}
+
+impl Saved {
+    fn secret(&self) -> Option<SecretString> {
+        (!self.key.is_empty()).then(|| SecretString::new(&self.key))
+    }
+    #[cfg(feature = "sabnzbd")]
+    fn client(&self) -> Result<Arc<crate::clients::sabnzbd::SabnzbdClient>> {
+        Ok(Arc::new(
+            crate::clients::sabnzbd::SabnzbdClient::new(
+                self.spec.url.clone(),
+                self.secret().context("Missing API key")?,
+            )?
+            .with_category(Some(self.spec.category.clone())),
+        ))
+    }
+}
+
+impl ApiService {
+    fn connection_path(&self) -> PathBuf {
+        self.config.app.data_dir.join("connections.secret")
+    }
+
+    pub(crate) fn load_connections(&self) -> Result<()> {
+        let path = self.connection_path();
+        let meta = match path.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            other => other?,
+        };
+        anyhow::ensure!(
+            meta.is_file() && meta.permissions().mode() & 0o077 == 0 && meta.len() <= 2_000_000,
+            "Invalid connections.secret file or permissions"
+        );
+        let entries: Vec<Saved> = serde_json::from_slice(&fs::read(path)?)
+            .map_err(|_| anyhow::anyhow!("Invalid connections.secret"))?;
+        for e in &entries {
+            e.spec.validate()?;
+        }
+        self.activate(entries, false)
+    }
+
+    fn external_sab(&self) -> bool {
+        self.config
+            .clients
+            .sabnzbd
+            .as_ref()
+            .is_some_and(|c| c.enabled)
+    }
+    fn reserved(&self, name: &str) -> bool {
+        self.config.indexers.iter().any(|i| i.name == name)
+            || self.config.feeds.iter().any(|f| f.name == name)
+            || (name == "SABnzbd" && self.external_sab())
+    }
+    fn activate(&self, entries: Vec<Saved>, persist: bool) -> Result<()> {
+        #[cfg(feature = "sabnzbd")]
+        let client = entries
+            .iter()
+            .find(|e| e.spec.sab() && e.spec.enabled && !self.external_sab())
+            .map(Saved::client)
+            .transpose()?;
+        if persist {
+            let dir = &self.config.app.data_dir;
+            fs::create_dir_all(dir)?;
+            let mut file = tempfile::NamedTempFile::new_in(dir)?;
+            file.as_file()
+                .set_permissions(fs::Permissions::from_mode(0o600))?;
+            let bytes = serde_json::to_vec(&entries)?;
+            anyhow::ensure!(bytes.len() <= 2_000_000, "Too many connections");
+            file.write_all(&bytes)?;
+            file.as_file().sync_all()?;
+            file.persist(self.connection_path())?;
+        }
+        for entry in &entries {
+            if let Some(key) = entry.secret() {
+                self.fetcher.register_secret(&key);
+            }
+        }
+        #[cfg(feature = "sabnzbd")]
+        self.grabber.set_managed_sab(client);
+        *self.connections.lock().unwrap() = entries;
+        self.search_cache.lock().unwrap().clear();
+        Ok(())
+    }
+
+    pub(crate) fn readers(&self) -> Vec<Arc<dyn ClientReader>> {
+        let mut readers = self.client_readers.clone();
+        if let Some(reader) = self.grabber.managed_reader() {
+            readers.push(reader);
+        }
+        readers
+    }
+
+    pub(crate) fn managed_schedule(&self) -> Vec<Spec> {
+        self.connections
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.spec.enabled && !self.reserved(&e.spec.name))
+            .map(|e| e.spec.clone())
+            .collect()
+    }
+
+    pub(super) fn indexer_sources(&self) -> Vec<(IndexerConfig, Option<SecretString>)> {
+        let mut entries: Vec<_> = self
+            .config
+            .indexers
+            .iter()
+            .map(|i| (i.clone(), self.indexer_keys.get(&i.name).cloned()))
+            .collect();
+        for entry in self.connections.lock().unwrap().iter() {
+            let s = &entry.spec;
+            if s.sab() || !s.enabled || self.reserved(&s.name) {
+                continue;
+            }
+            let mut url = url::Url::parse(&s.url).expect("validated connection");
+            if !s.category.is_empty() {
+                url.query_pairs_mut().append_pair("cat", &s.category);
+            }
+            entries.push((
+                IndexerConfig {
+                    name: s.name.clone(),
+                    kind: s.kind.clone(),
+                    url: url.to_string(),
+                    poll_interval_secs: s.interval.into(),
+                    plugins: vec![],
+                    api_key: None,
+                    api_key_file: None,
+                    api_key_env: None,
+                },
+                entry.secret(),
+            ));
+        }
+        entries
+    }
+
+    pub async fn connections(&self, request: Request) -> Reply {
+        let _lock = self.settings_lock.lock().await;
+        let mut entries = self.connections.lock().unwrap().clone();
+        let fail = |message: &str| Reply {
+            message: message.into(),
+            ..Default::default()
+        };
+        let mut reply = Reply {
+            success: true,
+            ..Default::default()
+        };
+        let save = matches!(request, Request::Save { .. });
+        match request {
+            Request::List => {
+                reply.managed = entries.into_iter().map(|e| e.spec).collect();
+                reply.external = self
+                    .config
+                    .indexers
+                    .iter()
+                    .map(|i| (i.name.clone(), i.kind.clone()))
+                    .collect();
+                for c in &self.client_readers {
+                    reply
+                        .external
+                        .push((c.client_type().into(), c.client_type().into()));
+                }
+                return reply;
+            }
+            Request::Remove { name } => {
+                if !entries.iter().any(|e| e.spec.name == name) {
+                    return fail("Connection no longer exists.");
+                }
+                entries.retain(|e| e.spec.name != name);
+                reply.message = "Connection removed.".into();
+            }
+            Request::Test { spec, key, editing } | Request::Save { spec, key, editing } => {
+                if spec.validate().is_err() {
+                    return fail(
+                        "Check the name, category and interval. Use a base URL without credentials or query parameters. Indexers require HTTPS.",
+                    );
+                }
+                if self.reserved(&spec.name) {
+                    return fail(
+                        "This name is managed in the configuration file. Edit that file or choose another name.",
+                    );
+                }
+                let previous = entries.iter().find(|e| e.spec.name == spec.name);
+                if editing != previous.is_some() {
+                    return fail("Connection already exists or was removed. Reload settings.");
+                }
+                let mut key = key.trim().to_owned();
+                if key.is_empty()
+                    && let Some(old) = previous
+                {
+                    if (old.spec.url != spec.url || old.spec.kind != spec.kind)
+                        && !old.key.is_empty()
+                    {
+                        return fail("Re-enter the key when changing the endpoint or protocol.");
+                    }
+                    key.clone_from(&old.key);
+                }
+                if (spec.sab() && key.is_empty())
+                    || key.len() > 4096
+                    || key.contains(char::is_whitespace)
+                {
+                    return fail("Enter a valid API key.");
+                }
+                let entry = Saved { spec, key };
+                if !save || entry.spec.enabled {
+                    if let Err(message) = self.test_connection(&entry, &mut reply).await {
+                        return fail(message);
+                    }
+                }
+                if !save {
+                    reply.message = "Connection verified. No changes saved.".into();
+                    return reply;
+                }
+                entries.retain(|e| e.spec.name != entry.spec.name);
+                entries.push(entry);
+                entries.sort_by_key(|e| e.spec.priority);
+                reply.message = "Connection saved.".into();
+            }
+        }
+        if self.activate(entries, true).is_err() {
+            return fail("Could not save the connection. Check data directory permissions.");
+        }
+        reply
+    }
+
+    async fn test_connection(
+        &self,
+        entry: &Saved,
+        _reply: &mut Reply,
+    ) -> std::result::Result<(), &'static str> {
+        if entry.spec.sab() {
+            #[cfg(feature = "sabnzbd")]
+            {
+                let client = entry.client().map_err(|_| "Cannot initialize SABnzbd.")?;
+                client.queue().await.map_err(
+                    |_| "Cannot read the SABnzbd queue. Check the base URL and full API key.",
+                )?;
+                return Ok(());
+            }
+            #[cfg(not(feature = "sabnzbd"))]
+            return Err("SABnzbd support is disabled in this daemon.");
+        }
+        #[cfg(feature = "torznab")]
+        {
+            use crate::feeds::torznab::*;
+            let key = entry.secret();
+            if let Some(k) = &key {
+                self.fetcher.register_secret(k);
+            }
+            let s = &entry.spec;
+            let error =
+                "Could not verify indexer capabilities. Check the HTTPS API endpoint and key.";
+            let url = build_torznab_url(&s.url, "caps", key.as_ref()).map_err(|_| error)?;
+            let xml = self
+                .fetcher
+                .fetch_feed(&s.name, &url)
+                .await
+                .map_err(|_| error)?;
+            let caps = parse_torznab_caps(&xml).map_err(|_| error)?;
+            if !caps.search_available {
+                return Err(error);
+            }
+            _reply.categories = caps
+                .categories
+                .into_iter()
+                .take(150)
+                .map(|c| (c.id, c.name))
+                .collect();
+            let url = build_torznab_url(&s.url, "search", key.as_ref()).map_err(|_| error)?;
+            let xml = self
+                .fetcher
+                .fetch_feed(&s.name, &format!("{url}&limit=1"))
+                .await
+                .map_err(|_| error)?;
+            if !xml.windows(4).any(|v| v == b"<rss")
+                || crate::feeds::parse_feed_bytes(&s.name, &xml).is_err()
+            {
+                return Err("Indexer rejected the search. Check the API key and account limits.");
+            }
+            Ok(())
+        }
+        #[cfg(not(feature = "torznab"))]
+        Err("Indexer support is disabled in this daemon.")
+    }
+}
+
+#[cfg(all(test, feature = "sabnzbd"))]
+#[tokio::test]
+async fn connection_sab_lifecycle() -> Result<()> {
+    use crate::daemon::AppContext;
+    use axum::{Json, Router, extract::Query, routing::get};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/sab", listener.local_addr()?);
+    let server = Router::new().route(
+        "/sab/api",
+        get(|Query(query): Query<BTreeMap<String, String>>| async move {
+            Json(
+                if query["apikey"] == "test-private-key" && query["mode"] == "queue" {
+                    serde_json::json!({"queue":{"slots":[]}})
+                } else {
+                    serde_json::json!({"error":"Bad key"})
+                },
+            )
+        }),
+    );
+    let task = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+    let dir = tempfile::tempdir()?;
+    let mut cfg = Config::default();
+    cfg.app.data_dir = dir.path().to_owned();
+    let ctx = AppContext::initialize(cfg.clone()).await?;
+    let mut spec = Spec {
+        name: "SABnzbd".into(),
+        kind: "sabnzbd".into(),
+        url,
+        category: "movies".into(),
+        priority: 10,
+        interval: 30,
+        enabled: true,
+    };
+    let save = |spec: &Spec, key: &str, editing| Request::Save {
+        spec: spec.clone(),
+        key: key.into(),
+        editing,
+    };
+    assert!(
+        !ctx.api
+            .connections(save(&spec, "wrong", false))
+            .await
+            .success
+    );
+    assert!(
+        ctx.api
+            .connections(Request::Test {
+                spec: spec.clone(),
+                key: "test-private-key".into(),
+                editing: false
+            })
+            .await
+            .success
+    );
+    assert!(!ctx.api.connection_path().exists());
+    assert!(
+        ctx.api
+            .connections(save(&spec, "test-private-key", false))
+            .await
+            .success
+    );
+    assert_eq!(
+        ctx.api.connection_path().metadata()?.permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(ctx.api.readers().len(), 1);
+    assert!(
+        matches!(ctx.api.search(search::Request::Options).await?,search::Reply::Options{clients,..} if clients==["sabnzbd"])
+    );
+    let reply = ctx.api.connections(Request::List).await;
+    assert!(!serde_json::to_string(&reply)?.contains("test-private-key"));
+    assert!(!ctx.api.connections(save(&spec, "bad", true)).await.success);
+    let mut changed = spec.clone();
+    changed.url.push_str("/new");
+    assert!(!ctx.api.connections(save(&changed, "", true)).await.success);
+    drop(ctx);
+    let ctx = AppContext::initialize(cfg).await?;
+    assert!(ctx.api.readers()[0].queue().await?.is_empty());
+    spec.enabled = false;
+    assert!(ctx.api.connections(save(&spec, "", true)).await.success);
+    assert!(ctx.api.readers().is_empty());
+    assert!(
+        ctx.api
+            .connections(Request::Remove { name: spec.name })
+            .await
+            .success
+    );
+    assert!(ctx.api.connections(Request::List).await.managed.is_empty());
+    task.abort();
+    Ok(())
+}

@@ -1,0 +1,336 @@
+//! Host-agnostic release evaluation and grab pipeline.
+//!
+//! Coordinates matching, file comparison, multi-plugin precedence, host-owned
+//! deduplication/cap policy, candidate recording, and dispatch to [`Grabber`].
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+
+use crate::clients::ClientReader;
+use crate::db::{Database, ReleaseRow};
+use crate::feeds::release_row_to_entry;
+use crate::grab::{GrabOutcome, Grabber};
+use crate::plugin::{
+    FileInfo, MatchDecision, MediaItem, ParsedRelease, PluginRuntime, Verdict, VerdictAction,
+    json_value_to_properties,
+};
+
+/// Summary statistics from running one pipeline pass.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PipelineSummary {
+    /// Releases inspected in this cycle.
+    pub releases_processed: usize,
+    /// Candidate rows written.
+    pub candidates_recorded: usize,
+    /// Live grabs sent to clients.
+    pub grabs_dispatched: usize,
+    /// Dry-run would-grabs logged.
+    pub would_grabs: usize,
+    /// Releases skipped by policy or plugin verdict.
+    pub skipped: usize,
+}
+
+struct PluginEval {
+    plugin_name: String,
+    media_id: Option<i64>,
+    verdict: Verdict,
+    parsed: ParsedRelease,
+}
+
+/// Evaluates newly ingested releases against bound plugins and dispatches grabs.
+pub struct Pipeline {
+    db: Database,
+    runtime: Arc<dyn PluginRuntime>,
+    grabber: Arc<Grabber>,
+    max_grabs_per_cycle: usize,
+}
+
+impl Pipeline {
+    /// Creates a new host-agnostic [`Pipeline`].
+    pub fn new(
+        db: Database,
+        runtime: Arc<dyn PluginRuntime>,
+        grabber: Arc<Grabber>,
+        max_grabs_per_cycle: usize,
+    ) -> Self {
+        Self {
+            db,
+            runtime,
+            grabber,
+            max_grabs_per_cycle,
+        }
+    }
+
+    /// Processes a batch of releases against bound plugins (or all enabled plugins).
+    pub async fn process_releases(
+        &self,
+        releases: &[ReleaseRow],
+        bound_plugins: Option<&[String]>,
+        client_readers: &[Arc<dyn ClientReader>],
+    ) -> Result<PipelineSummary> {
+        let mut summary = PipelineSummary::default();
+        if releases.is_empty() {
+            return Ok(summary);
+        }
+
+        let all_loaded = self.runtime.list_loaded();
+        let active_plugins: Vec<_> = match bound_plugins {
+            Some(filter) if !filter.is_empty() => all_loaded
+                .into_iter()
+                .filter(|p| filter.iter().any(|name| name == &p.name))
+                .collect(),
+            _ => all_loaded,
+        };
+
+        if active_plugins.is_empty() {
+            return Ok(summary);
+        }
+
+        // Snapshot client queue & history once per cycle via ClientReader only.
+        let mut client_titles = BTreeSet::new();
+        for reader in client_readers {
+            if let Ok(q) = reader.queue().await {
+                for item in q {
+                    client_titles.insert(normalize_key(&item.title));
+                }
+            }
+            if let Ok(h) = reader.history().await {
+                for item in h {
+                    client_titles.insert(normalize_key(&item.title));
+                }
+            }
+        }
+
+        let mut grabs_this_cycle = 0usize;
+
+        for release_row in releases {
+            summary.releases_processed += 1;
+            let entry = release_row_to_entry(release_row);
+            let mut evals: Vec<PluginEval> = Vec::new();
+
+            for plugin in &active_plugins {
+                let monitored_rows = self
+                    .db
+                    .list_monitored_by_media_type(&plugin.schema.media_type)
+                    .await?;
+
+                let mut library = Vec::with_capacity(monitored_rows.len());
+                for row in monitored_rows
+                    .iter()
+                    .filter(|row| row.plugin_name == plugin.name)
+                {
+                    let props_val: serde_json::Value = serde_json::from_str(&row.properties_json)
+                        .unwrap_or_else(|_| serde_json::json!({}));
+                    let properties = json_value_to_properties(&plugin.schema, &props_val)?;
+                    library.push(MediaItem {
+                        id: row.id as u64,
+                        title: row.title.clone(),
+                        monitored: row.monitored != 0,
+                        properties,
+                    });
+                }
+
+                let match_res = match self
+                    .runtime
+                    .match_release(&plugin.name, &entry, &library)
+                    .await
+                {
+                    Ok(m) => m,
+                    Err(err) => {
+                        tracing::warn!(
+                            plugin = %plugin.name,
+                            release_id = release_row.id,
+                            error = %err,
+                            "plugin match_release failed"
+                        );
+                        continue;
+                    }
+                };
+
+                if match_res.decision == MatchDecision::Matched
+                    && let Some(item_id) = match_res.matched_item
+                {
+                    let Some(item) = library.iter().find(|m| m.id == item_id) else {
+                        continue;
+                    };
+                    let properties =
+                        crate::plugin::properties_to_json_value(&match_res.parsed.properties);
+                    let path = plugin.schema.entity_path(&properties);
+                    let (entity, monitored) = self.db.resolve_entity(item_id as i64, &path).await?;
+                    if !monitored {
+                        evals.push(PluginEval {
+                            plugin_name: plugin.name.clone(),
+                            media_id: Some(item_id as i64),
+                            verdict: Verdict {
+                                action: VerdictAction::Skip,
+                                reason: "Entity or ancestor is unmonitored".into(),
+                            },
+                            parsed: match_res.parsed,
+                        });
+                        continue;
+                    }
+                    let existing_rows = self.db.evaluation_files(&plugin.name, entity).await?;
+                    let existing: Vec<FileInfo> = existing_rows
+                        .into_iter()
+                        .map(|f| FileInfo {
+                            path: f.file_path,
+                            size_bytes: f.size_bytes as u64,
+                            quality: f.quality,
+                        })
+                        .collect();
+
+                    let verdict = match self
+                        .runtime
+                        .evaluate(&plugin.name, &entry, &match_res.parsed, item, &existing)
+                        .await
+                    {
+                        Ok(v) => v,
+                        Err(err) => {
+                            tracing::warn!(
+                                plugin = %plugin.name,
+                                release_id = release_row.id,
+                                error = %err,
+                                "plugin evaluate failed"
+                            );
+                            continue;
+                        }
+                    };
+
+                    evals.push(PluginEval {
+                        plugin_name: plugin.name.clone(),
+                        media_id: Some(item_id as i64),
+                        verdict,
+                        parsed: match_res.parsed,
+                    });
+                } else {
+                    evals.push(PluginEval {
+                        plugin_name: plugin.name.clone(),
+                        media_id: None,
+                        verdict: Verdict {
+                            action: VerdictAction::Skip,
+                            reason: match_res.reason,
+                        },
+                        parsed: match_res.parsed,
+                    });
+                }
+            }
+
+            if evals.is_empty() {
+                continue;
+            }
+
+            // Pick highest-priority action across plugins; ties broken by config order (`<` keeps earlier index).
+            let mut winner_idx = 0usize;
+            for (idx, eval) in evals.iter().enumerate().skip(1) {
+                if eval.verdict.action.priority() > evals[winner_idx].verdict.action.priority() {
+                    winner_idx = idx;
+                }
+            }
+
+            let winner_name = evals[winner_idx].plugin_name.clone();
+            for (idx, eval) in evals.iter().enumerate() {
+                let parsed_json =
+                    serde_json::to_string(&eval.parsed).unwrap_or_else(|_| "{}".to_owned());
+
+                let (recorded_action, recorded_reason) =
+                    if idx != winner_idx && eval.verdict.action != VerdictAction::Skip {
+                        (
+                            VerdictAction::Skip,
+                            format!("superseded by higher-priority match from '{winner_name}'"),
+                        )
+                    } else {
+                        (eval.verdict.action, eval.verdict.reason.clone())
+                    };
+
+                self.db
+                    .upsert_candidate(
+                        release_row.id,
+                        eval.media_id,
+                        &eval.plugin_name,
+                        recorded_action.as_str(),
+                        Some(&recorded_reason),
+                        &parsed_json,
+                    )
+                    .await?;
+                summary.candidates_recorded += 1;
+            }
+
+            let winner = &evals[winner_idx];
+            if !matches!(
+                winner.verdict.action,
+                VerdictAction::Grab | VerdictAction::Upgrade
+            ) {
+                summary.skipped += 1;
+                continue;
+            }
+
+            let Some(media_id) = winner.media_id else {
+                summary.skipped += 1;
+                continue;
+            };
+
+            // Host-owned policy checks before dispatching to Grabber.
+            let Some(item_row) = self.db.get_media_item(media_id).await? else {
+                summary.skipped += 1;
+                continue;
+            };
+            if item_row.monitored == 0 {
+                summary.skipped += 1;
+                continue;
+            }
+            if self.db.grab_exists(release_row.id, media_id).await? {
+                summary.skipped += 1;
+                continue;
+            }
+            if client_titles.contains(&normalize_key(&release_row.title)) {
+                tracing::info!(
+                    release_id = release_row.id,
+                    title = %release_row.title,
+                    "skipping grab: release already present in download client queue/history"
+                );
+                summary.skipped += 1;
+                continue;
+            }
+            if grabs_this_cycle >= self.max_grabs_per_cycle {
+                tracing::warn!(
+                    cap = self.max_grabs_per_cycle,
+                    release_id = release_row.id,
+                    "skipping grab: per-cycle grab cap reached"
+                );
+                summary.skipped += 1;
+                continue;
+            }
+
+            match self
+                .grabber
+                .dispatch_grab(release_row, media_id, winner.verdict.action)
+                .await?
+            {
+                GrabOutcome::DryRunWouldGrab => {
+                    summary.would_grabs += 1;
+                }
+                GrabOutcome::AlreadyGrabbed => {
+                    summary.skipped += 1;
+                }
+                GrabOutcome::Grabbed { .. } => {
+                    grabs_this_cycle += 1;
+                    summary.grabs_dispatched += 1;
+                    client_titles.insert(normalize_key(&release_row.title));
+                }
+            }
+        }
+
+        Ok(summary)
+    }
+}
+
+fn normalize_key(title: &str) -> String {
+    title
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}

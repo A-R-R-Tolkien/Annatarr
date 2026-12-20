@@ -1,0 +1,11 @@
+[package]
+name = "annatarr-plugin-sdk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-host-dependency SDK and test harness for annatarr WASM plugins"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+wit-bindgen.workspace = true

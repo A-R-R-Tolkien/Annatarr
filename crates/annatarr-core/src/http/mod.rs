@@ -1,0 +1,1828 @@
+//! Safe outbound HTTP fetcher — the single IO choke point for all external requests.
+//!
+//! No other module in `annatarr-core` uses `reqwest` directly. All feed polls,
+//! `.torrent`/`.nzb` payload downloads, sans-IO plugin enrichment requests, and
+//! local download-client HTTP calls go through this module.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use async_trait::async_trait;
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue, LOCATION};
+use reqwest::redirect::Policy;
+use tokio::sync::Mutex as AsyncMutex;
+use url::{Host, Url};
+
+use crate::db::Database;
+use crate::plugin::{CredentialAttachment, EffectivePolicy, FetchError, HttpRequest, HttpResponse};
+use crate::secrets::{Redactor, SecretString};
+
+const MAX_REDIRECTS: usize = 5;
+const DEFAULT_FEED_MAX_BYTES: usize = 5 * 1024 * 1024;
+const DEFAULT_PAYLOAD_MAX_BYTES: usize = 10 * 1024 * 1024;
+const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(300);
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Result of fetching or passing through a release download link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GrabPayload {
+    /// Magnet URI passed straight through to a torrent client.
+    Magnet(String),
+    /// Verified `.torrent` bencoded payload bytes.
+    Torrent {
+        /// Original redacted filename/label.
+        filename: String,
+        /// Raw `.torrent` file bytes.
+        bytes: Vec<u8>,
+    },
+    /// Verified `.nzb` XML payload bytes.
+    Nzb {
+        /// Original redacted filename/label.
+        filename: String,
+        /// Raw `.nzb` XML bytes.
+        bytes: Vec<u8>,
+    },
+}
+
+/// Internal DNS resolution hook (overridden only in unit tests).
+#[async_trait]
+trait DnsResolver: Send + Sync {
+    async fn resolve(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>>;
+}
+
+struct SystemDnsResolver;
+
+#[async_trait]
+impl DnsResolver for SystemDnsResolver {
+    async fn resolve(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>> {
+        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+            .await
+            .with_context(|| format!("DNS lookup failed for '{host}:{port}'"))?
+            .collect();
+        Ok(addrs)
+    }
+}
+
+/// Raw HTTP wire response before size/policy processing.
+struct RawHttpResponse {
+    status: u16,
+    location: Option<String>,
+    content_length: Option<u64>,
+    body: Vec<u8>,
+}
+
+/// Internal HTTP transport hook (overridden only in unit tests).
+#[async_trait]
+trait HttpTransport: Send + Sync {
+    async fn get_pinned(
+        &self,
+        url: &Url,
+        pinned_addrs: &[SocketAddr],
+        headers: &HeaderMap,
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> std::result::Result<RawHttpResponse, FetchError>;
+}
+
+struct ReqwestTransport;
+
+#[async_trait]
+impl HttpTransport for ReqwestTransport {
+    async fn get_pinned(
+        &self,
+        url: &Url,
+        pinned_addrs: &[SocketAddr],
+        headers: &HeaderMap,
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> std::result::Result<RawHttpResponse, FetchError> {
+        let host = url.host_str().ok_or(FetchError::Blocked)?;
+        let client = reqwest::Client::builder()
+            .redirect(Policy::none())
+            .timeout(timeout)
+            .resolve_to_addrs(host, pinned_addrs)
+            .build()
+            .map_err(|_| FetchError::Network)?;
+
+        let mut resp = client
+            .get(url.as_str())
+            .headers(headers.clone())
+            .send()
+            .await
+            .map_err(|err| {
+                if err.is_timeout() {
+                    FetchError::Timeout
+                } else {
+                    FetchError::Network
+                }
+            })?;
+
+        let status = resp.status().as_u16();
+        let location = resp
+            .headers()
+            .get(LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_owned());
+        let content_length = resp.content_length();
+        if let Some(len) = content_length
+            && len as usize > max_bytes
+        {
+            return Err(FetchError::TooLarge);
+        }
+
+        let mut body = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|err| {
+            if err.is_timeout() {
+                FetchError::Timeout
+            } else {
+                FetchError::Network
+            }
+        })? {
+            if body.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(FetchError::TooLarge);
+            }
+            body.extend_from_slice(&chunk);
+        }
+
+        Ok(RawHttpResponse {
+            status,
+            location,
+            content_length,
+            body,
+        })
+    }
+}
+
+#[derive(Clone)]
+struct CachedEntry {
+    status: u16,
+    body: Vec<u8>,
+    expires_at: Instant,
+}
+
+struct TokenBucket {
+    tokens: f64,
+    capacity: f64,
+    refill_per_sec: f64,
+    last_refill: Instant,
+}
+
+impl TokenBucket {
+    fn new(capacity: f64, refill_per_sec: f64) -> Self {
+        Self {
+            tokens: capacity,
+            capacity,
+            refill_per_sec,
+            last_refill: Instant::now(),
+        }
+    }
+
+    fn take_or_wait(&mut self) -> Duration {
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.last_refill).as_secs_f64();
+        self.tokens = (self.tokens + elapsed * self.refill_per_sec).min(self.capacity);
+        self.last_refill = now;
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            Duration::ZERO
+        } else {
+            let needed = (1.0 - self.tokens) / self.refill_per_sec;
+            self.tokens = 0.0;
+            Duration::from_secs_f64(needed)
+        }
+    }
+}
+
+/// Safe HTTP fetcher enforcing SSRF guards, allowlists, rate limits, caching,
+/// credential attachment/redaction, and SQLite audit logging.
+pub struct SafeHttpFetcher {
+    db: Database,
+    redactor: Arc<Mutex<Redactor>>,
+    resolver: Arc<dyn DnsResolver>,
+    transport: Arc<dyn HttpTransport>,
+    cache: AsyncMutex<HashMap<(String, Option<String>), CachedEntry>>,
+    buckets: AsyncMutex<HashMap<String, TokenBucket>>,
+    cache_ttl: Duration,
+    request_timeout: Duration,
+    retry_base_delay: Duration,
+}
+
+impl SafeHttpFetcher {
+    /// Creates a production [`SafeHttpFetcher`] backed by system DNS and pinned `reqwest`.
+    pub fn new(db: Database, redactor: Redactor) -> Self {
+        Self {
+            db,
+            redactor: Arc::new(Mutex::new(redactor)),
+            resolver: Arc::new(SystemDnsResolver),
+            transport: Arc::new(ReqwestTransport),
+            cache: AsyncMutex::new(HashMap::new()),
+            buckets: AsyncMutex::new(HashMap::new()),
+            cache_ttl: DEFAULT_CACHE_TTL,
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            retry_base_delay: Duration::from_millis(150),
+        }
+    }
+
+    /// Registers an additional secret in the fetcher's log/audit redactor.
+    pub fn register_secret(&self, secret: &SecretString) {
+        if let Ok(mut guard) = self.redactor.lock() {
+            guard.register(secret);
+        }
+    }
+
+    /// Redacts sensitive query params and registered secrets from a URL string.
+    pub fn redact_url(&self, url: &str) -> String {
+        self.redactor
+            .lock()
+            .map(|r| r.redact_url(url))
+            .unwrap_or_else(|_| url.to_owned())
+    }
+
+    /// Executes a batch of plugin enrichment requests under `policy`.
+    pub async fn execute_all(
+        &self,
+        policy: &EffectivePolicy,
+        requests: Vec<HttpRequest>,
+    ) -> Vec<HttpResponse> {
+        let mut out = Vec::with_capacity(requests.len());
+        for req in requests.into_iter().take(policy.max_requests_per_step) {
+            let resp = self.execute_plugin_request(policy, req, true).await;
+            out.push(resp);
+        }
+        out
+    }
+
+    /// Fetches an external HTTPS RSS/Atom/Torznab feed body safely.
+    pub async fn fetch_feed(&self, source_name: &str, raw_url: &str) -> Result<Vec<u8>> {
+        let url = Url::parse(raw_url).with_context(|| format!("invalid feed URL '{raw_url}'"))?;
+        let resp = self
+            .execute_checked_get(
+                source_name,
+                url,
+                None,
+                HeaderMap::new(),
+                None,
+                DEFAULT_FEED_MAX_BYTES,
+                false,
+            )
+            .await;
+
+        if let Some(err) = resp.error {
+            bail!(
+                "feed fetch for '{source_name}' failed ({:?}) for {}",
+                err,
+                self.redact_url(raw_url)
+            );
+        }
+        if resp.status >= 400 {
+            bail!(
+                "feed fetch for '{source_name}' returned HTTP {} for {}",
+                resp.status,
+                self.redact_url(raw_url)
+            );
+        }
+        Ok(resp.body)
+    }
+
+    /// Resolves a release download link: passes `magnet:` URIs through directly,
+    /// or fetches and sniffs `.torrent` / `.nzb` files over HTTPS with SSRF protection.
+    pub async fn fetch_payload(&self, source_name: &str, link: &str) -> Result<GrabPayload> {
+        if link.starts_with("magnet:") {
+            return Ok(GrabPayload::Magnet(link.to_owned()));
+        }
+
+        let url = Url::parse(link)
+            .with_context(|| format!("invalid release link '{}'", self.redact_url(link)))?;
+        let resp = self
+            .execute_checked_get(
+                source_name,
+                url,
+                None,
+                HeaderMap::new(),
+                None,
+                DEFAULT_PAYLOAD_MAX_BYTES,
+                false,
+            )
+            .await;
+
+        if let Some(err) = resp.error {
+            bail!(
+                "payload fetch failed ({:?}) for {}",
+                err,
+                self.redact_url(link)
+            );
+        }
+        if resp.status >= 400 {
+            bail!(
+                "payload fetch returned HTTP {} for {}",
+                resp.status,
+                self.redact_url(link)
+            );
+        }
+
+        sniff_payload_bytes(link, resp.body)
+    }
+
+    /// Check the supplied TMDB credential without reusing cached responses.
+    pub(crate) async fn test_tmdb(&self, credential: crate::plugin::EffectiveCredential) -> u16 {
+        let policy = EffectivePolicy {
+            plugin_name: "metadata".into(),
+            allow_hosts: [crate::metadata::HOST.to_owned()].into(),
+            credentials: [("tmdb".to_owned(), credential)].into(),
+            max_response_bytes: 16384,
+            ..Default::default()
+        };
+        let req = HttpRequest {
+            id: 1,
+            url: "https://api.themoviedb.org/3/authentication".into(),
+            headers: vec![],
+            credential: Some("tmdb".into()),
+        };
+        let response = self.execute_plugin_request(&policy, req, false).await;
+        if response.status == 200
+            && !serde_json::from_slice::<serde_json::Value>(&response.body)
+                .is_ok_and(|v| v["success"] == true)
+        {
+            return 0;
+        }
+        response.status
+    }
+
+    async fn execute_plugin_request(
+        &self,
+        policy: &EffectivePolicy,
+        req: HttpRequest,
+        mut use_cache: bool,
+    ) -> HttpResponse {
+        let parsed_url = match Url::parse(&req.url) {
+            Ok(u) => u,
+            Err(_) => {
+                return HttpResponse {
+                    id: req.id,
+                    status: 0,
+                    body: Vec::new(),
+                    error: Some(FetchError::Blocked),
+                };
+            }
+        };
+
+        let blocked = move || HttpResponse {
+            id: req.id,
+            status: 0,
+            body: vec![],
+            error: Some(FetchError::Blocked),
+        };
+        let mut req = req;
+        let host = parsed_url.host_str();
+        let scoped;
+        let (policy, parsed_url) = if host == Some(crate::metadata::PROXY) {
+            let Some(base) = &policy.proxy_url else {
+                return blocked();
+            };
+            if req.credential.is_some() || !parsed_url.path().starts_with("/v1/") {
+                return blocked();
+            }
+            let Ok(mut target) = base.join(&parsed_url.path()[1..]) else {
+                return blocked();
+            };
+            target.set_query(parsed_url.query());
+            if target.origin() != base.origin() || !target.path().starts_with(base.path()) {
+                return blocked();
+            }
+            scoped = EffectivePolicy {
+                allow_hosts: [base.host_str().unwrap().to_owned()].into(),
+                ..policy.clone()
+            };
+            if scoped.credentials.contains_key("proxy") {
+                req.credential = Some("proxy".into());
+            }
+            use_cache = false;
+            (&scoped, target)
+        } else {
+            if req.credential.as_deref() == Some("proxy")
+                || (req.credential.as_deref() == Some("tmdb")
+                    && (host != Some(crate::metadata::HOST) || parsed_url.port().is_some()))
+            {
+                return blocked();
+            }
+            (policy, parsed_url)
+        };
+        if parsed_url.scheme() != "https"
+            || !policy
+                .allow_hosts
+                .contains(parsed_url.host_str().unwrap_or(""))
+        {
+            return blocked();
+        }
+        // Header hygiene: reject forbidden auth/proxy/cookie headers from plugins.
+        let mut header_map = HeaderMap::new();
+        for (name, value) in &req.headers {
+            if is_forbidden_plugin_header(name) {
+                tracing::warn!(
+                    plugin = %policy.plugin_name,
+                    header = %name,
+                    "blocked forbidden plugin header"
+                );
+                return HttpResponse {
+                    id: req.id,
+                    status: 0,
+                    body: Vec::new(),
+                    error: Some(FetchError::Blocked),
+                };
+            }
+            let Ok(hname) = HeaderName::from_bytes(name.as_bytes()) else {
+                return HttpResponse {
+                    id: req.id,
+                    status: 0,
+                    body: Vec::new(),
+                    error: Some(FetchError::Blocked),
+                };
+            };
+            let Ok(hval) = HeaderValue::from_str(value) else {
+                return HttpResponse {
+                    id: req.id,
+                    status: 0,
+                    body: Vec::new(),
+                    error: Some(FetchError::Blocked),
+                };
+            };
+            header_map.insert(hname, hval);
+        }
+
+        let mut final_url = parsed_url;
+        if let Some(cred_name) = &req.credential {
+            let Some(cred) = policy.credentials.get(cred_name) else {
+                tracing::warn!(
+                    plugin = %policy.plugin_name,
+                    credential = %cred_name,
+                    "blocked ungranted credential request"
+                );
+                return HttpResponse {
+                    id: req.id,
+                    status: 0,
+                    body: Vec::new(),
+                    error: Some(FetchError::Blocked),
+                };
+            };
+            self.register_secret(&cred.secret);
+            match &cred.attach {
+                CredentialAttachment::Bearer => {
+                    let val = format!("Bearer {}", cred.secret.expose());
+                    if let Ok(hv) = HeaderValue::from_str(&val) {
+                        header_map.insert(AUTHORIZATION, hv);
+                    } else {
+                        return HttpResponse {
+                            id: req.id,
+                            status: 0,
+                            body: Vec::new(),
+                            error: Some(FetchError::Blocked),
+                        };
+                    }
+                }
+                CredentialAttachment::QueryParam(param) => {
+                    // Never retain URLs containing credentials in the cache.
+                    use_cache = false;
+                    final_url
+                        .query_pairs_mut()
+                        .append_pair(param, cred.secret.expose());
+                }
+                CredentialAttachment::Header(hname) => {
+                    if let (Ok(hn), Ok(hv)) = (
+                        HeaderName::from_bytes(hname.as_bytes()),
+                        HeaderValue::from_str(cred.secret.expose()),
+                    ) {
+                        header_map.insert(hn, hv);
+                    } else {
+                        return HttpResponse {
+                            id: req.id,
+                            status: 0,
+                            body: Vec::new(),
+                            error: Some(FetchError::Blocked),
+                        };
+                    }
+                }
+            }
+        }
+
+        let mut resp = self
+            .execute_checked_get(
+                &policy.plugin_name,
+                final_url,
+                Some(policy),
+                header_map,
+                req.credential,
+                policy.max_response_bytes,
+                use_cache,
+            )
+            .await;
+        resp.id = req.id;
+        resp
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_checked_get(
+        &self,
+        actor: &str,
+        initial_url: Url,
+        policy: Option<&EffectivePolicy>,
+        headers: HeaderMap,
+        credential_name: Option<String>,
+        max_bytes: usize,
+        use_cache: bool,
+    ) -> HttpResponse {
+        let cache_key = (initial_url.to_string(), credential_name.clone());
+        let redacted_initial = self.redact_url(initial_url.as_str());
+
+        if use_cache {
+            let mut cache = self.cache.lock().await;
+            if let Some(entry) = cache.get(&cache_key) {
+                if Instant::now() < entry.expires_at {
+                    let _ = self
+                        .db
+                        .record_http_audit(
+                            actor,
+                            &redacted_initial,
+                            Some(entry.status as i64),
+                            Some(entry.body.len() as i64),
+                            true,
+                        )
+                        .await;
+                    return HttpResponse {
+                        id: 0,
+                        status: entry.status,
+                        body: entry.body.clone(),
+                        error: None,
+                    };
+                } else {
+                    cache.remove(&cache_key);
+                }
+            }
+        }
+
+        let mut current_url = initial_url;
+        for _hop in 0..=MAX_REDIRECTS {
+            let pinned_addrs = match self.validate_and_pin_url(&current_url, policy).await {
+                Ok(addrs) => addrs,
+                Err(err) => {
+                    tracing::warn!(
+                        actor = %actor,
+                        url = %self.redact_url(current_url.as_str()),
+                        error = %err,
+                        "HTTP request blocked by policy/SSRF guard"
+                    );
+                    let _ = self
+                        .db
+                        .record_http_audit(
+                            actor,
+                            &self.redact_url(current_url.as_str()),
+                            None,
+                            None,
+                            false,
+                        )
+                        .await;
+                    return HttpResponse {
+                        id: 0,
+                        status: 0,
+                        body: Vec::new(),
+                        error: Some(FetchError::Blocked),
+                    };
+                }
+            };
+
+            let host_key = current_url
+                .host_str()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            self.wait_rate_limit(&host_key).await;
+
+            let mut attempt = 0;
+            let raw_res = loop {
+                match self
+                    .transport
+                    .get_pinned(
+                        &current_url,
+                        &pinned_addrs,
+                        &headers,
+                        max_bytes,
+                        self.request_timeout,
+                    )
+                    .await
+                {
+                    Ok(resp) if (resp.status == 429 || resp.status >= 500) && attempt < 2 => {
+                        attempt += 1;
+                        let backoff = self.retry_base_delay * (1 << (attempt - 1));
+                        tokio::time::sleep(backoff).await;
+                    }
+                    other => break other,
+                }
+            };
+
+            let raw = match raw_res {
+                Ok(r) => r,
+                Err(fetch_err) => {
+                    let _ = self
+                        .db
+                        .record_http_audit(
+                            actor,
+                            &self.redact_url(current_url.as_str()),
+                            None,
+                            None,
+                            false,
+                        )
+                        .await;
+                    return HttpResponse {
+                        id: 0,
+                        status: 0,
+                        body: Vec::new(),
+                        error: Some(fetch_err),
+                    };
+                }
+            };
+
+            if let Some(cl) = raw.content_length
+                && cl as usize > max_bytes
+            {
+                return HttpResponse {
+                    id: 0,
+                    status: raw.status,
+                    body: Vec::new(),
+                    error: Some(FetchError::TooLarge),
+                };
+            }
+
+            if is_redirect_status(raw.status) {
+                let Some(loc) = raw.location else {
+                    return HttpResponse {
+                        id: 0,
+                        status: raw.status,
+                        body: Vec::new(),
+                        error: Some(FetchError::Blocked),
+                    };
+                };
+                let Ok(next_url) = current_url.join(&loc) else {
+                    return HttpResponse {
+                        id: 0,
+                        status: 0,
+                        body: Vec::new(),
+                        error: Some(FetchError::Blocked),
+                    };
+                };
+                if credential_name.is_some() && next_url.origin() != current_url.origin() {
+                    return HttpResponse {
+                        id: 0,
+                        status: 0,
+                        body: vec![],
+                        error: Some(FetchError::Blocked),
+                    };
+                }
+                current_url = next_url;
+                continue;
+            }
+
+            let redacted_final = self.redact_url(current_url.as_str());
+            let _ = self
+                .db
+                .record_http_audit(
+                    actor,
+                    &redacted_final,
+                    Some(raw.status as i64),
+                    Some(raw.body.len() as i64),
+                    false,
+                )
+                .await;
+
+            if use_cache && raw.status == 200 {
+                let mut cache = self.cache.lock().await;
+                cache.insert(
+                    cache_key,
+                    CachedEntry {
+                        status: raw.status,
+                        body: raw.body.clone(),
+                        expires_at: Instant::now() + self.cache_ttl,
+                    },
+                );
+            }
+
+            return HttpResponse {
+                id: 0,
+                status: raw.status,
+                body: raw.body,
+                error: None,
+            };
+        }
+
+        HttpResponse {
+            id: 0,
+            status: 0,
+            body: Vec::new(),
+            error: Some(FetchError::Blocked),
+        }
+    }
+
+    async fn validate_and_pin_url(
+        &self,
+        url: &Url,
+        policy: Option<&EffectivePolicy>,
+    ) -> Result<Vec<SocketAddr>> {
+        if url.scheme() != "https" {
+            bail!("only https scheme is permitted (got '{}')", url.scheme());
+        }
+        let host = url.host().context("URL has no host")?;
+        let host_str = url.host_str().context("URL has no host string")?;
+
+        if let Some(pol) = policy {
+            let lower = host_str.to_ascii_lowercase();
+            if !pol.allow_hosts.contains(&lower) {
+                bail!("host '{lower}' is not in plugin effective allow_hosts");
+            }
+        }
+
+        let port = url.port_or_known_default().unwrap_or(443);
+        match host {
+            Host::Ipv4(ip) => {
+                if is_forbidden_ip(IpAddr::V4(ip)) {
+                    bail!("SSRF guard rejected forbidden IPv4 literal {ip}");
+                }
+                Ok(vec![SocketAddr::new(IpAddr::V4(ip), port)])
+            }
+            Host::Ipv6(ip) => {
+                if is_forbidden_ip(IpAddr::V6(ip)) {
+                    bail!("SSRF guard rejected forbidden IPv6 literal {ip}");
+                }
+                Ok(vec![SocketAddr::new(IpAddr::V6(ip), port)])
+            }
+            Host::Domain(domain) => {
+                let lower = domain.to_ascii_lowercase();
+                if lower == "localhost"
+                    || lower.ends_with(".localhost")
+                    || lower.ends_with(".local")
+                {
+                    bail!("SSRF guard rejected local hostname '{domain}'");
+                }
+                let addrs = self.resolver.resolve(domain, port).await?;
+                if addrs.is_empty() {
+                    bail!("DNS returned zero addresses for '{domain}'");
+                }
+                for addr in &addrs {
+                    if is_forbidden_ip(addr.ip()) {
+                        bail!(
+                            "SSRF guard rejected resolved address {} for '{domain}'",
+                            addr.ip()
+                        );
+                    }
+                }
+                Ok(addrs)
+            }
+        }
+    }
+
+    async fn wait_rate_limit(&self, host: &str) {
+        let wait = {
+            let mut map = self.buckets.lock().await;
+            let bucket = map
+                .entry(host.to_owned())
+                .or_insert_with(|| TokenBucket::new(10.0, 5.0));
+            bucket.take_or_wait()
+        };
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
+    }
+}
+
+/// Returns `true` if `ip` is private, loopback, link-local, CGNAT, multicast,
+/// unspecified, documentation, or an IPv4-mapped IPv6 address wrapping one.
+pub fn is_forbidden_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_forbidden_ipv4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_forbidden_ipv4(mapped);
+            }
+            let seg = v6.segments();
+            let is_unique_local = (seg[0] & 0xfe00) == 0xfc00;
+            let is_link_local = (seg[0] & 0xffc0) == 0xfe80;
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || is_unique_local
+                || is_link_local
+        }
+    }
+}
+
+fn is_forbidden_ipv4(v4: Ipv4Addr) -> bool {
+    let o = v4.octets();
+    let is_cgnat = o[0] == 100 && (o[1] & 0xc0) == 64;
+    let is_this_net = o[0] == 0;
+    let is_benchmark = o[0] == 198 && (o[1] == 18 || o[1] == 19);
+    v4.is_private()
+        || v4.is_loopback()
+        || v4.is_link_local()
+        || v4.is_broadcast()
+        || v4.is_unspecified()
+        || v4.is_multicast()
+        || v4.is_documentation()
+        || is_cgnat
+        || is_this_net
+        || is_benchmark
+}
+
+/// Returns `true` for authentication, cookie, proxy, or framing headers that
+/// plugins are never allowed to supply directly.
+pub fn is_forbidden_plugin_header(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "authorization"
+            | "proxy-authorization"
+            | "cookie"
+            | "set-cookie"
+            | "host"
+            | "x-api-key"
+            | "x-auth-token"
+            | "x-forwarded-for"
+            | "forwarded"
+            | "connection"
+            | "transfer-encoding"
+            | "content-length"
+    )
+}
+
+fn is_redirect_status(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+/// Content-sniffs downloaded `.torrent` or `.nzb` bytes.
+pub fn sniff_payload_bytes(link: &str, bytes: Vec<u8>) -> Result<GrabPayload> {
+    let trimmed = skip_ascii_whitespace(&bytes);
+    // `.torrent` files are bencoded dictionaries starting with `d` and containing `info`.
+    if trimmed.starts_with(b"d") && bytes.windows(4).any(|w| w == b"info") {
+        return Ok(GrabPayload::Torrent {
+            filename: safe_payload_name(link, "release.torrent"),
+            bytes,
+        });
+    }
+    // `.nzb` files are XML documents containing an `<nzb` root tag.
+    let preview_len = trimmed.len().min(4096);
+    if let Ok(head) = std::str::from_utf8(&trimmed[..preview_len]) {
+        let lower = head.to_ascii_lowercase();
+        if lower.contains("<nzb") {
+            return Ok(GrabPayload::Nzb {
+                filename: safe_payload_name(link, "release.nzb"),
+                bytes,
+            });
+        }
+    }
+    bail!("downloaded payload failed content sniffing (expected bencoded torrent or NZB XML)")
+}
+
+fn skip_ascii_whitespace(bytes: &[u8]) -> &[u8] {
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    &bytes[i..]
+}
+
+fn safe_payload_name(link: &str, fallback: &str) -> String {
+    Url::parse(link)
+        .ok()
+        .and_then(|u| {
+            u.path_segments()
+                .and_then(|mut s| s.next_back())
+                .map(|s| s.to_owned())
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback.to_owned())
+}
+
+/// Shared local-network HTTP client wrapper for trusted user-configured download
+/// clients (qBittorrent / SABnzbd), keeping `reqwest` contained inside `crate::http`.
+#[derive(Clone)]
+pub struct LocalClientHttp {
+    client: reqwest::Client,
+}
+
+impl LocalClientHttp {
+    /// Creates a cookie-enabled local HTTP client for download client APIs.
+    pub fn new() -> Result<Self> {
+        let client = reqwest::Client::builder()
+            .cookie_store(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(15))
+            .build()
+            .context("failed to initialize download client HTTP transport")?;
+        Ok(Self { client })
+    }
+
+    /// Sends a GET request with optional query pairs.
+    pub async fn get_text(&self, url: &str, query: &[(&str, &str)]) -> Result<(u16, String)> {
+        let resp = self
+            .client
+            .get(url)
+            .query(query)
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)
+            .context("download client GET failed")?;
+        let status = resp.status().as_u16();
+        let text = resp
+            .text()
+            .await
+            .context("failed reading client response")?;
+        Ok((status, text))
+    }
+
+    /// Sends a form-urlencoded POST request.
+    pub async fn post_form(&self, url: &str, form: &[(&str, &str)]) -> Result<(u16, String)> {
+        let resp = self
+            .client
+            .post(url)
+            .form(form)
+            .send()
+            .await
+            .context("download client POST form failed")?;
+        let status = resp.status().as_u16();
+        let text = resp
+            .text()
+            .await
+            .context("failed reading client response")?;
+        Ok((status, text))
+    }
+
+    /// Sends a multipart file upload POST request for `.torrent` or `.nzb` payloads.
+    pub async fn post_multipart_file(
+        &self,
+        url: &str,
+        query: &[(&str, &str)],
+        field_name: &str,
+        filename: String,
+        bytes: Vec<u8>,
+        extra_fields: Vec<(String, String)>,
+    ) -> Result<(u16, String)> {
+        let part = reqwest::multipart::Part::bytes(bytes).file_name(filename);
+        let mut form = reqwest::multipart::Form::new().part(field_name.to_owned(), part);
+        for (k, v) in extra_fields {
+            form = form.text(k, v);
+        }
+        let resp = self
+            .client
+            .post(url)
+            .query(query)
+            .multipart(form)
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)
+            .context("download client multipart upload failed")?;
+        let status = resp.status().as_u16();
+        let text = resp
+            .text()
+            .await
+            .context("failed reading client response")?;
+        Ok((status, text))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+    use super::*;
+    use crate::plugin::EffectiveCredential;
+
+    struct ScriptedResolver {
+        map: Mutex<HashMap<String, VecDeque<Vec<SocketAddr>>>>,
+    }
+
+    impl ScriptedResolver {
+        fn new(entries: Vec<(&str, Vec<SocketAddr>)>) -> Self {
+            let mut map = HashMap::new();
+            for (host, addrs) in entries {
+                map.entry(host.to_owned())
+                    .or_insert_with(VecDeque::new)
+                    .push_back(addrs);
+            }
+            Self {
+                map: Mutex::new(map),
+            }
+        }
+
+        fn push(&self, host: &str, addrs: Vec<SocketAddr>) {
+            let mut map = self.map.lock().expect("resolver mutex");
+            map.entry(host.to_owned())
+                .or_insert_with(VecDeque::new)
+                .push_back(addrs);
+        }
+    }
+
+    #[async_trait]
+    impl DnsResolver for ScriptedResolver {
+        async fn resolve(&self, host: &str, _port: u16) -> Result<Vec<SocketAddr>> {
+            let mut map = self.map.lock().expect("resolver mutex");
+            let queue = map.get_mut(host).context("unmapped test host")?;
+            if queue.len() > 1 {
+                Ok(queue.pop_front().expect("non-empty"))
+            } else {
+                Ok(queue.front().cloned().unwrap_or_default())
+            }
+        }
+    }
+
+    struct RecordedCall {
+        #[allow(dead_code)]
+        url: String,
+        pinned: Vec<SocketAddr>,
+        headers: HeaderMap,
+    }
+
+    struct ScriptedTransport {
+        responses: Mutex<VecDeque<std::result::Result<RawHttpResponse, FetchError>>>,
+        calls: Mutex<Vec<RecordedCall>>,
+    }
+
+    impl ScriptedTransport {
+        fn new(responses: Vec<std::result::Result<RawHttpResponse, FetchError>>) -> Self {
+            Self {
+                responses: Mutex::new(VecDeque::from(responses)),
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl HttpTransport for ScriptedTransport {
+        async fn get_pinned(
+            &self,
+            url: &Url,
+            pinned_addrs: &[SocketAddr],
+            headers: &HeaderMap,
+            max_bytes: usize,
+            _timeout: Duration,
+        ) -> std::result::Result<RawHttpResponse, FetchError> {
+            self.calls.lock().expect("calls mutex").push(RecordedCall {
+                url: url.to_string(),
+                pinned: pinned_addrs.to_vec(),
+                headers: headers.clone(),
+            });
+            let next = self
+                .responses
+                .lock()
+                .expect("resp mutex")
+                .pop_front()
+                .expect("scripted response missing");
+            if let Ok(ref resp) = next
+                && resp.body.len() > max_bytes
+            {
+                return Err(FetchError::TooLarge);
+            }
+            next
+        }
+    }
+
+    fn public_addr() -> SocketAddr {
+        "93.184.216.34:443".parse().expect("valid public ip")
+    }
+
+    fn test_policy(host: &str) -> EffectivePolicy {
+        let mut allow_hosts = BTreeSet::new();
+        allow_hosts.insert(host.to_owned());
+        let mut credentials = BTreeMap::new();
+        credentials.insert(
+            "tmdb".to_owned(),
+            EffectiveCredential {
+                attach: CredentialAttachment::Bearer,
+                secret: SecretString::new("secret-tmdb-token"),
+            },
+        );
+        EffectivePolicy {
+            plugin_name: "movie-plugin".to_owned(),
+            proxy_url: None,
+            allow_hosts,
+            max_rounds: 4,
+            max_requests_per_step: 5,
+            max_response_bytes: 1024,
+            credentials,
+        }
+    }
+
+    async fn test_fetcher(
+        resolver: Arc<dyn DnsResolver>,
+        transport: Arc<dyn HttpTransport>,
+    ) -> SafeHttpFetcher {
+        let db = Database::open_in_memory().await.expect("in-memory db");
+        SafeHttpFetcher {
+            db,
+            redactor: Arc::new(Mutex::new(Redactor::new())),
+            resolver,
+            transport,
+            cache: AsyncMutex::new(HashMap::new()),
+            buckets: AsyncMutex::new(HashMap::new()),
+            cache_ttl: Duration::from_secs(60),
+            request_timeout: Duration::from_secs(5),
+            retry_base_delay: Duration::from_millis(1),
+        }
+    }
+
+    #[cfg(feature = "torznab")]
+    #[tokio::test]
+    async fn connection_indexer_caps_and_live_search() -> Result<()> {
+        use crate::{
+            api::{
+                ApiService,
+                service::{
+                    connections::{Request, Spec},
+                    search,
+                },
+            },
+            config::Config,
+            daemon::AppContext,
+        };
+        let dir = tempfile::tempdir()?;
+        let mut cfg = Config::default();
+        cfg.app.data_dir = dir.path().to_owned();
+        let ctx = AppContext::initialize(cfg.clone()).await?;
+        let caps = include_bytes!("../../../../tests/fixtures/torznab_caps.xml");
+        let feed = include_bytes!("../../../../tests/fixtures/torznab_search.xml");
+        let resolver = Arc::new(ScriptedResolver::new(vec![(
+            "indexer.example.org",
+            vec![public_addr()],
+        )]));
+        let transport = Arc::new(ScriptedTransport::new(
+            [caps.as_slice(), feed, feed]
+                .into_iter()
+                .map(|xml| {
+                    Ok(RawHttpResponse {
+                        status: 200,
+                        location: None,
+                        content_length: None,
+                        body: xml.to_vec(),
+                    })
+                })
+                .collect(),
+        ));
+        let fetcher = Arc::new(test_fetcher(resolver, transport.clone()).await);
+        let api = ApiService::new(
+            cfg,
+            ctx.db,
+            ctx.runtime,
+            fetcher,
+            ctx.grabber,
+            ctx.pipeline,
+            vec![],
+            Default::default(),
+        );
+        let spec = Spec {
+            name: "demo".into(),
+            kind: "newznab".into(),
+            url: "https://indexer.example.org/api".into(),
+            category: "2000".into(),
+            enabled: true,
+            interval: 900,
+            priority: 5,
+        };
+        let reply = api
+            .connections(Request::Save {
+                spec,
+                key: "secret123".into(),
+                editing: false,
+            })
+            .await;
+        assert!(reply.success, "{}", reply.message);
+        assert_eq!(reply.categories.len(), 2);
+        let result = api
+            .search(search::Request::Query {
+                indexer: "demo".into(),
+                query: "test".into(),
+                category: None,
+            })
+            .await?;
+        assert!(matches!(result,search::Reply::Results{items} if items.len()==1));
+        let calls = transport.calls.lock().unwrap();
+        assert!(calls[2].url.contains("cat=2000") && calls[2].url.contains("apikey=secret123"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn metadata_credentials_stay_with_their_provider() {
+        let resolver = Arc::new(ScriptedResolver::new(vec![
+            ("proxy.example.org", vec![public_addr()]),
+            ("api.themoviedb.org", vec![public_addr()]),
+        ]));
+        let transport = Arc::new(ScriptedTransport::new(vec![
+            Ok(RawHttpResponse {
+                status: 302,
+                location: Some("https://api.tvmaze.com/shows/1".into()),
+                content_length: None,
+                body: vec![],
+            }),
+            Ok(RawHttpResponse {
+                status: 200,
+                location: None,
+                content_length: None,
+                body: vec![],
+            }),
+        ]));
+        let fetcher = test_fetcher(resolver, transport.clone()).await;
+        let mut policy = test_policy("api.themoviedb.org");
+        policy.allow_hosts.insert("api.tvmaze.com".into());
+        policy.proxy_url =
+            Some(crate::metadata::proxy_base("https://proxy.example.org/meta").unwrap());
+        policy.credentials.insert(
+            "proxy".into(),
+            EffectiveCredential {
+                attach: CredentialAttachment::Bearer,
+                secret: SecretString::new("custom-token"),
+            },
+        );
+        let req = |url: &str, credential: Option<&str>| HttpRequest {
+            id: 1,
+            url: url.into(),
+            headers: vec![],
+            credential: credential.map(str::to_owned),
+        };
+        let results = fetcher
+            .execute_all(
+                &policy,
+                vec![
+                    req("https://api.tvmaze.com/shows/1", Some("tmdb")),
+                    req("https://api.themoviedb.org/3/movie/1", Some("tmdb")),
+                    req("https://metadata-proxy.invalid/v1/movie/1", None),
+                    req("https://api.tvmaze.com/shows/1", Some("proxy")),
+                ],
+            )
+            .await;
+        for i in [0, 1, 3] {
+            assert_eq!(results[i].error, Some(FetchError::Blocked));
+        }
+        assert_eq!(results[2].status, 200);
+        let calls = transport.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].url, "https://proxy.example.org/meta/v1/movie/1");
+        assert_eq!(calls[1].headers["authorization"], "Bearer custom-token");
+    }
+
+    #[tokio::test]
+    async fn discovery_requires_active_media_and_uses_host_credentials() -> anyhow::Result<()> {
+        use crate::{
+            api::service::ApiService,
+            config::{Config, PluginConfig},
+            daemon::AppContext,
+            plugin::discovery::Page,
+        };
+        let dir = tempfile::tempdir()?;
+        let mut config = Config::from_toml_str(include_str!("../../../../config.example.toml"))?;
+        config.app.data_dir = dir.path().into();
+        config.clients = Default::default();
+        config.indexers.clear();
+        config.library.clear();
+        config.feeds.clear();
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut movie: PluginConfig = config.plugins.iter()
+            .find(|p| p.name == "movie-plugin").unwrap().clone();
+        movie.path = root.join(&movie.path);
+        config.plugins.retain(|p| p.name == "tmdb-discover");
+        let provider = &mut config.plugins[0];
+        provider.path = root.join(&provider.path);
+        let secret = dir.path().join("credential");
+        std::fs::write(&secret, "test-token")?;
+        provider.grants.credentials.insert("tmdb".into(), crate::config::CredentialGrantConfig {
+            secret_file: Some(secret),
+            ..Default::default()
+        });
+        let resolver = Arc::new(ScriptedResolver::new(vec![("api.themoviedb.org", vec![public_addr()])]));
+        let transport = Arc::new(ScriptedTransport::new(vec![Ok(RawHttpResponse {
+            status: 200,
+            location: None,
+            content_length: None,
+            body: br#"{"results":[{"id":3,"title":"Three"},{"id":3,"title":"Three"}],"total_pages":1}"#.to_vec(),
+        })]));
+        let fetcher = Arc::new(test_fetcher(resolver, transport.clone()).await);
+        let ctx = AppContext::with_database(config.clone(), fetcher.db.clone()).await?;
+        let api = ApiService::new(config, ctx.db, ctx.runtime.clone(), fetcher, ctx.grabber,
+            ctx.pipeline, vec![], Default::default());
+        let path = "/api/v1/discovery?plugin=tmdb-discover&feed=popular";
+        assert!(!api.library_summary().await?.has_discovery);
+        assert_eq!(api.dispatch("GET", path, &[]).await.status, 404);
+        assert!(transport.calls.lock().unwrap().is_empty());
+        ctx.runtime.load_plugin(&movie, &BTreeMap::new()).await?;
+        assert!(api.library_summary().await?.has_discovery);
+        let response = api.dispatch("GET", path, &[]).await;
+        assert_eq!(response.status, 200);
+        let page: Page = serde_json::from_slice(&response.body)?;
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].title, "Three");
+        let calls = transport.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].headers["authorization"], "Bearer test-token");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn metadata_credential_lifecycle() -> anyhow::Result<()> {
+        use crate::{
+            api::ApiService,
+            config::{Config, PluginConfig, PluginGrantsConfig},
+            daemon::AppContext,
+            metadata::TmdbResult,
+        };
+        let dir = tempfile::tempdir()?;
+        let mut config = Config::default();
+        config.app.data_dir = dir.path().into();
+        let host = "api.themoviedb.org";
+        let fallback = dir.path().join("external");
+        std::fs::write(&fallback, "external-credential")?;
+        config.plugins = ["show", "movie"]
+            .into_iter()
+            .map(|kind| PluginConfig {
+                name: format!("{kind}-plugin"),
+                enabled: true,
+                settings: Default::default(),
+                path: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join(format!("../../plugins/{kind}-plugin/{kind}_plugin.wasm")),
+                grants: PluginGrantsConfig {
+                    proxy_url: None,
+                    http_hosts: vec![
+                        host.into(),
+                        "api.tvmaze.com".into(),
+                        "api.radarr.video".into(),
+                    ],
+                    credentials: BTreeMap::from([(
+                        "tmdb".into(),
+                        crate::config::CredentialGrantConfig {
+                            secret_file: Some(fallback.clone()),
+                            ..Default::default()
+                        },
+                    )]),
+                },
+            })
+            .collect();
+        let resolver = Arc::new(ScriptedResolver::new(vec![(host, vec![public_addr()])]));
+        let transport = Arc::new(ScriptedTransport::new(
+            [200, 401, 200]
+                .into_iter()
+                .map(|status| {
+                    Ok(RawHttpResponse {
+                        status,
+                        location: None,
+                        content_length: None,
+                        body: br#"{"success":true}"#.to_vec(),
+                    })
+                })
+                .collect(),
+        ));
+        let fetcher = Arc::new(test_fetcher(resolver, transport.clone()).await);
+        let ctx = AppContext::with_database(config.clone(), fetcher.db.clone()).await?;
+        let api = ApiService::new(
+            config.clone(),
+            ctx.db.clone(),
+            ctx.runtime.clone(),
+            fetcher.clone(),
+            ctx.grabber,
+            ctx.pipeline,
+            vec![],
+            Default::default(),
+        );
+        let key = "aaabbbcccdddeeefff1234567890abcd";
+        let token = "fixture-access-token";
+        assert_eq!(api.tmdb_status()?.consumers.len(), 2);
+        assert_eq!(api.update_tmdb(Some(token)).await?, TmdbResult::Saved);
+        assert_eq!(
+            api.update_tmdb(Some("invalid-credential")).await?,
+            TmdbResult::Rejected
+        );
+        assert_eq!(
+            crate::metadata::read(dir.path())?.unwrap().secret.expose(),
+            token
+        );
+        let response = api.dispatch("GET", "/api/v1/metadata/tmdb", &[]).await;
+        assert!(!String::from_utf8(response.body)?.contains(token));
+        assert_eq!(api.update_tmdb(Some(key)).await?, TmdbResult::Saved);
+        {
+            let calls = transport.calls.lock().unwrap();
+            assert_eq!(
+                calls[0].headers["authorization"],
+                "Bearer fixture-access-token"
+            );
+            assert!(calls[2].url.ends_with(&format!("?api_key={key}")));
+            assert!(!fetcher.redact_url(&calls[2].url).contains(key));
+        }
+        let restarted = AppContext::with_database(config, ctx.db).await?;
+        for runtime in [&ctx.runtime, &restarted.runtime] {
+            for plugin in ["movie-plugin", "show-plugin"] {
+                let (_, policy) = runtime.get_loaded(plugin).unwrap();
+                assert_eq!(policy.credentials["tmdb"].secret.expose(), key);
+            }
+        }
+        assert_eq!(restarted.api.update_tmdb(None).await?, TmdbResult::Removed);
+        assert!(!restarted.api.tmdb_status()?.saved);
+        assert_eq!(
+            restarted
+                .runtime
+                .get_loaded("show-plugin")
+                .unwrap()
+                .1
+                .credentials["tmdb"]
+                .secret
+                .expose(),
+            "external-credential"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn movie_lookup_reads_choices_without_persisting_a_guess() -> anyhow::Result<()> {
+        use crate::{
+            config::{PluginConfig, PluginGrantsConfig},
+            movies::{MovieRequest, execute},
+            plugin::{PluginRuntime, wasmtime_runtime::WasmtimeRuntime},
+        };
+        let host = "api.radarr.video";
+        let resolver = Arc::new(ScriptedResolver::new(vec![(host, vec![public_addr()])]));
+        let replies = [
+            r#"[{"TmdbId":841,"Title":"Dune","Year":1984},{"TmdbId":438631,"Title":"Dune","Year":2021}]"#,
+            r#"{"TmdbId":438631,"Title":"Dune","Year":2021,"Runtime":155}"#,
+        ];
+        let transport = Arc::new(ScriptedTransport::new(
+            replies
+                .into_iter()
+                .map(|body| {
+                    Ok(RawHttpResponse {
+                        status: 200,
+                        location: None,
+                        content_length: None,
+                        body: body.as_bytes().to_vec(),
+                    })
+                })
+                .collect(),
+        ));
+        let fetcher = test_fetcher(resolver, transport).await;
+        let db = &fetcher.db;
+        let runtime = WasmtimeRuntime::new()?;
+        let plugin = "movie-plugin".to_owned();
+        let cfg = PluginConfig {
+            name: plugin.clone(),
+            enabled: true,
+            settings: BTreeMap::from([("metadata_provider".into(), "radarr".into())]),
+            path: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../plugins/movie-plugin/movie_plugin.wasm"),
+            grants: PluginGrantsConfig {
+                http_hosts: vec![host.into()],
+                ..Default::default()
+            },
+        };
+        runtime.load_plugin(&cfg, &BTreeMap::new()).await?;
+        let results = execute(
+            db,
+            &runtime,
+            &fetcher,
+            MovieRequest::Search {
+                plugin: plugin.clone(),
+                title: "Dune".into(),
+            },
+        )
+        .await?;
+        assert_eq!(results[0]["year"], 1984);
+        assert_eq!(results[1]["year"], 2021);
+        let preview = execute(
+            db,
+            &runtime,
+            &fetcher,
+            MovieRequest::Preview { plugin, id: 438631 },
+        )
+        .await?;
+        assert_eq!(preview["runtime"], 155);
+        assert!(db.list_media_items(None).await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tv_refresh_uses_host_auth_and_preserves_monitoring() -> anyhow::Result<()> {
+        use crate::{
+            config::{PluginConfig, PluginGrantsConfig},
+            plugin::{PluginRuntime, wasmtime_runtime::WasmtimeRuntime},
+        };
+        let host = "api.themoviedb.org";
+        let resolver = Arc::new(ScriptedResolver::new(vec![(host, vec![public_addr()])]));
+        let replies = [
+            r#"{"results":[{"id":42,"name":"Test Show"}]}"#,
+            r#"{"id":42,"status":"Ended","overview":"A test","external_ids":{"tvdb_id":123},"seasons":[{"season_number":1}]}"#,
+            r#"{"season_number":1,"episodes":[{"episode_number":1,"name":"Pilot","air_date":"2024-01-01"},{"episode_number":2,"name":"Finale","air_date":null}]}"#,
+        ];
+        let transport = Arc::new(ScriptedTransport::new(
+            replies
+                .into_iter()
+                .map(|body| {
+                    Ok(RawHttpResponse {
+                        status: 200,
+                        location: None,
+                        content_length: None,
+                        body: body.as_bytes().to_vec(),
+                    })
+                })
+                .collect(),
+        ));
+        let fetcher = test_fetcher(resolver, transport.clone()).await;
+        let db = &fetcher.db;
+        let runtime = WasmtimeRuntime::new()?;
+        let cfg = PluginConfig {
+            name: "show-plugin".into(),
+            enabled: true,
+            settings: Default::default(),
+            path: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../plugins/show-plugin/show_plugin.wasm"),
+            grants: PluginGrantsConfig {
+                proxy_url: None,
+                http_hosts: vec![host.into()],
+                credentials: BTreeMap::from([("tmdb".into(), Default::default())]),
+            },
+        };
+        runtime
+            .load_plugin(
+                &cfg,
+                &BTreeMap::from([("tmdb".into(), SecretString::new("fixture-token"))]),
+            )
+            .await?;
+        let item = db
+            .insert_media_item(
+                "show-plugin",
+                "show",
+                "Test Show",
+                true,
+                r#"{"notes":"keep"}"#,
+            )
+            .await?;
+        let refresh = || crate::enrich::run_enrichment(db, &runtime, &fetcher, item.id);
+        let row = refresh().await?;
+        let props: serde_json::Value = serde_json::from_str(&row.properties_json)?;
+        assert_eq!(props["tmdb_id"], "42");
+        assert_eq!(props["notes"], "keep");
+        assert!(props.get("entity_metadata").is_none());
+        let nodes = db.media_entities(item.id).await?;
+        assert_eq!(nodes.len(), 4);
+        assert_eq!(nodes[2].title.as_deref(), Some("Pilot"));
+        assert_eq!(nodes[2].air_date.as_deref(), Some("2024-01-01"));
+        db.monitor_entity(item.id, nodes[2].id, false).await?;
+        refresh().await?;
+        let updated = db.media_entities(item.id).await?;
+        assert_eq!(updated.len(), 4);
+        assert!(!updated[2].monitored);
+        let calls = transport.calls.lock().unwrap();
+        assert!(calls[0].url.ends_with("/search/tv?query=Test%20Show"));
+        assert!(calls[2].url.ends_with("/tv/42/season/1"));
+        assert!(
+            calls
+                .iter()
+                .all(|c| c.headers["authorization"] == "Bearer fixture-token")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn forbidden_ip_ranges_are_rejected() {
+        let bad_ips = [
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.5.10",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.1",
+            "::1",
+            "fc00::1",
+            "fd12:3456::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.5",
+        ];
+        for ip in bad_ips {
+            let parsed: IpAddr = ip.parse().expect("valid ip");
+            assert!(is_forbidden_ip(parsed), "expected forbidden IP {ip}");
+        }
+        assert!(!is_forbidden_ip("93.184.216.34".parse().expect("ip")));
+        assert!(!is_forbidden_ip(
+            "2606:2800:220:1:248:1893:25c8:1946".parse().expect("ip")
+        ));
+    }
+
+    #[tokio::test]
+    async fn blocks_private_ips_non_https_and_forbidden_headers() {
+        let resolver = Arc::new(ScriptedResolver::new(vec![
+            ("api.themoviedb.org", vec![public_addr()]),
+            (
+                "rebind.example",
+                vec!["169.254.169.254:443".parse().expect("ip")],
+            ),
+        ]));
+        let transport = Arc::new(ScriptedTransport::new(vec![]));
+        let fetcher = test_fetcher(resolver, transport).await;
+        let policy = test_policy("api.themoviedb.org");
+
+        // 1. Non-https scheme blocked
+        let res = fetcher
+            .execute_all(
+                &policy,
+                vec![HttpRequest {
+                    id: 1,
+                    url: "http://api.themoviedb.org/3/movie/1".to_owned(),
+                    headers: vec![],
+                    credential: None,
+                }],
+            )
+            .await;
+        assert_eq!(res[0].error, Some(FetchError::Blocked));
+
+        // 2. Host not in allowlist blocked
+        let res = fetcher
+            .execute_all(
+                &policy,
+                vec![HttpRequest {
+                    id: 2,
+                    url: "https://evil.example/data".to_owned(),
+                    headers: vec![],
+                    credential: None,
+                }],
+            )
+            .await;
+        assert_eq!(res[0].error, Some(FetchError::Blocked));
+
+        // 3. Forbidden plugin header blocked
+        let res = fetcher
+            .execute_all(
+                &policy,
+                vec![HttpRequest {
+                    id: 3,
+                    url: "https://api.themoviedb.org/3/movie/1".to_owned(),
+                    headers: vec![("Authorization".to_owned(), "Bearer hijacked".to_owned())],
+                    credential: None,
+                }],
+            )
+            .await;
+        assert_eq!(res[0].error, Some(FetchError::Blocked));
+
+        // 4. DNS resolving to metadata/link-local IP blocked on feed fetch
+        let feed_err = fetcher
+            .fetch_feed("evil-feed", "https://rebind.example/rss")
+            .await;
+        assert!(feed_err.is_err());
+    }
+
+    #[tokio::test]
+    async fn redirect_rechecks_allowlist_and_dns_rebinding() {
+        let resolver = Arc::new(ScriptedResolver::new(vec![(
+            "api.themoviedb.org",
+            vec![public_addr()],
+        )]));
+        // Hop 1 redirects to disallowed host -> must be blocked without making second transport call.
+        let transport = Arc::new(ScriptedTransport::new(vec![Ok(RawHttpResponse {
+            status: 302,
+            location: Some("https://169.254.169.254/latest/meta-data".to_owned()),
+            content_length: Some(0),
+            body: Vec::new(),
+        })]));
+        let fetcher = test_fetcher(resolver.clone(), transport.clone()).await;
+        let policy = test_policy("api.themoviedb.org");
+
+        let res = fetcher
+            .execute_all(
+                &policy,
+                vec![HttpRequest {
+                    id: 10,
+                    url: "https://api.themoviedb.org/3/search".to_owned(),
+                    headers: vec![],
+                    credential: None,
+                }],
+            )
+            .await;
+        assert_eq!(res[0].error, Some(FetchError::Blocked));
+        assert_eq!(transport.calls.lock().expect("calls").len(), 1);
+
+        // Now test same-host redirect where second DNS lookup rebinds to loopback!
+        let resolver2 = Arc::new(ScriptedResolver::new(vec![(
+            "api.themoviedb.org",
+            vec![public_addr()],
+        )]));
+        resolver2.push(
+            "api.themoviedb.org",
+            vec!["127.0.0.1:443".parse().expect("loopback")],
+        );
+        let transport2 = Arc::new(ScriptedTransport::new(vec![Ok(RawHttpResponse {
+            status: 302,
+            location: Some("/internal".to_owned()),
+            content_length: Some(0),
+            body: Vec::new(),
+        })]));
+        let fetcher2 = test_fetcher(resolver2, transport2.clone()).await;
+        let res2 = fetcher2
+            .execute_all(
+                &policy,
+                vec![HttpRequest {
+                    id: 11,
+                    url: "https://api.themoviedb.org/3/start".to_owned(),
+                    headers: vec![],
+                    credential: None,
+                }],
+            )
+            .await;
+        assert_eq!(res2[0].error, Some(FetchError::Blocked));
+        assert_eq!(transport2.calls.lock().expect("calls").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn enforces_size_cap_attaches_secret_and_caches() {
+        let resolver = Arc::new(ScriptedResolver::new(vec![(
+            "api.themoviedb.org",
+            vec![public_addr()],
+        )]));
+        let transport = Arc::new(ScriptedTransport::new(vec![
+            Ok(RawHttpResponse {
+                status: 200,
+                location: None,
+                content_length: Some(2048),
+                body: vec![b'a'; 2048], // exceeds policy.max_response_bytes = 1024
+            }),
+            Ok(RawHttpResponse {
+                status: 200,
+                location: None,
+                content_length: Some(15),
+                body: br#"{"id":438631}"#.to_vec(),
+            }),
+        ]));
+        let fetcher = test_fetcher(resolver, transport.clone()).await;
+        let policy = test_policy("api.themoviedb.org");
+
+        // Oversized response returns TooLarge.
+        let r1 = fetcher
+            .execute_all(
+                &policy,
+                vec![HttpRequest {
+                    id: 1,
+                    url: "https://api.themoviedb.org/3/big".to_owned(),
+                    headers: vec![],
+                    credential: Some("tmdb".to_owned()),
+                }],
+            )
+            .await;
+        assert_eq!(r1[0].error, Some(FetchError::TooLarge));
+
+        // Valid response attaches host Bearer secret and gets cached.
+        let r2 = fetcher
+            .execute_all(
+                &policy,
+                vec![HttpRequest {
+                    id: 2,
+                    url: "https://api.themoviedb.org/3/movie/438631".to_owned(),
+                    headers: vec![],
+                    credential: Some("tmdb".to_owned()),
+                }],
+            )
+            .await;
+        assert_eq!(r2[0].status, 200);
+        assert!(r2[0].error.is_none());
+
+        // Second identical call hits cache (no extra transport call).
+        let r3 = fetcher
+            .execute_all(
+                &policy,
+                vec![HttpRequest {
+                    id: 3,
+                    url: "https://api.themoviedb.org/3/movie/438631".to_owned(),
+                    headers: vec![],
+                    credential: Some("tmdb".to_owned()),
+                }],
+            )
+            .await;
+        assert_eq!(r3[0].status, 200);
+
+        let calls = transport.calls.lock().expect("calls");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[1]
+                .headers
+                .get(AUTHORIZATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("Bearer secret-tmdb-token")
+        );
+        // Pinned public IP was passed to transport.
+        assert_eq!(calls[1].pinned, vec![public_addr()]);
+    }
+
+    #[test]
+    fn payload_content_sniffing_works() {
+        let torrent = b"d8:announce23:https://tracker/announce4:infod4:name4:teste".to_vec();
+        let sniffed =
+            sniff_payload_bytes("https://example.com/a.torrent", torrent).expect("valid torrent");
+        assert!(matches!(sniffed, GrabPayload::Torrent { .. }));
+
+        let nzb =
+            b"<?xml version=\"1.0\"?><nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\"></nzb>"
+                .to_vec();
+        let sniffed_nzb = sniff_payload_bytes("https://example.com/a.nzb", nzb).expect("valid nzb");
+        assert!(matches!(sniffed_nzb, GrabPayload::Nzb { .. }));
+
+        let html_error = b"<html><body>403 Forbidden</body></html>".to_vec();
+        assert!(sniff_payload_bytes("https://example.com/bad", html_error).is_err());
+    }
+}

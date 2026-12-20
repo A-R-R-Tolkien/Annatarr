@@ -1,0 +1,9 @@
+tmdb.secret
+
+# Generated plugin registry, local trust config, and signing seeds
+/plugin-repo/dist/
+/plugin-repo/source.local.toml
+*.ed25519-seed
+/data/
+connections.secret
+target

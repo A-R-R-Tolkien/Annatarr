@@ -1,0 +1,19 @@
+[package]
+name = "annatarr"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "annatarr daemon and CLI"
+
+[dependencies]
+annatarr-registry = { path = "../../plugin-repo" }
+anyhow.workspace = true
+clap.workspace = true
+annatarr-core = { path = "../annatarr-core" }
+serde.workspace = true
+serde_json.workspace = true
+tempfile = "3"
+toml.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

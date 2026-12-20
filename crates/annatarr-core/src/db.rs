@@ -1,0 +1,1287 @@
+//! SQLite persistence layer, migrations, and query helpers.
+
+use std::path::Path;
+use std::str::FromStr;
+
+use anyhow::{Context, Result};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
+use sqlx::{FromRow, SqlitePool};
+
+/// Embedded SQL migrations from the workspace `migrations/` directory.
+static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
+
+fn media_write_error(error: sqlx::Error) -> anyhow::Error {
+    if error
+        .as_database_error()
+        .is_some_and(|e| e.is_unique_violation())
+    {
+        anyhow::anyhow!("This title already exists in this plugin.")
+    } else {
+        anyhow::Error::new(error).context("failed to save media item")
+    }
+}
+
+/// Database handle wrapping an SQLx SQLite connection pool.
+#[derive(Debug, Clone)]
+pub struct Database {
+    pool: SqlitePool,
+}
+
+/// Stored release row from `releases`.
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct ReleaseRow {
+    /// Primary key.
+    pub id: i64,
+    /// Indexer or feed name.
+    pub indexer: String,
+    /// Raw release title.
+    pub title: String,
+    /// Release link (`.torrent`, `.nzb`, or `magnet:` URI).
+    pub link: String,
+    /// ISO 8601 published timestamp.
+    pub published: String,
+    /// ISO 8601 fetched timestamp.
+    pub fetched_at: String,
+    /// Raw feed entry JSON payload.
+    pub raw_json: String,
+}
+
+/// Stored media item row from `media_items`.
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct MediaItemRow {
+    /// Primary key.
+    pub id: i64,
+    /// Name of the owning plugin.
+    pub plugin_name: String,
+    /// Opaque media type label declared by the plugin schema.
+    pub media_type: String,
+    /// Display title.
+    pub title: String,
+    /// Non-zero when monitored.
+    pub monitored: i64,
+    /// JSON object/array of validated properties.
+    pub properties_json: String,
+    /// Last enrichment status (`ok`, `failed`, or `NULL`).
+    pub enrich_status: Option<String>,
+    /// ISO 8601 timestamp of last enrichment.
+    pub enriched_at: Option<String>,
+    /// ISO 8601 creation timestamp.
+    pub created_at: String,
+}
+
+/// Stored candidate verdict row from `candidates`.
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct CandidateRow {
+    /// Primary key.
+    pub id: i64,
+    /// Foreign key to `releases.id`.
+    pub release_id: i64,
+    /// Matched `media_items.id`, if any.
+    pub media_id: Option<i64>,
+    /// Evaluating plugin name.
+    pub plugin_name: String,
+    /// Verdict action (`skip`, `grab`, `upgrade`, `manual-review`).
+    pub action: String,
+    /// Human-readable reason string.
+    pub reason: Option<String>,
+    /// Serialized `ParsedRelease` JSON.
+    pub parsed_json: String,
+    /// ISO 8601 creation timestamp.
+    pub created_at: String,
+}
+
+/// Stored grab row from `grabs`.
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct GrabRow {
+    /// Primary key.
+    pub id: i64,
+    /// Foreign key to `releases.id`.
+    pub release_id: i64,
+    /// Foreign key to `media_items.id`.
+    pub media_id: Option<i64>,
+    /// Download client type (`qbittorrent`, `sabnzbd`, `mock`, etc.).
+    pub client_type: String,
+    /// Client-assigned opaque reference/hash.
+    pub client_ref: Option<String>,
+    /// Grab lifecycle state (`approved`, `grabbed`, `downloading`, `completed`, `failed`, `rejected`).
+    pub state: String,
+    /// Non-zero if recorded under dry-run mode.
+    pub dry_run: i64,
+    /// ISO 8601 creation timestamp.
+    pub created_at: String,
+    /// ISO 8601 last update timestamp.
+    pub updated_at: String,
+}
+
+/// Stored filesystem observation event from `file_events`.
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct FileEventRow {
+    /// Primary key.
+    pub id: i64,
+    /// Observed file path.
+    pub path: String,
+    /// Event type (`created`, `modified`, `deleted`).
+    pub event_type: String,
+    /// File size in bytes if available.
+    pub size_bytes: Option<i64>,
+    /// ISO 8601 detection timestamp.
+    pub detected_at: String,
+}
+
+/// Stored observed library file record from `library_files`.
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct LibraryFileRow {
+    /// Primary key.
+    pub id: i64,
+    /// Configured library root path.
+    pub library_path: String,
+    /// Plugin owning this library.
+    pub plugin_name: String,
+    /// Observed file path.
+    pub file_path: String,
+    /// File size in bytes.
+    pub size_bytes: i64,
+    /// Optional quality label derived by plugin/host.
+    pub quality: Option<String>,
+    /// ISO 8601 update timestamp.
+    pub updated_at: String,
+}
+
+/// Stored download client snapshot row from `client_snapshots`.
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct ClientSnapshotRow {
+    /// Primary key.
+    pub id: i64,
+    /// Client identifier (`qbittorrent`, `sabnzbd`).
+    pub client_type: String,
+    /// ISO 8601 snapshot timestamp.
+    pub snapshot_at: String,
+    /// JSON snapshot of queue + history items.
+    pub payload_json: String,
+}
+
+/// Stored feed poll execution log row from `feed_polls`.
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct FeedPollRow {
+    /// Primary key.
+    pub id: i64,
+    /// Redacted feed URL.
+    pub feed_url: String,
+    /// ISO 8601 timestamp.
+    pub polled_at: String,
+    /// Poll status (`ok` or `error`).
+    pub status: String,
+    /// Optional error message.
+    pub error: Option<String>,
+    /// Number of newly inserted releases.
+    pub entries_new: i64,
+}
+
+/// Stored outbound HTTP audit row from `http_audit`.
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct HttpAuditRow {
+    /// Primary key.
+    pub id: i64,
+    /// Requesting plugin or subsystem name.
+    pub plugin_name: String,
+    /// Redacted target URL.
+    pub url: String,
+    /// HTTP status code if a response was received.
+    pub status: Option<i64>,
+    /// Response body byte length.
+    pub bytes: Option<i64>,
+    /// Non-zero if served from cache.
+    pub cached: i64,
+    /// ISO 8601 timestamp.
+    pub at: String,
+}
+
+/// Stored indexer definition row from `definitions`.
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct DefinitionRow {
+    /// Primary key.
+    pub id: i64,
+    /// Unique definition name.
+    pub name: String,
+    /// Definition kind (`torznab`, `newznab`, `plugin`, `declarative`).
+    pub kind: String,
+    /// Current definition version.
+    pub version: String,
+    /// Previous version for rollback.
+    pub previous_version: Option<String>,
+    /// SHA-256 hex digest of definition file(s).
+    pub sha256: String,
+    /// Optional source URL or path.
+    pub source: Option<String>,
+    /// ISO 8601 install timestamp.
+    pub installed_at: String,
+}
+
+/// Stored cached indexer capability row from `indexer_caps`.
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct IndexerCapsRow {
+    /// Indexer name.
+    pub indexer_name: String,
+    /// Redacted indexer URL.
+    pub url: String,
+    /// Serialized capability JSON.
+    pub caps_json: String,
+    /// ISO 8601 fetch timestamp.
+    pub fetched_at: String,
+}
+
+/// Stored watched library directory from `libraries`.
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct LibraryRow {
+    /// Primary key.
+    pub id: i64,
+    /// Filesystem directory path.
+    pub path: String,
+    /// Bound plugin name.
+    pub plugin_name: String,
+    /// ISO 8601 creation timestamp.
+    pub created_at: String,
+}
+
+/// Library directory with observed file count for API/Web UI display.
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct LibraryView {
+    /// Primary key.
+    pub id: i64,
+    /// Filesystem directory path.
+    pub path: String,
+    /// Bound plugin name.
+    pub plugin_name: String,
+    /// ISO 8601 creation timestamp.
+    pub created_at: String,
+    /// Number of observed files recorded for this library.
+    pub file_count: i64,
+}
+
+impl Database {
+    /// Opens (or creates) a file-backed SQLite database and runs all pending migrations.
+    pub async fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!("failed to create database directory '{}'", parent.display())
+            })?;
+        }
+        let conn_str = format!("sqlite://{}", path.display());
+        let opts = SqliteConnectOptions::from_str(&conn_str)
+            .with_context(|| format!("invalid sqlite connection string '{conn_str}'"))?
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Normal)
+            .foreign_keys(true);
+
+        let pool = SqlitePoolOptions::new()
+            .max_connections(8)
+            .connect_with(opts)
+            .await
+            .with_context(|| format!("failed to open sqlite database '{}'", path.display()))?;
+
+        let db = Self { pool };
+        db.migrate().await?;
+        Ok(db)
+    }
+
+    /// Opens an in-memory SQLite database (single connection) and runs all migrations.
+    pub async fn open_in_memory() -> Result<Self> {
+        let opts = SqliteConnectOptions::from_str("sqlite::memory:")?.foreign_keys(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .context("failed to open in-memory sqlite database")?;
+
+        let db = Self { pool };
+        db.migrate().await?;
+        Ok(db)
+    }
+
+    /// Runs embedded numbered migrations from `migrations/`.
+    pub async fn migrate(&self) -> Result<()> {
+        MIGRATOR
+            .run(&self.pool)
+            .await
+            .context("failed to run database migrations")?;
+        Ok(())
+    }
+
+    /// Returns the underlying SQLx pool.
+    pub fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+
+    /// Inserts a release if `(indexer, link)` does not already exist.
+    ///
+    /// Returns `Some(id)` when a new row was inserted, or `None` if it was already present.
+    pub async fn insert_release_if_new(
+        &self,
+        indexer: &str,
+        title: &str,
+        link: &str,
+        published: &str,
+        raw_json: &str,
+    ) -> Result<Option<i64>> {
+        let now = now_iso8601();
+        let res = sqlx::query(
+            "INSERT OR IGNORE INTO releases (indexer, title, link, published, fetched_at, raw_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )
+        .bind(indexer)
+        .bind(title)
+        .bind(link)
+        .bind(published)
+        .bind(&now)
+        .bind(raw_json)
+        .execute(&self.pool)
+        .await
+        .context("failed to insert release")?;
+
+        if res.rows_affected() == 0 {
+            Ok(None)
+        } else {
+            Ok(Some(res.last_insert_rowid()))
+        }
+    }
+
+    pub(crate) async fn release_id(&self, indexer: &str, link: &str) -> Result<Option<i64>> {
+        Ok(
+            sqlx::query_scalar("SELECT id FROM releases WHERE indexer=? AND link=?")
+                .bind(indexer)
+                .bind(link)
+                .fetch_optional(&self.pool)
+                .await?,
+        )
+    }
+
+    /// Lists releases ordered newest first.
+    pub async fn list_releases(&self, limit: i64) -> Result<Vec<ReleaseRow>> {
+        sqlx::query_as::<_, ReleaseRow>(
+            "SELECT id, indexer, title, link, published, fetched_at, raw_json
+             FROM releases ORDER BY id DESC LIMIT ?1",
+        )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .context("failed to list releases")
+    }
+
+    /// Fetches a single release by ID.
+    pub async fn get_release(&self, id: i64) -> Result<Option<ReleaseRow>> {
+        sqlx::query_as::<_, ReleaseRow>(
+            "SELECT id, indexer, title, link, published, fetched_at, raw_json
+             FROM releases WHERE id = ?1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .context("failed to load release")
+    }
+
+    /// Inserts a new media item and returns its row.
+    pub async fn insert_media_item(
+        &self,
+        plugin_name: &str,
+        media_type: &str,
+        title: &str,
+        monitored: bool,
+        properties_json: &str,
+    ) -> Result<MediaItemRow> {
+        let now = now_iso8601();
+        let monitored_int: i64 = if monitored { 1 } else { 0 };
+        let res = sqlx::query(
+            "INSERT INTO media_items (plugin_name, media_type, title, monitored, properties_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )
+        .bind(plugin_name)
+        .bind(media_type)
+        .bind(title)
+        .bind(monitored_int)
+        .bind(properties_json)
+        .bind(&now)
+        .execute(&self.pool)
+        .await
+        .map_err(media_write_error)?;
+
+        let id = res.last_insert_rowid();
+        self.get_media_item(id)
+            .await?
+            .context("inserted media item missing")
+    }
+
+    /// Updates an existing media item's title, monitored flag, and properties JSON.
+    pub async fn update_media_item(
+        &self,
+        id: i64,
+        title: &str,
+        monitored: bool,
+        properties_json: &str,
+    ) -> Result<Option<MediaItemRow>> {
+        let monitored_int: i64 = if monitored { 1 } else { 0 };
+        let res = sqlx::query(
+            "UPDATE media_items SET title = ?1, monitored = ?2, properties_json = ?3 WHERE id = ?4",
+        )
+        .bind(title)
+        .bind(monitored_int)
+        .bind(properties_json)
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .map_err(media_write_error)?;
+
+        if res.rows_affected() == 0 {
+            Ok(None)
+        } else {
+            self.get_media_item(id).await
+        }
+    }
+
+    /// Updates enrichment status, timestamp, and merged properties JSON on a media item.
+    pub async fn update_media_enrichment(
+        &self,
+        id: i64,
+        properties_json: &str,
+        status: &str,
+    ) -> Result<()> {
+        let now = now_iso8601();
+        sqlx::query(
+            "UPDATE media_items SET properties_json = ?1, enrich_status = ?2, enriched_at = ?3 WHERE id = ?4",
+        )
+        .bind(properties_json)
+        .bind(status)
+        .bind(&now)
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .context("failed to update media enrichment")?;
+        Ok(())
+    }
+
+    /// Deletes a media item by ID (along with dependent candidates/grabs).
+    pub async fn delete_media_item(&self, id: i64) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM grabs WHERE media_id = ?1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .context("failed to delete dependent grabs")?;
+        sqlx::query("DELETE FROM candidates WHERE media_id = ?1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .context("failed to delete dependent candidates")?;
+        let res = sqlx::query("DELETE FROM media_items WHERE id = ?1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .context("failed to delete media item")?;
+        tx.commit().await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Fetches a media item by ID.
+    pub async fn get_media_item(&self, id: i64) -> Result<Option<MediaItemRow>> {
+        sqlx::query_as::<_, MediaItemRow>(
+            "SELECT id, plugin_name, media_type, title, monitored, properties_json, enrich_status, enriched_at, created_at
+             FROM media_items WHERE id = ?1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .context("failed to get media item")
+    }
+
+    /// Lists all media items, optionally filtered by `plugin_name`.
+    pub async fn list_media_items(&self, plugin_name: Option<&str>) -> Result<Vec<MediaItemRow>> {
+        match plugin_name {
+            Some(plugin) => {
+                sqlx::query_as::<_, MediaItemRow>(
+                    "SELECT id, plugin_name, media_type, title, monitored, properties_json, enrich_status, enriched_at, created_at
+                     FROM media_items WHERE plugin_name = ?1 ORDER BY id ASC",
+                )
+                .bind(plugin)
+                .fetch_all(&self.pool)
+                .await
+                .context("failed to list media items by plugin")
+            }
+            None => {
+                sqlx::query_as::<_, MediaItemRow>(
+                    "SELECT id, plugin_name, media_type, title, monitored, properties_json, enrich_status, enriched_at, created_at
+                     FROM media_items ORDER BY id ASC",
+                )
+                .fetch_all(&self.pool)
+                .await
+                .context("failed to list media items")
+            }
+        }
+    }
+
+    /// Lists monitored media items of a given opaque `media_type`.
+    pub async fn list_monitored_by_media_type(
+        &self,
+        media_type: &str,
+    ) -> Result<Vec<MediaItemRow>> {
+        sqlx::query_as::<_, MediaItemRow>(
+            "SELECT id, plugin_name, media_type, title, monitored, properties_json, enrich_status, enriched_at, created_at
+             FROM media_items WHERE media_type = ?1 AND monitored != 0 ORDER BY id ASC",
+        )
+        .bind(media_type)
+        .fetch_all(&self.pool)
+        .await
+        .context("failed to list monitored media items")
+    }
+
+    /// Inserts or updates a candidate verdict for `(release_id, plugin_name)`.
+    pub async fn upsert_candidate(
+        &self,
+        release_id: i64,
+        media_id: Option<i64>,
+        plugin_name: &str,
+        action: &str,
+        reason: Option<&str>,
+        parsed_json: &str,
+    ) -> Result<i64> {
+        let now = now_iso8601();
+        sqlx::query(
+            "INSERT INTO candidates (release_id, media_id, plugin_name, action, reason, parsed_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(release_id, plugin_name) DO UPDATE SET
+               media_id = excluded.media_id,
+               action = excluded.action,
+               reason = excluded.reason,
+               parsed_json = excluded.parsed_json",
+        )
+        .bind(release_id)
+        .bind(media_id)
+        .bind(plugin_name)
+        .bind(action)
+        .bind(reason)
+        .bind(parsed_json)
+        .bind(&now)
+        .execute(&self.pool)
+        .await
+        .context("failed to upsert candidate")?;
+
+        let row: (i64,) =
+            sqlx::query_as("SELECT id FROM candidates WHERE release_id = ?1 AND plugin_name = ?2")
+                .bind(release_id)
+                .bind(plugin_name)
+                .fetch_one(&self.pool)
+                .await
+                .context("failed to fetch candidate id")?;
+        Ok(row.0)
+    }
+
+    /// Lists candidates ordered newest first.
+    pub async fn list_candidates(&self, limit: i64) -> Result<Vec<CandidateRow>> {
+        sqlx::query_as::<_, CandidateRow>(
+            "SELECT id, release_id, media_id, plugin_name, action, reason, parsed_json, created_at
+             FROM candidates ORDER BY id DESC LIMIT ?1",
+        )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .context("failed to list candidates")
+    }
+
+    /// Gets a candidate by ID.
+    pub async fn get_candidate(&self, id: i64) -> Result<Option<CandidateRow>> {
+        sqlx::query_as::<_, CandidateRow>(
+            "SELECT id, release_id, media_id, plugin_name, action, reason, parsed_json, created_at
+             FROM candidates WHERE id = ?1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .context("failed to get candidate")
+    }
+
+    /// Updates a candidate's action and reason.
+    pub async fn update_candidate_action(
+        &self,
+        id: i64,
+        action: &str,
+        reason: Option<&str>,
+    ) -> Result<bool> {
+        let res = sqlx::query("UPDATE candidates SET action = ?1, reason = ?2 WHERE id = ?3")
+            .bind(action)
+            .bind(reason)
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .context("failed to update candidate action")?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// An automatic feed poll must never re-submit an existing job.
+    pub async fn grab_exists(&self, release_id: i64, media_id: i64) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM grabs WHERE release_id=? AND media_id=?)",
+        )
+        .bind(release_id)
+        .bind(media_id)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    /// Only confirmed failures may be retried, with a one to sixty minute cooldown.
+    pub async fn submission_blocked(
+        &self,
+        release_id: i64,
+        media_id: impl Into<Option<i64>>,
+    ) -> Result<bool> {
+        let row = sqlx::query_as::<_, (String, i64)>(
+            "SELECT state, unixepoch(updated_at) + min(3600, 60 << min(attempts - 1, 6)) - unixepoch()
+             FROM grabs WHERE release_id = ?1 AND (media_id IS ?2 OR media_id IS NULL OR ?2 IS NULL) ORDER BY state = 'failed', updated_at DESC LIMIT 1"
+        ).bind(release_id).bind(media_id.into()).fetch_optional(&self.pool).await?;
+        match &row {
+            Some((state, wait)) if state == "failed" => {
+                anyhow::ensure!(*wait <= 0, "Retry available in {wait} seconds");
+                Ok(false)
+            }
+            _ => Ok(row.is_some()),
+        }
+    }
+
+    /// Return all downloads awaiting a terminal client state.
+    pub async fn active_grabs(&self) -> Result<Vec<GrabRow>> {
+        Ok(sqlx::query_as("SELECT * FROM grabs WHERE state IN ('grabbed','downloading') AND client_ref IS NOT NULL")
+            .fetch_all(&self.pool).await?)
+    }
+
+    /// Ignore stale poll results if a job has already ended or been resubmitted.
+    pub async fn reconcile_grab(&self, grab: &GrabRow, state: &str) -> Result<()> {
+        sqlx::query(
+            "UPDATE grabs SET state = ?, updated_at = ? WHERE id = ? AND client_ref = ?
+                     AND state IN ('grabbed','downloading') AND updated_at = ?",
+        )
+        .bind(state)
+        .bind(now_iso8601())
+        .bind(grab.id)
+        .bind(&grab.client_ref)
+        .bind(&grab.updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Atomically claim a new submission or reclaim a cooled-down failure.
+    pub async fn insert_grab(
+        &self,
+        release_id: i64,
+        media_id: impl Into<Option<i64>>,
+        client_type: &str,
+        client_ref: Option<&str>,
+        state: &str,
+        dry_run: bool,
+    ) -> Result<Option<i64>> {
+        let now = now_iso8601();
+        let dry_int: i64 = if dry_run { 1 } else { 0 };
+        let id = sqlx::query_scalar(
+            "INSERT INTO grabs (release_id, media_id, client_type, client_ref, state, dry_run, created_at, updated_at)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
+             WHERE NOT EXISTS (SELECT 1 FROM grabs WHERE release_id = ?1
+               AND (media_id IS NULL OR ?2 IS NULL) AND media_id IS NOT ?2 AND state != 'failed')
+             ON CONFLICT DO UPDATE SET
+                state = 'approved', client_ref = NULL, client_type = excluded.client_type,
+                attempts = attempts + 1, updated_at = excluded.updated_at
+             WHERE grabs.state = 'failed' AND excluded.state = 'approved'
+               AND unixepoch() >= unixepoch(updated_at) + min(3600, 60 << min(attempts - 1, 6))
+             RETURNING id",
+        )
+        .bind(release_id)
+        .bind(media_id.into())
+        .bind(client_type)
+        .bind(client_ref)
+        .bind(state)
+        .bind(dry_int)
+        .bind(&now)
+        .bind(&now)
+        .fetch_optional(&self.pool)
+        .await
+        .context("failed to insert grab")?;
+
+        Ok(id)
+    }
+
+    /// Updates a grab's state and optional `client_ref`.
+    pub async fn update_grab_state(
+        &self,
+        grab_id: i64,
+        state: &str,
+        client_ref: Option<&str>,
+    ) -> Result<()> {
+        let now = now_iso8601();
+        sqlx::query(
+            "UPDATE grabs SET state = ?1, client_ref = COALESCE(?2, client_ref), updated_at = ?3 WHERE id = ?4",
+        )
+        .bind(state)
+        .bind(client_ref)
+        .bind(&now)
+        .bind(grab_id)
+        .execute(&self.pool)
+        .await
+        .context("failed to update grab state")?;
+        Ok(())
+    }
+
+    /// Lists grabs ordered newest first.
+    pub async fn list_grabs(&self, limit: i64) -> Result<Vec<GrabRow>> {
+        sqlx::query_as::<_, GrabRow>(
+            "SELECT id, release_id, media_id, client_type, client_ref, state, dry_run, created_at, updated_at
+             FROM grabs ORDER BY id DESC LIMIT ?1",
+        )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .context("failed to list grabs")
+    }
+
+    /// Records a filesystem observation event in `file_events`.
+    pub async fn record_file_event(
+        &self,
+        path: &str,
+        event_type: &str,
+        size_bytes: Option<i64>,
+    ) -> Result<i64> {
+        let now = now_iso8601();
+        let res = sqlx::query(
+            "INSERT INTO file_events (path, event_type, size_bytes, detected_at)
+             VALUES (?1, ?2, ?3, ?4)",
+        )
+        .bind(path)
+        .bind(event_type)
+        .bind(size_bytes)
+        .bind(&now)
+        .execute(&self.pool)
+        .await
+        .context("failed to record file event")?;
+        Ok(res.last_insert_rowid())
+    }
+
+    /// Lists recent file events ordered newest first.
+    pub async fn list_file_events(&self, limit: i64) -> Result<Vec<FileEventRow>> {
+        sqlx::query_as::<_, FileEventRow>(
+            "SELECT id, path, event_type, size_bytes, detected_at
+             FROM file_events ORDER BY id DESC LIMIT ?1",
+        )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .context("failed to list file events")
+    }
+
+    /// Upserts an observed library file in `library_files`.
+    pub async fn upsert_library_file(
+        &self,
+        library_path: &str,
+        plugin_name: &str,
+        file_path: &str,
+        size_bytes: i64,
+        quality: Option<&str>,
+    ) -> Result<()> {
+        let now = now_iso8601();
+        sqlx::query(
+            "INSERT INTO library_files (library_path, plugin_name, file_path, size_bytes, quality, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(file_path) DO UPDATE SET
+               library_path = excluded.library_path,
+               plugin_name = excluded.plugin_name,
+               size_bytes = excluded.size_bytes,
+               quality = excluded.quality,
+               updated_at = excluded.updated_at",
+        )
+        .bind(library_path)
+        .bind(plugin_name)
+        .bind(file_path)
+        .bind(size_bytes)
+        .bind(quality)
+        .bind(&now)
+        .execute(&self.pool)
+        .await
+        .context("failed to upsert library file")?;
+        Ok(())
+    }
+
+    /// Deletes an observed library file record by path.
+    pub async fn remove_library_file(&self, file_path: &str) -> Result<()> {
+        sqlx::query("DELETE FROM library_files WHERE file_path = ?1")
+            .bind(file_path)
+            .execute(&self.pool)
+            .await
+            .context("failed to delete library file")?;
+        Ok(())
+    }
+
+    /// Lists observed library files for a given plugin.
+    pub async fn list_library_files_for_plugin(
+        &self,
+        plugin_name: &str,
+    ) -> Result<Vec<LibraryFileRow>> {
+        sqlx::query_as::<_, LibraryFileRow>(
+            "SELECT id, library_path, plugin_name, file_path, size_bytes, quality, updated_at
+             FROM library_files WHERE plugin_name = ?1 ORDER BY file_path ASC",
+        )
+        .bind(plugin_name)
+        .fetch_all(&self.pool)
+        .await
+        .context("failed to list library files")
+    }
+
+    /// Fetches a single observed library file by ID.
+    pub async fn get_library_file(&self, id: i64) -> Result<Option<LibraryFileRow>> {
+        sqlx::query_as::<_, LibraryFileRow>(
+            "SELECT id, library_path, plugin_name, file_path, size_bytes, quality, updated_at
+             FROM library_files WHERE id = ?1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .context("failed to get library file")
+    }
+
+    /// Lists observed library files across all plugins or filtered by `plugin_name`.
+    pub async fn list_library_files(
+        &self,
+        plugin_name: Option<&str>,
+    ) -> Result<Vec<LibraryFileRow>> {
+        match plugin_name {
+            Some(plugin) => self.list_library_files_for_plugin(plugin).await,
+            None => sqlx::query_as::<_, LibraryFileRow>(
+                "SELECT id, library_path, plugin_name, file_path, size_bytes, quality, updated_at
+                 FROM library_files ORDER BY file_path ASC",
+            )
+            .fetch_all(&self.pool)
+            .await
+            .context("failed to list all library files"),
+        }
+    }
+
+    /// Lists observed library files belonging to a specific `library_path`.
+    pub async fn list_library_files_for_library_path(
+        &self,
+        library_path: &str,
+    ) -> Result<Vec<LibraryFileRow>> {
+        sqlx::query_as::<_, LibraryFileRow>(
+            "SELECT id, library_path, plugin_name, file_path, size_bytes, quality, updated_at
+             FROM library_files WHERE library_path = ?1 ORDER BY file_path ASC",
+        )
+        .bind(library_path)
+        .fetch_all(&self.pool)
+        .await
+        .context("failed to list library files for library path")
+    }
+
+    /// Inserts a download client snapshot.
+    pub async fn insert_client_snapshot(
+        &self,
+        client_type: &str,
+        payload_json: &str,
+    ) -> Result<i64> {
+        let now = now_iso8601();
+        let res = sqlx::query(
+            "INSERT INTO client_snapshots (client_type, snapshot_at, payload_json)
+             VALUES (?1, ?2, ?3)",
+        )
+        .bind(client_type)
+        .bind(&now)
+        .bind(payload_json)
+        .execute(&self.pool)
+        .await
+        .context("failed to insert client snapshot")?;
+        Ok(res.last_insert_rowid())
+    }
+
+    /// Returns the latest snapshot per client type.
+    pub async fn list_latest_client_snapshots(&self) -> Result<Vec<ClientSnapshotRow>> {
+        sqlx::query_as::<_, ClientSnapshotRow>(
+            "SELECT c1.id, c1.client_type, c1.snapshot_at, c1.payload_json
+             FROM client_snapshots c1
+             INNER JOIN (
+               SELECT client_type, MAX(id) AS max_id
+               FROM client_snapshots GROUP BY client_type
+             ) c2 ON c1.id = c2.max_id
+             ORDER BY c1.client_type ASC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("failed to list latest client snapshots")
+    }
+
+    /// Records a feed poll result.
+    pub async fn record_feed_poll(
+        &self,
+        feed_url: &str,
+        status: &str,
+        error: Option<&str>,
+        entries_new: i64,
+    ) -> Result<i64> {
+        let now = now_iso8601();
+        let res = sqlx::query(
+            "INSERT INTO feed_polls (feed_url, polled_at, status, error, entries_new)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )
+        .bind(feed_url)
+        .bind(&now)
+        .bind(status)
+        .bind(error)
+        .bind(entries_new)
+        .execute(&self.pool)
+        .await
+        .context("failed to record feed poll")?;
+        Ok(res.last_insert_rowid())
+    }
+
+    /// Records an HTTP audit entry (with pre-redacted URL).
+    pub async fn record_http_audit(
+        &self,
+        plugin_name: &str,
+        url: &str,
+        status: Option<i64>,
+        bytes: Option<i64>,
+        cached: bool,
+    ) -> Result<i64> {
+        let now = now_iso8601();
+        let cached_int: i64 = if cached { 1 } else { 0 };
+        let res = sqlx::query(
+            "INSERT INTO http_audit (plugin_name, url, status, bytes, cached, at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )
+        .bind(plugin_name)
+        .bind(url)
+        .bind(status)
+        .bind(bytes)
+        .bind(cached_int)
+        .bind(&now)
+        .execute(&self.pool)
+        .await
+        .context("failed to insert http audit log")?;
+        Ok(res.last_insert_rowid())
+    }
+
+    /// Lists recent HTTP audit rows.
+    pub async fn list_http_audit(&self, limit: i64) -> Result<Vec<HttpAuditRow>> {
+        sqlx::query_as::<_, HttpAuditRow>(
+            "SELECT id, plugin_name, url, status, bytes, cached, at
+             FROM http_audit ORDER BY id DESC LIMIT ?1",
+        )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .context("failed to list http audit")
+    }
+
+    /// Upserts an indexer definition record.
+    pub async fn upsert_definition(
+        &self,
+        name: &str,
+        kind: &str,
+        version: &str,
+        sha256: &str,
+        source: Option<&str>,
+    ) -> Result<()> {
+        let now = now_iso8601();
+        sqlx::query(
+            "INSERT INTO definitions (name, kind, version, previous_version, sha256, source, installed_at)
+             VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6)
+             ON CONFLICT(name) DO UPDATE SET
+               previous_version = CASE
+                 WHEN definitions.version != excluded.version THEN definitions.version
+                 ELSE definitions.previous_version
+               END,
+               kind = excluded.kind,
+               version = excluded.version,
+               sha256 = excluded.sha256,
+               source = excluded.source,
+               installed_at = excluded.installed_at",
+        )
+        .bind(name)
+        .bind(kind)
+        .bind(version)
+        .bind(sha256)
+        .bind(source)
+        .bind(&now)
+        .execute(&self.pool)
+        .await
+        .context("failed to upsert definition")?;
+        Ok(())
+    }
+
+    /// Lists all recorded indexer definitions.
+    pub async fn list_definitions(&self) -> Result<Vec<DefinitionRow>> {
+        sqlx::query_as::<_, DefinitionRow>(
+            "SELECT id, name, kind, version, previous_version, sha256, source, installed_at
+             FROM definitions ORDER BY name ASC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("failed to list definitions")
+    }
+
+    /// Saves cached Torznab/Newznab capabilities.
+    pub async fn upsert_indexer_caps(
+        &self,
+        indexer_name: &str,
+        url: &str,
+        caps_json: &str,
+    ) -> Result<()> {
+        let now = now_iso8601();
+        sqlx::query(
+            "INSERT INTO indexer_caps (indexer_name, url, caps_json, fetched_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(indexer_name) DO UPDATE SET
+               url = excluded.url,
+               caps_json = excluded.caps_json,
+               fetched_at = excluded.fetched_at",
+        )
+        .bind(indexer_name)
+        .bind(url)
+        .bind(caps_json)
+        .bind(&now)
+        .execute(&self.pool)
+        .await
+        .context("failed to upsert indexer caps")?;
+        Ok(())
+    }
+
+    /// Fetches cached Torznab/Newznab capabilities if available.
+    pub async fn get_indexer_caps(&self, indexer_name: &str) -> Result<Option<IndexerCapsRow>> {
+        sqlx::query_as::<_, IndexerCapsRow>(
+            "SELECT indexer_name, url, caps_json, fetched_at
+             FROM indexer_caps WHERE indexer_name = ?1",
+        )
+        .bind(indexer_name)
+        .fetch_optional(&self.pool)
+        .await
+        .context("failed to fetch indexer caps")
+    }
+
+    /// Inserts or updates a library directory bound to a plugin by name.
+    pub async fn upsert_library(&self, path: &str, plugin_name: &str) -> Result<LibraryRow> {
+        let now = now_iso8601();
+        sqlx::query(
+            "INSERT INTO libraries (path, plugin_name, created_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(path) DO UPDATE SET
+               plugin_name = excluded.plugin_name",
+        )
+        .bind(path)
+        .bind(plugin_name)
+        .bind(&now)
+        .execute(&self.pool)
+        .await
+        .context("failed to upsert library")?;
+
+        sqlx::query_as::<_, LibraryRow>(
+            "SELECT id, path, plugin_name, created_at FROM libraries WHERE path = ?1",
+        )
+        .bind(path)
+        .fetch_one(&self.pool)
+        .await
+        .context("failed to fetch upserted library")
+    }
+
+    /// Fetches a single library by ID.
+    pub async fn get_library(&self, id: i64) -> Result<Option<LibraryRow>> {
+        sqlx::query_as::<_, LibraryRow>(
+            "SELECT id, path, plugin_name, created_at FROM libraries WHERE id = ?1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .context("failed to get library")
+    }
+
+    /// Lists all configured/registered libraries.
+    pub async fn list_libraries(&self) -> Result<Vec<LibraryRow>> {
+        sqlx::query_as::<_, LibraryRow>(
+            "SELECT id, path, plugin_name, created_at FROM libraries ORDER BY id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("failed to list libraries")
+    }
+
+    /// Lists all libraries along with their observed file counts.
+    pub async fn list_libraries_with_counts(&self) -> Result<Vec<LibraryView>> {
+        sqlx::query_as::<_, LibraryView>(
+            "SELECT l.id, l.path, l.plugin_name, l.created_at, COUNT(lf.id) AS file_count
+             FROM libraries l
+             LEFT JOIN library_files lf ON lf.library_path = l.path
+             GROUP BY l.id
+             ORDER BY l.id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("failed to list libraries with counts")
+    }
+
+    /// Deletes a library by ID and removes its observed `library_files` rows.
+    ///
+    /// Returns the deleted library path if a row was removed.
+    pub async fn delete_library(&self, id: i64) -> Result<Option<String>> {
+        let mut tx = self.pool.begin().await?;
+        let Some(path) =
+            sqlx::query_scalar::<_, String>("SELECT path FROM libraries WHERE id = ?1")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?
+        else {
+            return Ok(None);
+        };
+        sqlx::query("DELETE FROM library_files WHERE library_path = ?1")
+            .bind(&path)
+            .execute(&mut *tx)
+            .await
+            .context("failed to delete library files")?;
+        sqlx::query("DELETE FROM libraries WHERE id = ?1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .context("failed to delete library")?;
+        tx.commit().await?;
+        Ok(Some(path))
+    }
+}
+
+/// Returns the current UTC timestamp formatted as RFC 3339 / ISO 8601.
+pub fn now_iso8601() -> String {
+    Utc::now().to_rfc3339()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn media_titles_are_unique_per_plugin() -> Result<()> {
+        let db = Database::open_in_memory().await?;
+        let add = |plugin, title| db.insert_media_item(plugin, "show", title, true, "{}");
+        let first = add("shows", "Station").await?;
+        for title in ["Station", " station "] {
+            let error = add("shows", title).await.unwrap_err();
+            assert!(error.to_string().contains("already exists"));
+        }
+        add("movies", "Station").await?;
+        db.update_media_item(first.id, "Station", false, "{}")
+            .await?;
+        let other = add("shows", "Winter").await?;
+        assert!(
+            db.update_media_item(other.id, "STATION", true, "{}")
+                .await
+                .is_err()
+        );
+        assert_eq!(db.get_media_item(other.id).await?.unwrap().title, "Winter");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn migrations_and_crud_work_in_memory() {
+        let db = Database::open_in_memory().await.expect("open in-memory db");
+
+        let r1 = db
+            .insert_release_if_new(
+                "test-feed",
+                "Show.S01E01.1080p",
+                "https://example.com/1.torrent",
+                "2026-11-26T00:00:00Z",
+                "{}",
+            )
+            .await
+            .expect("insert release");
+        assert!(r1.is_some());
+
+        let dup = db
+            .insert_release_if_new(
+                "test-feed",
+                "Show.S01E01.1080p",
+                "https://example.com/1.torrent",
+                "2026-11-26T00:00:00Z",
+                "{}",
+            )
+            .await
+            .expect("duplicate release insert");
+        assert!(dup.is_none());
+
+        let item = db
+            .insert_media_item("show-plugin", "show", "Show", true, r#"{"season":1}"#)
+            .await
+            .expect("insert media");
+        assert_eq!(item.title, "Show");
+
+        let grab_id = db
+            .insert_grab(
+                r1.expect("release id"),
+                item.id,
+                "mock",
+                Some("ref1"),
+                "grabbed",
+                false,
+            )
+            .await
+            .expect("insert grab");
+        assert!(grab_id.is_some());
+
+        let grab_dup = db
+            .insert_grab(
+                r1.expect("release id"),
+                item.id,
+                "mock",
+                Some("ref1"),
+                "grabbed",
+                false,
+            )
+            .await
+            .expect("duplicate grab");
+        assert!(grab_dup.is_none());
+    }
+
+    #[tokio::test]
+    async fn retry_claim_and_delete_rollback() -> anyhow::Result<()> {
+        let db = Database::open_in_memory().await?;
+        let m = db
+            .insert_media_item("show-plugin", "show", "Test", true, "{}")
+            .await?
+            .id;
+        let r = db
+            .insert_release_if_new("feed", "Test", "https://example.org/test", "now", "{}")
+            .await?
+            .unwrap();
+        let id = db
+            .insert_grab(r, m, "mock", Some("old"), "failed", false)
+            .await?
+            .unwrap();
+        assert!(db.submission_blocked(r, m).await.is_err());
+        assert!(
+            db.insert_grab(r, m, "mock", None, "approved", false)
+                .await?
+                .is_none()
+        );
+        sqlx::query("UPDATE grabs SET updated_at=datetime('now','-65 seconds')")
+            .execute(&db.pool)
+            .await?;
+        assert!(!db.submission_blocked(r, m).await?);
+        let claim = || db.insert_grab(r, m, "mock", None, "approved", false);
+        let (a, b) = tokio::join!(claim(), claim());
+        assert_eq!(
+            vec![a?, b?].into_iter().flatten().collect::<Vec<_>>(),
+            vec![id]
+        );
+        assert!(db.list_grabs(1).await?[0].client_ref.is_none());
+        db.update_grab_state(id, "failed", None).await?;
+        sqlx::query("UPDATE grabs SET updated_at=datetime('now','-65 seconds')")
+            .execute(&db.pool)
+            .await?;
+        assert!(db.submission_blocked(r, m).await.is_err());
+        sqlx::query("CREATE TRIGGER prevent_delete BEFORE DELETE ON media_items BEGIN SELECT RAISE(ABORT,'test'); END").execute(&db.pool).await?;
+        assert!(db.delete_media_item(m).await.is_err());
+        assert!(db.grab_exists(r, m).await?);
+        Ok(())
+    }
+}

@@ -1,0 +1,810 @@
+//! Configuration structs, defaults, loading, and exhaustive validation.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+/// Validation error aggregating all detected configuration problems into one message.
+#[derive(Debug, Clone)]
+pub struct ConfigValidationError {
+    /// List of individual validation failure descriptions.
+    pub errors: Vec<String>,
+}
+
+impl fmt::Display for ConfigValidationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(
+            f,
+            "configuration validation failed with {} error(s):",
+            self.errors.len()
+        )?;
+        for err in &self.errors {
+            writeln!(f, "  - {err}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for ConfigValidationError {}
+
+/// Top-level `annatarr` configuration parsed from Pkl or TOML.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Config {
+    /// General application settings.
+    #[serde(default)]
+    pub app: AppConfig,
+    /// Local API server settings.
+    #[serde(default)]
+    pub api: ApiConfig,
+    /// Configured RSS/Atom feeds.
+    #[serde(default)]
+    pub feeds: Vec<FeedConfig>,
+    /// Configured Torznab/Newznab indexers.
+    #[serde(default)]
+    pub indexers: Vec<IndexerConfig>,
+    /// Watched local media library folders.
+    #[serde(default)]
+    pub library: Vec<LibraryConfig>,
+    /// Runtime WASM plugins and capability grants.
+    #[serde(default)]
+    pub plugins: Vec<PluginConfig>,
+    /// Download client integrations.
+    #[serde(default)]
+    pub clients: ClientsConfig,
+    /// Indexer definition storage and update settings.
+    #[serde(default)]
+    pub definitions: DefinitionsConfig,
+}
+
+/// General daemon and policy settings.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppConfig {
+    /// Directory for SQLite database and runtime files.
+    #[serde(default = "default_data_dir")]
+    pub data_dir: PathBuf,
+    /// Tracing log level (`trace`, `debug`, `info`, `warn`, `error`).
+    #[serde(default = "default_log_level")]
+    pub log_level: String,
+    /// Safe default: when `true`, no grabs are sent to download clients.
+    #[serde(default = "default_dry_run")]
+    pub dry_run: bool,
+    /// Maximum number of grabs dispatched per pipeline cycle.
+    #[serde(default = "default_max_grabs_per_cycle")]
+    pub max_grabs_per_cycle: usize,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            data_dir: default_data_dir(),
+            log_level: default_log_level(),
+            dry_run: default_dry_run(),
+            max_grabs_per_cycle: default_max_grabs_per_cycle(),
+        }
+    }
+}
+
+impl AppConfig {
+    /// Returns the path to the SQLite database inside `data_dir`.
+    pub fn database_path(&self) -> PathBuf {
+        let current = self.data_dir.join("annatarr.db");
+        let legacy = self.data_dir.join("mediamon.db");
+        if !current.exists() && legacy.exists() {
+            legacy
+        } else {
+            current
+        }
+    }
+}
+
+/// Local core API configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiConfig {
+    /// Path to the local Unix domain socket.
+    #[serde(default = "default_unix_socket")]
+    pub unix_socket: PathBuf,
+    /// Optional HTTP listener configuration (requires `api-http` feature).
+    #[serde(default)]
+    pub http: Option<ApiHttpConfig>,
+}
+
+impl Default for ApiConfig {
+    fn default() -> Self {
+        Self {
+            unix_socket: default_unix_socket(),
+            http: None,
+        }
+    }
+}
+
+/// Optional HTTP API listener settings.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiHttpConfig {
+    /// Local loopback socket address, e.g. `127.0.0.1:7878`.
+    pub bind: String,
+    /// Environment variable supplying the required bearer token.
+    #[serde(default)]
+    pub token_env: Option<String>,
+    /// File path supplying the required bearer token.
+    #[serde(default)]
+    pub token_file: Option<PathBuf>,
+    /// Forbidden inline token literal; rejected during validation.
+    #[serde(default)]
+    pub token: Option<String>,
+}
+
+/// Configuration for a single RSS/Atom feed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FeedConfig {
+    /// Human-readable unique feed name.
+    pub name: String,
+    /// Feed URL (must use `https://`).
+    pub url: String,
+    /// Poll interval in seconds.
+    #[serde(default = "default_poll_interval_secs")]
+    pub poll_interval_secs: u64,
+    /// Optional plugin names bound to this feed (empty = all enabled plugins).
+    #[serde(default)]
+    pub plugins: Vec<String>,
+}
+
+/// Configuration for a Torznab/Newznab indexer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndexerConfig {
+    /// Unique indexer name.
+    pub name: String,
+    /// Indexer base endpoint URL (must use `https://`).
+    pub url: String,
+    /// Indexer protocol kind: `torznab` or `newznab`.
+    #[serde(default = "default_indexer_kind")]
+    pub kind: String,
+    /// Environment variable holding the indexer API key.
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+    /// File path holding the indexer API key.
+    #[serde(default)]
+    pub api_key_file: Option<PathBuf>,
+    /// Forbidden inline API key literal; rejected during validation.
+    #[serde(default)]
+    pub api_key: Option<String>,
+    /// Poll interval in seconds.
+    #[serde(default = "default_poll_interval_secs")]
+    pub poll_interval_secs: u64,
+    /// Optional plugin names bound to this indexer (empty = all enabled plugins).
+    #[serde(default)]
+    pub plugins: Vec<String>,
+}
+
+/// Watched library directory bound to a plugin by name.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LibraryConfig {
+    /// Local filesystem directory to observe read-only.
+    pub path: PathBuf,
+    /// Name of the plugin owning media in this library.
+    pub plugin: String,
+}
+
+/// Configuration entry for one WASM plugin.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PluginConfig {
+    /// Unique plugin name (matches `plugin.toml`'s `[plugin].name`).
+    pub name: String,
+    /// Path to the `.wasm` component file.
+    #[serde(default)]
+    pub path: PathBuf,
+    /// Whether the plugin is active.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Plugin-declared non-secret preferences.
+    #[serde(default)]
+    pub settings: BTreeMap<String, String>,
+    /// User-approved capability grants intersected with the plugin manifest.
+    #[serde(default)]
+    pub grants: PluginGrantsConfig,
+}
+
+/// Capability grants assigned to a plugin in the application config.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PluginGrantsConfig {
+    /// Operator-approved HTTPS base URL for the metadata proxy.
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+    /// Allowed outbound HTTPS hostnames for sans-IO enrichment.
+    #[serde(default)]
+    pub http_hosts: Vec<String>,
+    /// Named credential sources that the host may attach to requests.
+    #[serde(default)]
+    pub credentials: BTreeMap<String, CredentialGrantConfig>,
+}
+
+/// Source reference for a host-held plugin credential.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CredentialGrantConfig {
+    /// Environment variable containing the credential value.
+    #[serde(default)]
+    pub secret_env: Option<String>,
+    /// File path containing the credential value.
+    #[serde(default)]
+    pub secret_file: Option<PathBuf>,
+    /// Forbidden inline credential literal; rejected during validation.
+    #[serde(default)]
+    pub secret: Option<String>,
+}
+
+/// Download client configurations.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ClientsConfig {
+    /// Optional qBittorrent integration.
+    #[serde(default)]
+    pub qbittorrent: Option<QbittorrentConfig>,
+    /// Optional SABnzbd integration.
+    #[serde(default)]
+    pub sabnzbd: Option<SabnzbdConfig>,
+}
+
+/// qBittorrent client configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QbittorrentConfig {
+    /// Whether qBittorrent integration is active.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Base URL of qBittorrent WebUI API.
+    pub url: String,
+    /// qBittorrent username.
+    #[serde(default)]
+    pub username: String,
+    /// Environment variable holding qBittorrent password.
+    #[serde(default)]
+    pub password_env: Option<String>,
+    /// File path holding qBittorrent password.
+    #[serde(default)]
+    pub password_file: Option<PathBuf>,
+    /// Forbidden inline password literal; rejected during validation.
+    #[serde(default)]
+    pub password: Option<String>,
+    /// Client polling interval in seconds.
+    #[serde(default = "default_client_poll_interval_secs")]
+    pub poll_interval_secs: u64,
+}
+
+/// SABnzbd client configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SabnzbdConfig {
+    /// Whether SABnzbd integration is active.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Base URL of SABnzbd API.
+    pub url: String,
+    /// Optional category configured in SABnzbd.
+    #[serde(default)]
+    pub category: Option<String>,
+    /// Environment variable holding SABnzbd API key.
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+    /// File path holding SABnzbd API key.
+    #[serde(default)]
+    pub api_key_file: Option<PathBuf>,
+    /// Forbidden inline API key literal; rejected during validation.
+    #[serde(default)]
+    pub api_key: Option<String>,
+    /// Client polling interval in seconds.
+    #[serde(default = "default_client_poll_interval_secs")]
+    pub poll_interval_secs: u64,
+}
+
+/// Indexer definition storage and update settings.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DefinitionsConfig {
+    /// Directory containing runtime indexer definitions.
+    #[serde(default = "default_definitions_dir")]
+    pub dir: PathBuf,
+    /// Optional HTTPS update index URL (post-v1 updates).
+    #[serde(default)]
+    pub source: Option<String>,
+    /// Environment variable containing the pinned public verification key.
+    #[serde(default)]
+    pub pinned_key_env: Option<String>,
+    /// File path containing the pinned public verification key.
+    #[serde(default)]
+    pub pinned_key_file: Option<PathBuf>,
+    /// Forbidden inline key literal; rejected during validation.
+    #[serde(default)]
+    pub pinned_key: Option<String>,
+    /// Automatic application of pending updates (off by default).
+    #[serde(default)]
+    pub auto_update: bool,
+}
+
+impl Default for DefinitionsConfig {
+    fn default() -> Self {
+        Self {
+            dir: default_definitions_dir(),
+            source: None,
+            pinned_key_env: None,
+            pinned_key_file: None,
+            pinned_key: None,
+            auto_update: false,
+        }
+    }
+}
+
+impl Config {
+    /// Loads and validates configuration from a Pkl or TOML file on disk.
+    pub fn from_file(path: &Path) -> Result<Self> {
+        if path.extension().is_some_and(|ext| ext == "pkl") {
+            let path = path
+                .canonicalize()
+                .with_context(|| format!("cannot open {}", path.display()))?;
+            let root = path.parent().context("configuration must be a file")?;
+            // Render the module directly, ignoring any custom output renderer.
+            let result = std::process::Command::new("pkl")
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .args([
+                    "eval",
+                    "--no-project",
+                    "--settings",
+                    "pkl:settings",
+                    "--root-dir",
+                ])
+                .arg(root)
+                .args([
+                    "--allowed-modules",
+                    "pkl:,file:,repl:text",
+                    "--allowed-resources",
+                    "^$",
+                    "--timeout",
+                    "5",
+                    "-x",
+                    "new JsonRenderer {}.renderValue(module)",
+                ])
+                .arg(&path)
+                .output()
+                .context(
+                    "cannot start pkl. Install the Pkl CLI or select a TOML file with --config",
+                )?;
+            // Evaluator diagnostics can contain source literals. Keep only the location.
+            if !result.status.success() {
+                let stderr = String::from_utf8_lossy(&result.stderr);
+                let line = stderr
+                    .lines()
+                    .find_map(|line| line.split_once(" | ")?.0.trim().parse::<usize>().ok());
+                let location = line.map(|n| format!(" near line {n}")).unwrap_or_default();
+                anyhow::bail!(
+                    "Pkl evaluation failed for {}{location}. Check imports, field types and resource restrictions",
+                    path.display()
+                );
+            }
+            let cfg: Self = serde_json::from_slice(&result.stdout)
+                .context("Pkl module does not match Annatarr configuration")?;
+            cfg.validate()?;
+            return Ok(cfg);
+        }
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read config file '{}'", path.display()))?;
+        Self::from_toml_str(&raw)
+    }
+
+    /// Parses and validates configuration from a TOML string.
+    pub fn from_toml_str(raw: &str) -> Result<Self> {
+        let cfg: Self = toml::from_str(raw).context("failed to parse TOML configuration")?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Validates all configuration sections and returns every problem in one error.
+    pub fn validate(&self) -> std::result::Result<(), ConfigValidationError> {
+        let mut errors = Vec::new();
+
+        self.validate_app(&mut errors);
+        self.validate_api(&mut errors);
+        self.validate_plugins(&mut errors);
+        self.validate_feeds(&mut errors);
+        self.validate_indexers(&mut errors);
+        self.validate_libraries(&mut errors);
+        self.validate_clients(&mut errors);
+        self.validate_definitions(&mut errors);
+
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(ConfigValidationError { errors })
+        }
+    }
+
+    fn validate_app(&self, errors: &mut Vec<String>) {
+        if self.app.data_dir.as_os_str().is_empty() {
+            errors.push("app.data_dir must not be empty".to_owned());
+        }
+        let level = self.app.log_level.to_ascii_lowercase();
+        if !matches!(
+            level.as_str(),
+            "trace" | "debug" | "info" | "warn" | "error"
+        ) {
+            errors.push(format!(
+                "app.log_level '{}' must be one of: trace, debug, info, warn, error",
+                self.app.log_level
+            ));
+        }
+        if self.app.max_grabs_per_cycle == 0 {
+            errors.push("app.max_grabs_per_cycle must be greater than 0".to_owned());
+        }
+    }
+
+    fn validate_api(&self, errors: &mut Vec<String>) {
+        if self.api.unix_socket.as_os_str().is_empty() {
+            errors.push("api.unix_socket must not be empty".to_owned());
+        }
+        if let Some(http) = &self.api.http {
+            #[cfg(not(feature = "api-http"))]
+            errors.push(
+                "api.http is configured, but annatarr-core was built without the 'api-http' feature"
+                    .to_owned(),
+            );
+
+            match http.bind.parse::<SocketAddr>() {
+                Ok(addr) => {
+                    if !addr.ip().is_loopback() {
+                        errors.push(format!(
+                            "api.http.bind '{}' must be a loopback address (e.g. 127.0.0.1:7878)",
+                            http.bind
+                        ));
+                    }
+                }
+                Err(err) => {
+                    errors.push(format!("api.http.bind '{}' is invalid: {err}", http.bind));
+                }
+            }
+            validate_secret_ref(
+                "api.http.token",
+                http.token.as_deref(),
+                http.token_env.as_deref(),
+                http.token_file.as_deref(),
+                true,
+                errors,
+            );
+        }
+    }
+
+    fn validate_plugins(&self, errors: &mut Vec<String>) {
+        let mut names = BTreeSet::new();
+        for (idx, plugin) in self.plugins.iter().enumerate() {
+            let label = format!("plugins[{idx}]");
+            if plugin.name.trim().is_empty() {
+                errors.push(format!("{label}.name must not be empty"));
+            } else if !names.insert(plugin.name.clone()) {
+                errors.push(format!("duplicate plugin name '{}'", plugin.name));
+            }
+            if !plugin.enabled {
+                continue;
+            }
+            if plugin.path.as_os_str().is_empty() {
+                errors.push(format!(
+                    "{label} ('{}').path must not be empty",
+                    plugin.name
+                ));
+            }
+            if let Some(raw) = &plugin.grants.proxy_url
+                && crate::metadata::proxy_base(raw).is_err()
+            {
+                errors.push(format!("{label}.grants.proxy_url requires an HTTPS base URL without credentials, query or fragment"));
+            }
+            for host in &plugin.grants.http_hosts {
+                if !is_valid_hostname(host) {
+                    errors.push(format!(
+                        "plugins['{}'].grants.http_hosts entry '{}' must be a bare hostname (no scheme or path)",
+                        plugin.name, host
+                    ));
+                }
+            }
+            for (cred_name, grant) in &plugin.grants.credentials {
+                let cred_label =
+                    format!("plugins['{}'].grants.credentials.{cred_name}", plugin.name);
+                validate_secret_ref(
+                    &cred_label,
+                    grant.secret.as_deref(),
+                    grant.secret_env.as_deref(),
+                    grant.secret_file.as_deref(),
+                    true,
+                    errors,
+                );
+            }
+        }
+    }
+
+    fn validate_feeds(&self, errors: &mut Vec<String>) {
+        let mut seen = BTreeSet::new();
+        for (idx, feed) in self.feeds.iter().enumerate() {
+            let label = format!("feeds[{idx}]");
+            if feed.name.trim().is_empty() {
+                errors.push(format!("{label}.name must not be empty"));
+            } else if !seen.insert(feed.name.clone()) {
+                errors.push(format!("duplicate feed name '{}'", feed.name));
+            }
+            validate_https_url(&format!("{label}.url"), &feed.url, errors);
+            if feed.poll_interval_secs == 0 {
+                errors.push(format!("{label}.poll_interval_secs must be greater than 0"));
+            }
+            for p in &feed.plugins {
+                if p.trim().is_empty() {
+                    errors.push(format!("{label}.plugins must not contain empty names"));
+                }
+            }
+        }
+    }
+
+    fn validate_indexers(&self, errors: &mut Vec<String>) {
+        let mut seen = BTreeSet::new();
+        for (idx, indexer) in self.indexers.iter().enumerate() {
+            let label = format!("indexers[{idx}]");
+            if indexer.name.trim().is_empty() {
+                errors.push(format!("{label}.name must not be empty"));
+            } else if !seen.insert(indexer.name.clone()) {
+                errors.push(format!("duplicate indexer name '{}'", indexer.name));
+            }
+            validate_https_url(&format!("{label}.url"), &indexer.url, errors);
+            if !matches!(indexer.kind.as_str(), "torznab" | "newznab") {
+                errors.push(format!(
+                    "{label}.kind '{}' must be 'torznab' or 'newznab'",
+                    indexer.kind
+                ));
+            }
+            if indexer.poll_interval_secs == 0 {
+                errors.push(format!("{label}.poll_interval_secs must be greater than 0"));
+            }
+            validate_secret_ref(
+                &format!("{label}.api_key"),
+                indexer.api_key.as_deref(),
+                indexer.api_key_env.as_deref(),
+                indexer.api_key_file.as_deref(),
+                false,
+                errors,
+            );
+            for p in &indexer.plugins {
+                if p.trim().is_empty() {
+                    errors.push(format!("{label}.plugins must not contain empty names"));
+                }
+            }
+        }
+    }
+
+    fn validate_libraries(&self, errors: &mut Vec<String>) {
+        for (idx, lib) in self.library.iter().enumerate() {
+            let label = format!("library[{idx}]");
+            if lib.path.as_os_str().is_empty() {
+                errors.push(format!("{label}.path must not be empty"));
+            }
+            if lib.plugin.trim().is_empty() {
+                errors.push(format!("{label}.plugin must not be empty"));
+            }
+        }
+    }
+
+    fn validate_clients(&self, errors: &mut Vec<String>) {
+        if let Some(qbit) = &self.clients.qbittorrent {
+            validate_secret_ref(
+                "clients.qbittorrent.password",
+                qbit.password.as_deref(),
+                qbit.password_env.as_deref(),
+                qbit.password_file.as_deref(),
+                qbit.enabled,
+                errors,
+            );
+            if qbit.enabled {
+                validate_http_or_https_url("clients.qbittorrent.url", &qbit.url, errors);
+                if qbit.username.trim().is_empty() {
+                    errors.push(
+                        "clients.qbittorrent.username must not be empty when enabled".to_owned(),
+                    );
+                }
+                if qbit.poll_interval_secs == 0 {
+                    errors.push(
+                        "clients.qbittorrent.poll_interval_secs must be greater than 0".to_owned(),
+                    );
+                }
+            }
+        }
+
+        if let Some(sab) = &self.clients.sabnzbd {
+            validate_secret_ref(
+                "clients.sabnzbd.api_key",
+                sab.api_key.as_deref(),
+                sab.api_key_env.as_deref(),
+                sab.api_key_file.as_deref(),
+                sab.enabled,
+                errors,
+            );
+            if sab.enabled {
+                validate_http_or_https_url("clients.sabnzbd.url", &sab.url, errors);
+                if sab.poll_interval_secs == 0 {
+                    errors.push(
+                        "clients.sabnzbd.poll_interval_secs must be greater than 0".to_owned(),
+                    );
+                }
+            }
+        }
+    }
+
+    fn validate_definitions(&self, errors: &mut Vec<String>) {
+        if self.definitions.dir.as_os_str().is_empty() {
+            errors.push("definitions.dir must not be empty".to_owned());
+        }
+        if let Some(source) = &self.definitions.source {
+            validate_https_url("definitions.source", source, errors);
+        }
+        validate_secret_ref(
+            "definitions.pinned_key",
+            self.definitions.pinned_key.as_deref(),
+            self.definitions.pinned_key_env.as_deref(),
+            self.definitions.pinned_key_file.as_deref(),
+            false,
+            errors,
+        );
+    }
+}
+
+fn validate_secret_ref(
+    field_prefix: &str,
+    inline_literal: Option<&str>,
+    env_var: Option<&str>,
+    file_path: Option<&Path>,
+    required: bool,
+    errors: &mut Vec<String>,
+) {
+    if inline_literal.is_some() {
+        errors.push(format!(
+            "inline secret '{field_prefix}' is forbidden; use '{field_prefix}_env' or '{field_prefix}_file' instead"
+        ));
+    }
+    if let Some(var) = env_var
+        && var.trim().is_empty()
+    {
+        errors.push(format!("{field_prefix}_env must not be empty"));
+    }
+    if let Some(path) = file_path
+        && path.as_os_str().is_empty()
+    {
+        errors.push(format!("{field_prefix}_file must not be empty"));
+    }
+    if required && env_var.is_none() && file_path.is_none() {
+        errors.push(format!(
+            "missing credential for '{field_prefix}': set '{field_prefix}_env' or '{field_prefix}_file'"
+        ));
+    }
+}
+
+fn validate_https_url(field: &str, raw: &str, errors: &mut Vec<String>) {
+    match Url::parse(raw) {
+        Ok(url) => {
+            if url.scheme() != "https" {
+                errors.push(format!("{field} '{raw}' must use the https scheme"));
+            }
+            if url.host_str().is_none() {
+                errors.push(format!("{field} '{raw}' must include a host"));
+            }
+        }
+        Err(err) => errors.push(format!("{field} '{raw}' is not a valid URL: {err}")),
+    }
+}
+
+fn validate_http_or_https_url(field: &str, raw: &str, errors: &mut Vec<String>) {
+    match Url::parse(raw) {
+        Ok(url) => {
+            if !matches!(url.scheme(), "http" | "https") {
+                errors.push(format!("{field} '{raw}' must use http or https"));
+            }
+            if url.host_str().is_none() {
+                errors.push(format!("{field} '{raw}' must include a host"));
+            }
+        }
+        Err(err) => errors.push(format!("{field} '{raw}' is not a valid URL: {err}")),
+    }
+}
+
+fn is_valid_hostname(host: &str) -> bool {
+    !host.is_empty()
+        && !host.contains("://")
+        && !host.contains('/')
+        && !host.contains(char::is_whitespace)
+}
+
+fn default_data_dir() -> PathBuf {
+    PathBuf::from("./data")
+}
+
+fn default_log_level() -> String {
+    "info".to_owned()
+}
+
+fn default_dry_run() -> bool {
+    true
+}
+
+fn default_max_grabs_per_cycle() -> usize {
+    5
+}
+
+fn default_unix_socket() -> PathBuf {
+    PathBuf::from("./data/annatarr.sock")
+}
+
+fn default_poll_interval_secs() -> u64 {
+    900
+}
+
+fn default_client_poll_interval_secs() -> u64 {
+    30
+}
+
+fn default_indexer_kind() -> String {
+    "torznab".to_owned()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_definitions_dir() -> PathBuf {
+    PathBuf::from("./data/indexers")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_uses_safe_dry_run() {
+        let cfg = Config::default();
+        assert!(cfg.app.dry_run);
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn example_config_parses_and_validates() {
+        let example = include_str!("../../../config.example.toml");
+        let cfg = Config::from_toml_str(example).expect("example config must validate");
+        assert!(cfg.app.dry_run);
+        assert_eq!(cfg.plugins.len(), 3);
+        assert_eq!(cfg.feeds.len(), 1);
+        assert_eq!(cfg.indexers.len(), 1);
+    }
+
+    #[test]
+    fn validation_collects_multiple_errors_including_inline_secrets() {
+        let bad = r#"
+[app]
+data_dir = ""
+log_level = "verbose"
+max_grabs_per_cycle = 0
+
+[[feeds]]
+name = "insecure"
+url = "http://example.com/rss"
+poll_interval_secs = 0
+plugins = ["missing-plugin"]
+
+[[library]]
+path = "/media/shows"
+plugin = "missing-plugin"
+
+[clients.qbittorrent]
+enabled = true
+url = "ftp://localhost:8080"
+username = ""
+password = "literal-password"
+"#;
+        let err = Config::from_toml_str(bad).expect_err("bad config must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("app.data_dir"));
+        assert!(msg.contains("app.log_level"));
+        assert!(msg.contains("app.max_grabs_per_cycle"));
+        assert!(msg.contains("must use the https scheme"));
+
+        assert!(msg.contains("inline secret 'clients.qbittorrent.password' is forbidden"));
+    }
+}
