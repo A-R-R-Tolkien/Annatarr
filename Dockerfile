@@ -2,6 +2,7 @@ FROM rust:1-trixie AS builder
 WORKDIR /src
 COPY scripts/build-ffmpeg.sh scripts/
 RUN sh scripts/build-ffmpeg.sh
+COPY migrations/*.sql migrations/
 COPY . .
 RUN cargo build --locked --release -p annatarr -p annatarr-web \
     && target/release/annatarr --config container/config.toml config validate \
