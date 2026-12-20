@@ -1,0 +1,6 @@
+[app]
+data_dir = "/data"
+dry_run = true
+
+[api]
+unix_socket = "/data/annatarr.sock"

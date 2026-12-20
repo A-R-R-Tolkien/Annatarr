@@ -108,14 +108,11 @@ dependencies = [
  "blake3",
  "ciborium",
  "ed25519-dalek",
- "fastcdc",
  "hex",
- "rand 0.9.5",
  "reqwest",
  "semver",
  "serde",
  "tempfile",
- "tokio",
  "toml 0.8.23",
  "zstd 0.13.6",
 ]
@@ -1120,12 +1117,6 @@ dependencies = [
  "parking",
  "pin-project-lite",
 ]
-
-[[package]]
-name = "fastcdc"
-version = "3.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf51ceb43e96afbfe4dd5c6f6082af5dfd60e220820b8123792d61963f2ce6bc"
 
 [[package]]
 name = "fastrand"

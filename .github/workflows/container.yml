@@ -1,0 +1,52 @@
+name: Build Annatarr container
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  container:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build distroless image
+        run: docker build --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" -t annatarr:test .
+      - name: Verify daemon startup as nonroot
+        run: |
+          mkdir state
+          sudo chown 65532:65532 state
+          docker run -d --name smoke -v "$PWD/state:/data" annatarr:test
+          trap 'docker logs smoke && docker rm -f smoke' EXIT
+          for attempt in {1..30}; do
+            if test -S state/annatarr.sock; then
+              docker exec smoke /usr/local/bin/annatarr config validate
+              exit 0
+            fi
+            sleep 1
+          done
+          exit 1
+      - name: Publish tested image to GitHub Container Registry
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          tag=latest
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            tag="$GITHUB_REF_NAME"
+          fi
+          for version in "sha-$GITHUB_SHA" "$tag"; do
+            docker tag annatarr:test "$image:$version"
+            docker push "$image:$version"
+          done

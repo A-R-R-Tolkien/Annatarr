@@ -1,10 +1,11 @@
-name: Publish signed plugin repository
+name: Build plugins and test update client
 on:
   workflow_dispatch:
   push:
     paths:
       - "plugins/**"
-      - "plugin-repo/**"
+      - "crates/annatarr-registry/**"
+      - "config/plugin-source.toml"
       - "crates/annatarr-plugin-sdk/**"
       - "wit/**"
       - "Cargo.lock"
@@ -37,7 +38,7 @@ jobs:
           echo "$PKL_SHA256  $RUNNER_TEMP/pkl" | sha256sum --check
           chmod +x "$RUNNER_TEMP/pkl"
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
-      - name: Test the registry and rebuild the allowlisted components
+      - name: Test the update client and rebuild the bundled components
         run: |
           set -euo pipefail
           cargo test --locked -p annatarr-registry
@@ -50,53 +51,3 @@ jobs:
           path: components/*.wasm
           if-no-files-found: error
           retention-days: 2
-  publish:
-    needs: build
-    runs-on: ubuntu-latest
-    environment: plugin-signing
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@v4
-        with:
-          name: components
-          path: components
-      - name: Prepare publisher
-        run: |
-          set -euo pipefail
-          for name in movie-plugin show-plugin tmdb-discover; do
-            cp "components/${name//-/_}.wasm" "plugins/$name/"
-          done
-          cargo build --locked -p annatarr-registry
-      - name: Sign the catalog and all package hashes
-        env:
-          ANNATARR_PLUGIN_SIGNING_KEY: ${{ secrets.ANNATARR_PLUGIN_SIGNING_KEY }}
-          ANNATARR_PLUGIN_PUBLIC_KEY: ${{ vars.ANNATARR_PLUGIN_PUBLIC_KEY }}
-        run: target/debug/annatarr-registry publish
-      - name: Publish only static files on plugin-updates
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          dest="$RUNNER_TEMP/registry"
-          git init -b plugin-updates "$dest"
-          cd "$dest"
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
-          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
-          echo "::add-mask::$auth"
-          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth"
-          if [[ -n "$(git ls-remote --heads origin refs/heads/plugin-updates)" ]]; then
-            git fetch --depth=1 origin plugin-updates
-            git checkout -B plugin-updates FETCH_HEAD
-          fi
-          cp -R "$GITHUB_WORKSPACE/plugin-repo/dist/chunks" .
-          cp "$GITHUB_WORKSPACE/plugin-repo/dist/catalog.signed" .
-          git add chunks catalog.signed
-          if git diff --cached --quiet; then exit 0; fi
-          git commit -m "Publish signed plugins for $GITHUB_SHA"
-          git push origin HEAD:refs/heads/plugin-updates

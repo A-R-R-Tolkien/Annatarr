@@ -1,0 +1,16 @@
+**
+!Cargo.toml
+!Cargo.lock
+!config.example.toml
+!config.example.pkl
+!config/annatarr.pkl
+!config/plugin-source.toml
+!container/config.toml
+!scripts/build-ffmpeg.sh
+!crates/**
+!plugins/**/Cargo.toml
+!plugins/**/*.rs
+!wit/**
+**/target/**
+**/*.secret
+**/*.ed25519-seed

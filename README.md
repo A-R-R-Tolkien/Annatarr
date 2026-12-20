@@ -34,6 +34,36 @@ make build
 make test
 ```
 
+## Linux builds and distroless container
+
+Both GitHub Actions workflows run on pull requests, pushes to `main`, `v*` tags
+and manual dispatch. **Build Annatarr** uploads a Linux amd64 tarball containing
+`annatarr` and `annatarr-web`, plus a SHA-256 checksum. The binaries use Debian
+13 glibc and link the project's minimal FFmpeg libraries statically.
+
+**Build Annatarr container** checks daemon startup and socket creation. Only
+pushes publish to `ghcr.io/<owner>/<repository>` (lowercase) using the workflow
+token with package write access. Each push gets a `sha-<full-commit>` tag.
+Main also updates `latest` and version tags retain their names.
+
+Build and run the headless daemon locally with Docker BuildKit:
+
+```bash
+docker build -t annatarr:local .
+docker run -d --name annatarr -v annatarr-data:/data annatarr:local
+docker logs annatarr
+docker exec annatarr /usr/local/bin/annatarr plugins update movie-plugin
+```
+
+The distroless image runs as UID/GID 65532. Keep `/data` writable by that
+user for SQLite, signed plugins and the API socket. The default configuration
+starts in dry-run mode without feeds or enabled plugins. To enable an installed
+plugin, edit a copy of [container/config.toml](container/config.toml) with its
+WASM path under `/data/plugins`, then recreate the container with the same
+volume and `-v "$PWD/config.toml:/config.toml:ro"`. Mount media paths separately.
+The image uses TOML and omits the Pkl CLI. Run the optional web binary separately
+with access to the shared socket and `--socket /data/annatarr.sock`.
+
 ## Running without plugins
 
 Annatarr can start with no plugin entries. Set `enabled = false` or remove the
@@ -513,6 +543,25 @@ The daemon needs its default `torznab` feature for remote searches.
 
 ## Signed plugin updates
 
-See the [plugin repository setup](plugin-repo/README.md) for signing,
-GitHub publishing, local sources and the `annatarr plugins check-updates` and
-`annatarr plugins update <name>` commands.
+Annatarr reads signed updates from the `plugin-updates` branch of
+[A-R-R-Tolkien/annatarr-plugins](https://github.com/A-R-R-Tolkien/annatarr-plugins).
+The main application workflow builds the WASM artifacts and tests the client.
+Signing and publication run in the separate plugin repository.
+
+The CLI embeds [config/plugin-source.toml](config/plugin-source.toml) at build
+time. The default source stays fixed even when running from a fork or GitHub
+Actions. Set `ANNATARR_PLUGIN_PUBLIC_KEY` to the trusted publisher's 32-byte
+hex public key. For a private repository, also provide
+`ANNATARR_PLUGIN_READ_TOKEN` with read-only Contents access to the plugin
+repository. The access token cannot replace the signature verification key.
+
+```sh
+annatarr plugins check-updates
+annatarr plugins update show-plugin
+```
+
+Both commands accept `--source config/plugin-source.local.toml` for a runtime
+override. To use a local catalog, copy the default source file and add
+`directory = "/path/to/annatarr-plugins/dist"`. Signature checks still apply.
+On first install, point the configured plugin path at the managed WASM path
+printed by the command. Restart the daemon to load the updated component.

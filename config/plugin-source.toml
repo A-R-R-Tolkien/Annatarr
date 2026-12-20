@@ -1,0 +1,6 @@
+# The publisher lives in a separate repository from the application.
+detect_repository = false
+repository = "A-R-R-Tolkien/annatarr-plugins"
+branch = "plugin-updates"
+# Pin the publisher's public key here or set ANNATARR_PLUGIN_PUBLIC_KEY.
+public_key = "6e94a2c1113260bdb265cc1d0f116a9a28cc33c51879e42e97bff032b1d2cc29"

@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
-    "plugin-repo",
+    "crates/annatarr-registry",
     "crates/annatarr-core",
     "crates/annatarr",
     "crates/annatarr-plugin-sdk",

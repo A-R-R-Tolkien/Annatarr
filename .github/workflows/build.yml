@@ -1,0 +1,29 @@
+name: Build Annatarr
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build release binaries
+        run: docker build --target binaries --output type=local,dest=dist .
+      - name: Package executables and checksum
+        run: |
+          tar -C dist -czf annatarr-linux-amd64.tar.gz annatarr annatarr-web
+          sha256sum annatarr-linux-amd64.tar.gz > annatarr-linux-amd64.tar.gz.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: annatarr-linux-amd64
+          path: annatarr-linux-amd64.tar.gz*
+          if-no-files-found: error

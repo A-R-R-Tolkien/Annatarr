@@ -1,0 +1,19 @@
+[package]
+name = "annatarr-registry"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "Client for signed Annatarr plugin updates"
+
+[dependencies]
+anyhow.workspace = true
+blake3 = "1"
+ciborium = "0.2"
+ed25519-dalek = "2"
+hex.workspace = true
+reqwest.workspace = true
+semver = "1"
+serde.workspace = true
+tempfile = "3"
+toml.workspace = true
+zstd = "0.13"

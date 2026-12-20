@@ -6,7 +6,7 @@ license.workspace = true
 description = "annatarr daemon and CLI"
 
 [dependencies]
-annatarr-registry = { path = "../../plugin-repo" }
+annatarr-registry = { path = "../annatarr-registry" }
 anyhow.workspace = true
 clap.workspace = true
 annatarr-core = { path = "../annatarr-core" }
