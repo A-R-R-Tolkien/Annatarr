@@ -1,0 +1,26 @@
+amends "../../schema.pkl"
+
+media_type = "show"
+display_name = "TV Shows"
+hierarchy { "season"; "episode" }
+fields {
+  new { name = "poster_path"; label = "TMDB poster path"; kind = "text"; group = "Artwork"; widget = "text" }
+  new { name = "tvmaze_id"; label = "TVMaze ID"; kind = "text"; searchable = true; group = "Identifiers" }
+  new { name = "tmdb_id"; label = "TMDB ID"; kind = "text"; searchable = true; group = "Identifiers" }
+  new { name = "overview"; label = "Overview"; kind = "text"; group = "Metadata"; widget = "textarea" }
+  new { name = "first_air_date"; label = "First aired"; kind = "date"; group = "Metadata"; widget = "date" }
+  new { name = "genres"; label = "Genres"; kind = "text"; searchable = true; group = "Metadata" }
+  new { name = "network"; label = "Network"; kind = "text"; searchable = true; group = "Metadata" }
+  new { name = "entity_metadata"; label = "Entity metadata"; kind = "strings" }
+  new { name = "season"; label = "Season"; kind = "int"; group = "Episode"; widget = "text" }
+  new { name = "episode"; label = "Episode"; kind = "int"; group = "Episode"; widget = "text" }
+  new { name = "air_date"; label = "Air Date"; kind = "date"; group = "Episode"; widget = "date" }
+  new { name = "tvdb_id"; label = "TVDB ID"; kind = "text"; searchable = true; group = "Identifiers"; widget = "text" }
+  new { name = "status"; label = "Status"; kind = "text"; group = "Tracking"; widget = "select" }
+  new { name = "quality_cutoff"; label = "Quality Cutoff"; kind = "text"; group = "Quality"; widget = "select" }
+  new { name = "tags"; label = "Tags"; kind = "text"; searchable = true; group = "General"; widget = "text" }
+  new { name = "notes"; label = "Notes"; kind = "text"; group = "General"; widget = "textarea" }
+}
+qualities = import("quality.pkl").levels
+ui = import("ui.pkl").layout
+settings = import("settings.pkl").controls

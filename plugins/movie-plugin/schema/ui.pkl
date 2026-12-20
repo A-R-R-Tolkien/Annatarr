@@ -1,0 +1,14 @@
+import "../../schema.pkl" as spec
+
+layout = new spec.Layout {
+  icon = "film"
+  library {
+    layout = "poster_grid"
+    columns { "year"; "runtime"; "release_date"; "quality_cutoff" }
+    subtitle = "year"
+    badges { "runtime"; "quality_cutoff" }
+  }
+  sections {
+    new { component = "metadata_panel"; fields { "year"; "runtime"; "overview" } }
+  }
+}

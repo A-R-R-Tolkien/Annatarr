@@ -1,0 +1,166 @@
+package annatarr:plugin@0.2.0;
+
+interface types {
+    variant prop-value {
+        text(string),
+        int(s64),
+        real(f64),
+        flag(bool),
+        strings(list<string>),
+    }
+    record property { key: string, value: prop-value }
+
+    // Schema: how a plugin describes its media type
+    record field-def {
+        name: string,
+        label: string,
+        kind: string,             // text | int | real | flag | strings | date
+        required: bool,
+        searchable: bool,
+        group: option<string>,    // UI hint
+        widget: option<string>,   // UI hint: text | select | date | textarea
+    }
+    record quality-def { label: string, rank: u32 }
+    record media-schema {
+        media-type: string,
+        display-name: string,
+        fields: list<field-def>,
+        qualities: list<quality-def>,   // host orders by rank, never interprets labels
+    }
+
+    // Data passed in
+    record media-item {
+        id: u64,
+        title: string,
+        monitored: bool,
+        properties: list<property>,
+    }
+    record release-entry {
+        id: u64,
+        title: string,
+        link: string,
+        published: string,        // ISO 8601
+        indexer: string,
+        size-bytes: option<u64>,
+    }
+    record file-info {
+        path: string,
+        size-bytes: u64,
+        quality: option<string>,
+    }
+
+    // Data returned
+    record parsed-release {
+        media-title: string,
+        quality: option<string>,        // must be a label from the schema
+        release-group: option<string>,
+        properties: list<property>,     // e.g. season, episode, year
+        raw: string,
+    }
+    enum match-decision { no-match, matched, ambiguous }
+    record match-result {
+        decision: match-decision,
+        matched-item: option<u64>,
+        reason: string,
+        parsed: parsed-release,
+    }
+    enum action { skip, grab, upgrade, manual-review }
+    record verdict { action: action, reason: string }
+}
+
+interface enrich {
+    use types.{media-item, property};
+
+    record http-request {
+        id: u32,
+        url: string,                             // https only
+        headers: list<tuple<string, string>>,    // host rejects auth-related headers
+        credential: option<string>,              // name of a host-held secret
+    }
+    variant fetch-error { timeout, blocked, too-large, network }
+    record http-response {
+        id: u32,
+        status: u16,
+        body: list<u8>,
+        error: option<fetch-error>,
+    }
+    record need-more {
+        requests: list<http-request>,
+        state: list<u8>,                         // opaque; host stores and returns it
+    }
+    variant step {
+        need(need-more),
+        done(list<property>),
+        failed(string),
+    }
+
+    enrich-step: func(
+        item: media-item,
+        state: option<list<u8>>,
+        responses: list<http-response>,
+    ) -> step;
+}
+
+interface host {
+    log: func(level: string, message: string);
+}
+
+world media-plugin {
+    use types.{media-schema, media-item, release-entry, file-info, parsed-release, match-result, verdict};
+
+    import host;
+    export enrich;
+
+    export describe: func() -> media-schema;
+    export parse-release: func(title: string) -> parsed-release;
+    export match-release: func(release: release-entry, library: list<media-item>) -> match-result;
+    export evaluate: func(
+        release: release-entry,
+        parsed: parsed-release,
+        item: media-item,
+        existing: list<file-info>,
+    ) -> verdict;
+}
+
+// Additive extension. Hosts also accept the original flat media-plugin world.
+world hierarchical-media-plugin {
+    include media-plugin;
+    export describe-hierarchy: func() -> list<string>;
+}
+
+// Optional additive exports. Schema documents are bounded JSON. Configuration
+// is applied to each new instance, never to the host environment.
+world configurable-media-plugin {
+    include hierarchical-media-plugin;
+    export describe-ui: func() -> string;
+    export describe-settings: func() -> string;
+    export configure: func(values: list<tuple<string, string>>);
+}
+
+// Standalone providers need no media parsing or evaluation exports.
+world discovery-plugin {
+    use enrich.{http-response, need-more};
+    record feed {
+        id: string,
+        title: string,
+        media-type: string,
+    }
+    record recommendation {
+        title: string,
+        year: option<u16>,
+        overview: string,
+        poster: option<string>,
+        external-ids: list<tuple<string, string>>,
+    }
+    record page {
+        items: list<recommendation>,
+        next-page: option<u32>,
+    }
+    variant discovery-step {
+        need(need-more),
+        done(page),
+        failed(string),
+    }
+    export list-feeds: func() -> list<feed>;
+    export discover: func(feed-id: string, number: u32, responses: list<http-response>, state: list<u8>) -> discovery-step;
+}

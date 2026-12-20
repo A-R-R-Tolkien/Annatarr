@@ -1,0 +1,18 @@
+amends "../../schema.pkl"
+
+media_type = "movie"
+display_name = "Movies"
+fields {
+  new { name = "match_candidates"; label = "Search results"; kind = "strings" }
+  new { name = "poster_path"; label = "TMDB poster path"; kind = "text"; group = "Artwork"; widget = "text" }
+  new { name = "year"; label = "Year"; kind = "int"; required = true; searchable = true; group = "Details"; widget = "text" }
+  new { name = "tmdb_id"; label = "TMDB ID"; kind = "text"; searchable = true; group = "Identifiers"; widget = "text" }
+  new { name = "imdb_id"; label = "IMDb ID"; kind = "text"; searchable = true; group = "Identifiers"; widget = "text" }
+  new { name = "runtime"; label = "Runtime (min)"; kind = "int"; group = "Details"; widget = "text" }
+  new { name = "release_date"; label = "Release Date"; kind = "date"; group = "Details"; widget = "date" }
+  new { name = "overview"; label = "Overview"; kind = "text"; group = "Details"; widget = "textarea" }
+  new { name = "quality_cutoff"; label = "Quality Cutoff"; kind = "text"; group = "Quality"; widget = "select" }
+}
+qualities = import("quality.pkl").levels
+ui = import("ui.pkl").layout
+settings = import("settings.pkl").controls

@@ -1,0 +1,12 @@
+[package]
+name = "tmdb-discover"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+annatarr-plugin-sdk = { path = "../../crates/annatarr-plugin-sdk" }
+serde_json.workspace = true

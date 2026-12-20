@@ -1,0 +1,14 @@
+[plugin]
+name = "tmdb-discover"
+api = "0.2"
+version = "0.1.0"
+description = "TMDB movie recommendations"
+
+[capabilities.discover]
+allow_hosts = ["api.themoviedb.org"]
+max_rounds = 2
+max_requests_per_step = 1
+max_response_bytes = 2000000
+
+[credentials.tmdb]
+attach = "bearer"

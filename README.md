@@ -1,0 +1,518 @@
+# Annatarr
+
+A headless, plugin-driven media release monitor written in Rust.
+
+The host (`annatarr-core` / `annatarr`) handles configuration, SQLite persistence, scheduling, SSRF-hardened HTTP fetching, download client orchestration, filesystem observation, and local API serving. Sandboxed **WebAssembly Component Model** plugins define schemas, parse release titles, evaluate upgrades, and perform metadata lookups. The host handles movie confirmation and local duration checks.
+
+## Architecture & Guarantees
+
+- Libraries and feeds bind to plugins by name. The UI uses plugin-exported schemas and provides a dedicated movie match picker.
+- **Zero-IO WASM sandbox**: Plugins target `wasm32-wasip2` against `wit/world.wit` (`annatarr:plugin@0.2.0`). The host uses `wasmtime` with a fresh `Store` and instance per call, zero WASI filesystem/env/network capabilities, `StoreLimits` memory caps, fuel metering, epoch interruption, timeouts, and output validation.
+- **Sans-IO enrichment**: Plugins request HTTP calls declaratively via `enrich-step`. Only the host executes outbound requests through `SafeHttpFetcher`, enforcing HTTPS-only, effective host allowlists, DNS-pinning SSRF protection, redirect re-checks, header hygiene, rate limits, caching, secret attachment, and `http_audit` logging.
+- **Safe by default**: `app.dry_run = true` out of the box; no grabs are sent to qBittorrent or SABnzbd until explicitly disabled.
+- **Optional components**: `annatarr-web` is a separate binary speaking to `annatarr` solely over the Unix domain socket. Cargo features on `annatarr-core` (`fs-watch`, `qbittorrent`, `sabnzbd`, `torznab`, `api-http`) let you compile out unneeded modules.
+
+## Building & Testing
+
+Prerequisites: Rust toolchain with `wasm32-wasip2` target (`rustup target add wasm32-wasip2`) and the Pkl CLI for building the reference plugins and running configuration tests.
+
+The Rust daemon calls FFmpeg in process through a small C binding. Install a C
+compiler, pkg-config and development libraries for libavformat, libavcodec and
+libavutil. Alternatively, run `scripts/build-ffmpeg.sh` before the first build
+to compile the minimal static libraries locally. This Linux build needs curl,
+sha256sum, tar, xz and make. Repeat after deleting `target/native`. No ffmpeg or
+ffprobe executable is needed at runtime.
+
+```bash
+# Build all WASM plugins and stage them next to their plugin.toml manifests
+make build-plugins
+
+# Build the entire workspace (core, CLI, SDK, plugins, optional web UI)
+make build
+
+# Run all unit, sandbox, plugin, enrichment replay, web UI, and integration tests
+make test
+```
+
+## Running without plugins
+
+Annatarr can start with no plugin entries. Set `enabled = false` or remove the
+plugin entry and restart the daemon. Library folders and source bindings can stay
+in the configuration. Feeds and indexers pause when none of their bound plugins
+are active. Unbound sources run when at least one plugin is active. Check the
+spelling of bindings if a source unexpectedly stays idle.
+
+Disabling a plugin preserves its database records. Enable it again under the same
+name and restart to resume. An explicitly enabled plugin still needs a valid
+WASM file and manifest.
+
+To permanently remove records, back up the database, open **Plugin settings →
+Retained plugin data**, expand **Review deletion**, and type the exact plugin
+name. Deletion removes the plugin's titles, monitoring choices, folder and file
+records, candidates, grab history and saved preferences. It leaves media files,
+configuration, shared releases and logs intact. It does not cancel downloads.
+Configured folders will be registered again if you re-enable the plugin.
+
+## Try the web UI
+
+Run `just demo` from the repository root with Python 3, Rust, the WASI target
+and Pkl installed. Open http://127.0.0.1:8088 and sign in as `admin`. The
+terminal prints a temporary password unless you supplied `ANNATARR_WEB_PASSWORD`.
+This starts a disposable dry-run database with sample files and no configured
+feeds, metadata grants or clients. Ctrl+C stops both processes and discards the demo.
+
+- In Movies or TV Shows, choose **Add to Movies** or **Add to TV Shows**.
+  **Add new** tracks a title without a file. In **Import and match**, enter a server folder and review unlinked movies. The demo starts with all files linked.
+  Select a movie quality badge or an episode to view its path and size.
+- Open **TV Shows → Glass Harbor** and expand the seasons. Pause a season and
+  check the child monitoring labels. Choose **Edit** to change the quality
+  cutoff, add tags or notes, or toggle monitoring for the whole series.
+- Movies and TV Shows open in **Posters**. Use **View** to switch to **Covers**
+  or **Table**. Filtering keeps the selected view.
+  The demo includes original sample posters. For movies using Radarr or TMDB and shows using TMDB, **Refresh metadata**
+  saves the poster path. Browsers load posters directly from image.tmdb.org
+  without a referrer. Titles without artwork retain their title cards.
+- In **Plugin settings**, change the default cutoff, upgrade policy or TMDB
+  language. Save, revisit the page, then try **Restore defaults**.
+
+To run against the normal configuration and persistent database, stop the demo
+and use `ANNATARR_WEB_PASSWORD='your-local-password' just webui` with the default
+socket. This runs pending migrations and starts configured polling. Back up the
+database before upgrading. Restarting a demo always starts fresh.
+
+## Metadata providers
+
+In **Administration → Metadata**, select a provider for each library and click
+**Save provider**. For a movie, use **Find match** to confirm the identity first. **Refresh metadata** reuses the saved provider ID. Settings are
+saved per plugin. Refreshes send the title or provider ID to the selected service.
+The offline demo has no network grants. Existing installations can merge the
+host lists from [config.example.pkl](config.example.pkl) and restart the daemon.
+
+| Provider | Library | Identifier under Edit | Authentication |
+|---|---|---|---|
+| TMDB Direct (default) | Movies, TV Shows | TMDB ID | TMDB key or token |
+| Radarr Skyhook | Movies | TMDB ID | None |
+| Sonarr Skyhook | TV Shows | TVDB ID | None |
+| TVMaze | TV Shows | TVMaze ID | None |
+| Custom proxy | Movies, TV Shows | TMDB ID for movies, TVDB ID for shows | Optional bearer token |
+
+For TV shows without an ID, the keyless adapters look for a unique normalized title. For ambiguous titles, enter an ID in **Edit**. Skyhook uses the English series routes. These hosted services
+are operated by Sonarr and Radarr. Third-party access terms and availability
+are unconfirmed. [TVMaze](https://www.tvmaze.com/api) supplies numbered
+episodes under [CC BY-SA](https://creativecommons.org/licenses/by-sa/4.0/).
+
+### Custom proxy
+
+Set the base URL under the appropriate plugin's grants in `config.pkl`.
+Keep any existing grants for other providers. The proxy needs a public HTTPS
+address. Private and loopback hosts are blocked by the daemon's network policy.
+
+```pkl
+grants {
+  proxy_url = "https://metadata.example.org/api/"
+  credentials {
+    ["proxy"] { secret_env = "METADATA_PROXY_TOKEN" }
+  }
+}
+```
+
+Omit the proxy credential for a keyless service. Restart the daemon, then
+choose **Custom proxy** in Metadata. Movies use `v1/search?q=…` and
+`v1/movie/{tmdbId}` with Radarr-compatible JSON. TV uses
+`v1/tvdb/search/en/?term=…` and `v1/tvdb/shows/en/{tvdbId}` with
+Sonarr-compatible JSON. Annatarr appends these paths to the base URL.
+The proxy never receives the TMDB Direct credential.
+
+### Discover movies
+
+Build with `just build-plugins` or `make build-plugins`. Existing installations can
+copy the `tmdb-discover` entry and grants from [config.example.pkl](config.example.pkl)
+or [config.example.toml](config.example.toml) and restart the daemon. Enable a
+media plugin that exposes `movie`. Configure TMDB Direct under **Administration →
+Metadata** or supply the read access token through `TMDB_API_KEY`.
+
+Open **Discover** to browse trending, popular, top-rated and upcoming movies.
+These feeds use public rankings. Annatarr checks external IDs locally to mark
+movies already in your library. **Preview & add** opens the existing movie
+match flow, where you review and confirm the movie before it is added.
+
+Each feed declares a single media type. The daemon lists a feed only while at
+least one healthy, enabled media plugin exposes that exact type. This works
+independently of plugin names and load order. If there are no compatible feeds,
+the sidebar hides Discover and direct feed requests return HTTP 404.
+
+To build another provider, implement `annatarr_plugin_sdk::discovery::Guest`
+and invoke `export_discovery!` as in [tmdb-discover](plugins/tmdb-discover/src/lib.rs).
+Declare `[capabilities.discover]` in the manifest and omit `plugin.media_type`.
+The standalone [WIT world](wit/world.wit) uses the existing 0.2 package.
+Return at most 32 feeds from `list-feeds` and up to 50 results per page from
+`discover`. External ID keys match library properties such as `tmdb_id`.
+HTTP requests run through the host's grant checks and cache. Providers never
+receive the library or its credentials.
+
+- `GET /api/v1/discovery/feeds` lists compatible feeds.
+- `GET /api/v1/discovery?plugin=tmdb-discover&feed=trending&page=1` reads a page.
+
+### TMDB Direct
+
+Start the persistent app with `just webui`. Under **Administration → Metadata**,
+paste your [TMDB API key or API Read Access Token](https://www.themoviedb.org/settings/api)
+and choose **Test & save**. Annatarr validates it with TMDB before replacing any
+saved credential. Movies and TV Shows share the credential immediately.
+
+The daemon stores it in plaintext in an owner-only `tmdb.secret` file inside
+the data directory. Exclude this file from source control and shared backups.
+**Remove saved credential** deletes the file and restores any credentials
+loaded from the environment or configured files at startup. The optional
+`TMDB_API_KEY` environment variable still expects the API Read Access Token.
+
+For existing configurations, copy the show plugin's `grants` block from
+[config.example.pkl](config.example.pkl). The offline demo has no network grants.
+Open **TV Shows**, choose a series and click **Refresh metadata**. To disambiguate
+a title, use **Edit** to enter the numeric TMDB series ID from its TV page.
+Choose the language under **Plugin settings**. Refresh again after changing it.
+
+The plugin requests series details and up to 42 seasons including specials.
+It adds episodes and updates titles and air dates without deleting old entries
+or changing file links and monitoring choices. Counts include known episodes
+without files. The provider does not supply artwork to this UI yet.
+
+This product uses the TMDB API but is not endorsed or certified by TMDB.
+
+## Embedded plugin schemas
+
+The reference plugins keep their lowercase Pkl files under `schema/`. See the
+[show layout](plugins/show-plugin/schema/ui.pkl) and
+[movie preferences](plugins/movie-plugin/schema/settings.pkl). Their build scripts
+evaluate `media.pkl` and its imports against [the shared types](plugins/schema.pkl).
+Rebuild with `just build-plugins` and restart the daemon after editing them.
+The runtime needs only the WASM and its sibling `plugin.toml` for each plugin.
+
+`describe` supplies fields and ranked qualities. Optional `describe-ui` and
+`describe-settings` exports return JSON strings limited to 64 KiB each.
+The host checks component names, field references, available choices and defaults.
+A plugin with no layout uses a table. Plugins with settings receive validated
+string pairs through `configure` on each fresh instance. The Rust SDK exposes
+these with `annatarr_plugin_sdk::setting("name")`. Keep credentials in host grants.
+
+The web form uses select and toggle definitions. Values are installation-wide.
+Precedence from lowest to highest is embedded defaults, the plugin's `settings`
+mapping in `config.pkl`, then saved web preferences. For example, inside the
+movie plugin entry:
+
+```pkl
+settings {
+  ["language"] = "en-AU"
+  ["allow_upgrades"] = "false"
+  ["quality_cutoff"] = "1080p-bluray"
+}
+```
+
+Update the local `config/annatarr.pkl` schema on older installations before adding
+that mapping. Plugin-dependent choices are validated when the component loads.
+The API exposes definitions and effective values through `GET /api/v1/schemas`.
+`PUT /api/v1/plugins/{name}/settings` replaces saved overrides with a JSON object
+of string pairs. An empty object restores configured defaults. A media item's
+own quality cutoff wins over the plugin default.
+
+## Configuration
+
+Annatarr looks for `config.pkl` in the working directory. If it is absent,
+Annatarr reads `config.toml`. Use `--config PATH` to select a file explicitly.
+Invalid Pkl stops startup even when a TOML file exists.
+
+Install the [Pkl CLI](https://pkl-lang.org/main/current/pkl-cli/index.html)
+on the daemon's PATH for Pkl files and the configuration tests. Development uses
+Pkl 0.32.1. Prebuilt binaries can use TOML without Pkl.
+
+```bash
+annatarr config init       # Create config.pkl and config/annatarr.pkl
+annatarr config validate   # Check types and runtime policy
+annatarr config show       # Print effective JSON with URLs masked
+```
+
+For an existing TOML installation, use `annatarr config migrate` instead of
+`config init`. Migration checks that both files produce the same effective settings
+before publishing the new file. It preserves the original TOML file and refuses to
+overwrite the destination. Comments are not converted. For custom locations use
+`annatarr --config old.toml config migrate --output settings.pkl`.
+
+Use lowercase filenames and snake_case keys. Edit [config.example.pkl](config.example.pkl)
+as a reference. Its first line loads the [schema](config/annatarr.pkl) relative
+to the config file. Deploy both files with that directory structure. Paths inside
+settings are relative to the daemon's working directory. Plugin manifests stay in TOML.
+
+Annatarr runs the evaluator with a five-second timeout, local imports restricted
+to the config directory, project discovery disabled and resource reads blocked.
+Use trusted configuration files. Reference credentials with `*_env` or `*_file`.
+The daemon resolves them after validation. Neither validation nor display contacts
+download clients or verifies the credentials.
+
+## Quick Start
+
+1. Initialize configuration and database:
+   ```bash
+   cargo run -p annatarr -- init
+   ```
+2. Test a plugin directly without running the daemon:
+   ```bash
+   cargo run -p annatarr -- plugins test \
+     --name show-plugin \
+     --title "Show.Name.S01E02.1080p.WEB-DL.x264"
+   ```
+3. Add monitored items:
+   ```bash
+   cargo run -p annatarr -- media add --plugin show-plugin --title "Show Name"
+   cargo run -p annatarr -- media add --plugin movie-plugin --title "Dune" --prop year=2021
+   ```
+4. Start the headless daemon:
+   ```bash
+   make run-daemon
+   ```
+5. (Optional) Start the separate web UI (binds `127.0.0.1:8088` by default):
+   ```bash
+   ANNATARR_WEB_PASSWORD="choose-a-strong-password" cargo run -p annatarr-web
+   ```
+
+## Upgrading to Annatarr
+
+See the [roadmap](ROADMAP.md) for the current priorities.
+
+Stop the old daemon and back up the data directory before upgrading. Keep the same
+`app.data_dir`. New installations use `annatarr.db`. If only `mediamon.db` exists,
+Annatarr opens that file in place and runs pending migrations on startup. If both
+exist, `annatarr.db` takes precedence. Previously stored incorrect torrent references
+are not rewritten.
+
+Run `make build` to rebuild the host and bundled plugins. External plugins must
+be rebuilt for the renamed `annatarr:plugin@0.2.0` WIT package. Update service commands
+to `annatarr` and `annatarr-web`, rename the web environment variables to
+`ANNATARR_WEB_USER` and `ANNATARR_WEB_PASSWORD`, and align `api.unix_socket` with the
+web client's `--socket` option. Both default to `./data/annatarr.sock`.
+
+## Connect SABnzbd and indexers
+
+Open **Settings → Download Clients** and enter the SABnzbd base URL reachable
+from the daemon. For example, use `http://localhost:8080` when both services
+share a host and network namespace, or `http://sabnzbd:8080` on a shared
+container network where that service name resolves. Use HTTPS for remote
+connections. Copy the full **API Key** from SABnzbd's **Config → General**.
+Optionally enter an existing SABnzbd category for NZB uploads.
+
+Under **Settings → Indexers**, choose **NZBGeek** for a prefilled Newznab
+endpoint, or choose generic **Newznab** or **Torznab** and supply the full
+HTTPS API endpoint. Enter the key separately. Optional category IDs are
+comma-separated. Lower priority numbers are polled first among web-managed
+indexers due together. An explicit category in Search overrides the default.
+
+**Save** tests enabled connections and activates them immediately. **Test
+connection** checks the SABnzbd queue or indexer capabilities and a one-result
+search without saving. After testing, re-enter a new key to save it. When
+editing, leaving the key blank keeps it for the same endpoint and protocol.
+Expand a saved connection to edit, disable or remove it. File-managed
+connections stay read-only. One active SABnzbd connection is supported.
+
+Web-managed credentials are stored in plaintext in `connections.secret`
+inside the daemon data directory, with file permissions 0600. Keep this file
+private and exclude it from shared backups. Dry run remains in effect until
+you explicitly set `app.dry_run` to false and restart the daemon.
+
+### File-based SABnzbd setup
+
+For a file-managed connection, edit the existing client section in `config.pkl`. Use the base URL of your
+SABnzbd installation, including any reverse proxy subpath.
+
+```pkl
+clients {
+  sabnzbd = new {
+    enabled = true
+    url = "http://127.0.0.1:8081"
+    api_key_env = "SAB_API_KEY"
+    poll_interval_secs = 30
+    // category = "annatarr"
+  }
+}
+```
+
+Supply the full SABnzbd API key to the daemon through `SAB_API_KEY`, or replace
+`api_key_env` with `api_key_file` pointing to a private file. If using a category,
+create it in SABnzbd first. Use HTTPS for remote servers. Restart the daemon and
+check **Queue** with `app.dry_run = true`. When ready to submit real jobs, set
+`app.dry_run = false` and restart. Annatarr routes NZB files to SABnzbd and
+torrents and magnets to qBittorrent.
+
+Check **Grabs** for job state. After a failure, check the download client's queue
+and history before selecting **Candidates → Approve** again. A timeout or missing
+job ID can mean that the client accepted the upload without acknowledging it.
+Retries are manual. The first retry becomes available after one minute, then the
+delay doubles after each failure up to one hour. Repeated feed polls skip existing jobs.
+
+## Capability & Grant Model
+
+Each `.wasm` plugin ships a sibling `plugin.toml` declaring its requested capabilities:
+
+```toml
+[plugin]
+name = "movie-plugin"
+version = "0.1.0"
+api = "0.2"
+media_type = "movie"
+
+[capabilities.enrich]
+allow_hosts = ["api.themoviedb.org"]
+max_rounds = 4
+max_requests_per_step = 5
+max_response_bytes = 2000000
+
+[credentials.tmdb]
+attach = "bearer"
+```
+
+The operator grants access using secret references in `config.pkl`.
+
+```pkl
+plugins {
+  new {
+    name = "movie-plugin"
+    path = "./plugins/movie-plugin/movie_plugin.wasm"
+    grants {
+      http_hosts { "api.themoviedb.org" }
+      credentials { ["tmdb"] { secret_env = "TMDB_API_KEY" } }
+    }
+  }
+}
+```
+
+The host computes the **intersection** of manifest requests and config grants. Plugins never see credential values; the host attaches them only to allowlisted HTTPS requests and redacts them from logs and `http_audit`.
+
+## Matching movies
+
+Open **Movies → Add to Movies → Import and match**. Scanning a movie folder
+lists files for review. Use **Scan & Review** to revisit a folder. A scan
+does not add movies or link suggested paths. For an accurate filename, confirm
+the parsed title or suggested link directly. This only uses local information.
+
+Use **Find match** to search by title. For example, search for Dune, select the
+1984 or 2021 release, then choose **Preview match**. For unlinked files the
+picker also offers existing library entries. The preview shows available
+metadata and compares the local video length with the provider runtime.
+Runtime is a clue because cuts, credits and rounding vary. If a duration is
+unavailable you can still review the other details. Choose **Confirm match**
+to save the selection. Searches send the query to the configured provider.
+Video contents and duration stay local.
+
+Copies from the same year share an entry under **File paths**. A different
+year creates a separate title, such as **Dune (2021)**. The first confirmed
+entry keeps its original name. Existing movies can be matched from their detail
+page, and **Add new** supports searching without a file.
+
+## Hierarchical monitoring
+
+TV libraries can use **Scan & Add Items** to import shows and episodes.
+A scan alone records files. An import also builds child rows. After upgrading, run
+the import for existing libraries to populate the new relationships. This can add
+previously untracked items. The migration itself creates only a root for each
+existing item and keeps its ID in `media_items`.
+
+Open **Edit → Monitoring** on a show to pause or resume an imported season or
+episode. A paused season blocks automatic selection of new episodes under that
+season. Resuming it restores each episode's own preference. File counts show direct
+links. A single imported file currently produces one path. Pack expansion and
+catalog entries for episodes absent from disk remain on the [roadmap](ROADMAP.md).
+Manual candidate approval is still an explicit override.
+
+Plugins can implement the SDK's optional `describe_hierarchy()` hook. Return an
+ordered list of up to 16 distinct field names declared by `describe()`. The host
+accepts text, date and integer keys. For example, the show plugin returns
+`["season", "episode"]`. A parser result that lacks a key stops at the previous
+level. A missing export or an empty list selects flat behavior.
+
+The API returns parent IDs, local and effective monitoring flags, and direct file
+counts at `GET /api/v1/media/{id}/entities`. Send `{"monitored":false}` to
+`PUT /api/v1/media/{id}/entities/{child_id}` to pause a child. Root monitoring
+uses the existing media edit endpoint. Imported files are compared to the matched
+entity during quality evaluation. Observed files without links retain the legacy
+plugin-wide comparison until imported.
+
+## Writing a Plugin
+
+1. Add a crate depending on `annatarr-plugin-sdk` with `crate-type = ["cdylib", "rlib"]`.
+2. Implement `annatarr_plugin_sdk::MediaPlugin` (`describe`, `parse_release`, `match_release`, `evaluate`, and optionally `enrich_step`).
+3. Export via `annatarr_plugin_sdk::export_plugin!(MyPlugin);`.
+4. Add a sibling `plugin.toml` matching `name`, `api = "0.2"`, and `media_type`.
+5. Write native unit tests and `EnrichReplayHarness` fixture tests, then compile for `wasm32-wasip2`.
+
+## File Ownership & Shared-Group Setup
+
+Hardlinks and read-only library observation require consistent POSIX permissions across `annatarr` and your download clients:
+
+```bash
+# Create a shared media group and add service users
+sudo groupadd --system media
+sudo usermod -aG media annatarr
+sudo usermod -aG media qbittorrent
+sudo usermod -aG media sabnzbd
+
+# Set shared group ownership and SGID bit on library directories
+sudo chown -R annatarr:media /media/shows /media/movies
+sudo chmod -R 2775 /media/shows /media/movies
+```
+
+## Recommended Systemd Hardening
+
+Run `annatarr` as an unprivileged service user (`annatarr`) with restricted filesystem and privilege access:
+
+```ini
+[Unit]
+Description=annatarr headless media monitor
+After=network-online.target
+
+[Service]
+Type=simple
+User=annatarr
+Group=media
+UMask=0002
+WorkingDirectory=/var/lib/annatarr
+ExecStart=/usr/local/bin/annatarr watch --config /etc/annatarr/config.pkl
+ExecReload=/bin/kill -HUP $MAINPID
+
+# Hardening
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+ReadOnlyPaths=/media/shows /media/movies /etc/annatarr
+ReadWritePaths=/var/lib/annatarr
+
+[Install]
+WantedBy=multi-user.target
+```
+
+## Standalone search
+
+Open **Search** in the web UI with a configured Torznab or Newznab endpoint.
+No media plugin or intermediary is required. Search one indexer or all of them,
+filter by protocol, numeric category or subcategory ID, size, age and peers,
+and sort the results within each indexer. The server streams each group as it
+arrives. Recent and saved searches last for the login session. Search terms
+appear in the page URL. Each query requests up to 100 results per indexer.
+
+Manual downloads use the daemon's grab dispatcher, including dry-run and
+duplicate checks. The UI uses opaque result tokens valid for up to 15 minutes.
+An unassociated grab has a null media ID. Search is a bundled web application
+feature. Build `annatarr-web` with `--no-default-features` to omit the page.
+The daemon needs its default `torznab` feature for remote searches.
+
+## Signed plugin updates
+
+See the [plugin repository setup](plugin-repo/README.md) for signing,
+GitHub publishing, local sources and the `annatarr plugins check-updates` and
+`annatarr plugins update <name>` commands.

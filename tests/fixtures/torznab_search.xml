@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <title>Example Torznab Results</title>
+    <item>
+      <title>Dune.2021.2160p.UHD.BluRay.REMUX.HEVC-FraMeSToR</title>
+      <link>https://example.com/dl/dune-2021.torrent?apikey=secret123</link>
+      <pubDate>Thu, 26 Nov 2026 15:00:00 +0000</pubDate>
+      <enclosure url="https://example.com/dl/dune-2021.torrent?apikey=secret123" length="52000000000" type="application/x-bittorrent" />
+    </item>
+  </channel>
+</rss>

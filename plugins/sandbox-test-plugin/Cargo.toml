@@ -1,0 +1,12 @@
+[package]
+name = "sandbox-test-plugin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Adversarial plugin used to test annatarr WASM sandbox resource limits"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+annatarr-plugin-sdk = { path = "../../crates/annatarr-plugin-sdk" }

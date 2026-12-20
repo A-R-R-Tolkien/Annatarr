@@ -1,0 +1,18 @@
+[package]
+name = "movie-plugin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Reference movie parsing, matching, evaluation, and TMDB enrichment plugin for annatarr"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+annatarr-plugin-sdk = { path = "../../crates/annatarr-plugin-sdk" }
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[build-dependencies]
+serde_json.workspace = true

@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Example Show Feed</title>
+    <link>https://example.com/</link>
+    <description>Sample RSS feed for mediamon tests</description>
+    <item>
+      <title>Show.Name.S01E02.1080p.WEB-DL.x264</title>
+      <link>https://example.com/torrents/show-s01e02.torrent</link>
+      <guid>https://example.com/torrents/show-s01e02.torrent</guid>
+      <pubDate>Thu, 26 Nov 2026 12:00:00 +0000</pubDate>
+      <enclosure url="https://example.com/torrents/show-s01e02.torrent" length="1450000000" type="application/x-bittorrent" />
+    </item>
+    <item>
+      <title>Blocked.Insecure.Link.S01E03.720p.HDTV</title>
+      <link>http://insecure.example.com/bad.torrent</link>
+      <pubDate>Thu, 26 Nov 2026 11:00:00 +0000</pubDate>
+    </item>
+    <item>
+      <title>Magnet.Show.S01E04.720p.WEB-DL</title>
+      <link>magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&amp;dn=Magnet.Show</link>
+      <pubDate>Thu, 26 Nov 2026 10:00:00 +0000</pubDate>
+    </item>
+  </channel>
+</rss>

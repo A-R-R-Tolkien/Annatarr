@@ -1,0 +1,95 @@
+amends "config/annatarr.pkl"
+
+api = new {
+  unix_socket = "./data/annatarr.sock"
+}
+app = new {
+  data_dir = "./data"
+  dry_run = true
+  log_level = "info"
+  max_grabs_per_cycle = 5
+}
+clients = new {
+  qbittorrent = new {
+    enabled = false
+    password_env = "QBIT_PASSWORD"
+    poll_interval_secs = 30
+    url = "http://127.0.0.1:8080"
+    username = "admin"
+  }
+  sabnzbd = new {
+    api_key_env = "SAB_API_KEY"
+    enabled = false
+    poll_interval_secs = 30
+    url = "http://127.0.0.1:8081"
+  }
+}
+definitions = new {
+  auto_update = false
+  dir = "./data/indexers"
+  pinned_key_env = "ANNATARR_DEFINITIONS_KEY"
+}
+feeds = new {
+  new {
+    name = "example-feed"
+    plugins = new {
+      "show-plugin"
+    }
+    poll_interval_secs = 900
+    url = "https://example.com/rss"
+  }
+}
+indexers = new {
+  new {
+    api_key_env = "EXAMPLE_INDEXER_KEY"
+    kind = "torznab"
+    name = "example-torznab"
+    poll_interval_secs = 900
+    url = "https://example.com/torznab"
+  }
+}
+library = new {
+  new {
+    path = "./data/library/shows"
+    plugin = "show-plugin"
+  }
+  new {
+    path = "./data/library/movies"
+    plugin = "movie-plugin"
+  }
+}
+plugins = new {
+  new {
+    enabled = true
+    name = "show-plugin"
+    path = "./plugins/show-plugin/show_plugin.wasm"
+    grants {
+      http_hosts { "api.themoviedb.org"; "skyhook.sonarr.tv"; "api.tvmaze.com" }
+      credentials { ["tmdb"] { secret_env = "TMDB_API_KEY" } }
+    }
+  }
+  new {
+    enabled = true
+    grants = new {
+      credentials = new {
+        ["tmdb"] = new {
+          secret_env = "TMDB_API_KEY"
+        }
+      }
+      http_hosts = new {
+        "api.themoviedb.org"; "api.radarr.video"
+      }
+    }
+    name = "movie-plugin"
+    path = "./plugins/movie-plugin/movie_plugin.wasm"
+  }
+  new {
+    name = "tmdb-discover"
+    path = "./plugins/tmdb-discover/tmdb_discover.wasm"
+    enabled = true
+    grants {
+      http_hosts { "api.themoviedb.org" }
+      credentials { ["tmdb"] { secret_env = "TMDB_API_KEY" } }
+    }
+  }
+}
