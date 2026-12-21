@@ -55,7 +55,7 @@ shows the TMDB ID. The plugin does not follow redirects.
 
 ## Building & Testing
 
-Prerequisites: Rust toolchain with `wasm32-wasip2` target (`rustup target add wasm32-wasip2`). The configuration tests also require the Pkl CLI.
+Prerequisites: Rust toolchain with `wasm32-wasip2` target (`rustup target add wasm32-wasip2`).
 
 The Rust daemon calls FFmpeg in process through a small C binding. Install a C
 compiler, pkg-config and development libraries for libavformat, libavcodec and
@@ -165,8 +165,8 @@ Configured folders will be registered again if you re-enable the plugin.
 
 ## Try the web UI
 
-Run `just demo` from the repository root with Python 3, Rust, the WASI target
-and Pkl installed. Open http://127.0.0.1:8088 and sign in as `admin`. The
+Run `just demo` from the repository root with Python 3, Rust, and the WASI target
+installed. Open http://127.0.0.1:8088 and sign in as `admin`. The
 terminal prints a temporary password unless you supplied `ANNATARR_WEB_PASSWORD`.
 This starts a disposable dry-run database with sample files and no configured
 feeds, metadata grants or clients. Ctrl+C stops both processes and discards the demo.
@@ -351,9 +351,8 @@ Annatarr looks for `config.pkl` in the working directory. If it is absent,
 Annatarr reads `config.toml`. Use `--config PATH` to select a file explicitly.
 Invalid Pkl stops startup even when a TOML file exists.
 
-Install the [Pkl CLI](https://pkl-lang.org/main/current/pkl-cli/index.html)
-on the daemon's PATH for Pkl files and the configuration tests. Development uses
-Pkl 0.32.1. Prebuilt binaries can use TOML without Pkl.
+Annatarr evaluates Pkl in process with [pklr](https://github.com/jdx/pklr).
+Running the daemon and configuration tests requires no external Pkl CLI.
 
 ```bash
 annatarr config init       # Create config.pkl and config/annatarr.pkl
@@ -372,8 +371,8 @@ as a reference. Its first line loads the [schema](config/annatarr.pkl) relative
 to the config file. Deploy both files with that directory structure. Paths inside
 settings are relative to the daemon's working directory. Plugin manifests stay in TOML.
 
-Annatarr runs the evaluator with a five-second timeout, local imports restricted
-to the config directory, project discovery disabled and resource reads blocked.
+Annatarr requests cancellation after five seconds. Imports are limited to the
+standard library and files under the config directory. Resource reads are blocked.
 Use trusted configuration files. Reference credentials with `*_env` or `*_file`.
 The daemon resolves them after validation. Neither validation nor display contacts
 download clients or verifies the credentials.

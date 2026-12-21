@@ -14,6 +14,7 @@ torznab = ["dep:quick-xml"]
 api-http = ["dep:axum", "dep:tower"]
 
 [dependencies]
+pklr = { version = "7", default-features = false, features = ["eval-core"] }
 tempfile = "3"
 anyhow.workspace = true
 async-trait.workspace = true

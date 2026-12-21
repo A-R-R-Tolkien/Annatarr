@@ -1,5 +1,7 @@
 //! Configuration structs, defaults, loading, and exhaustive validation.
 
+mod pkl;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::SocketAddr;
@@ -364,47 +366,13 @@ impl Config {
                 .canonicalize()
                 .with_context(|| format!("cannot open {}", path.display()))?;
             let root = path.parent().context("configuration must be a file")?;
-            // Render the module directly, ignoring any custom output renderer.
-            let result = std::process::Command::new("pkl")
-                .env_clear()
-                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-                .args([
-                    "eval",
-                    "--no-project",
-                    "--settings",
-                    "pkl:settings",
-                    "--root-dir",
-                ])
-                .arg(root)
-                .args([
-                    "--allowed-modules",
-                    "pkl:,file:,repl:text",
-                    "--allowed-resources",
-                    "^$",
-                    "--timeout",
-                    "5",
-                    "-x",
-                    "new JsonRenderer {}.renderValue(module)",
-                ])
-                .arg(&path)
-                .output()
-                .context(
-                    "cannot start pkl. Install the Pkl CLI or select a TOML file with --config",
-                )?;
-            // Evaluator diagnostics can contain source literals. Keep only the location.
-            if !result.status.success() {
-                let stderr = String::from_utf8_lossy(&result.stderr);
-                let line = stderr
-                    .lines()
-                    .find_map(|line| line.split_once(" | ")?.0.trim().parse::<usize>().ok());
-                let location = line.map(|n| format!(" near line {n}")).unwrap_or_default();
-                anyhow::bail!(
-                    "Pkl evaluation failed for {}{location}. Check imports, field types and resource restrictions",
-                    path.display()
-                );
-            }
-            let cfg: Self = serde_json::from_slice(&result.stdout)
-                .context("Pkl module does not match Annatarr configuration")?;
+            // Evaluator diagnostics may include source literals and secrets.
+            let module = pkl::evaluate(&path, root).map_err(|_| anyhow::anyhow!(
+                "Pkl evaluation failed for {}. Check imports, field types and resource restrictions",
+                path.display()
+            ))?;
+            let cfg: Self = serde_json::from_value(module)
+                .map_err(|_| anyhow::anyhow!("Pkl module does not match Annatarr configuration"))?;
             cfg.validate()?;
             return Ok(cfg);
         }

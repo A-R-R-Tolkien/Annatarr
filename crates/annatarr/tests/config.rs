@@ -3,6 +3,7 @@ use std::{fs, path::Path, process::Command};
 fn cli(dir: &Path, args: &[&str], success: bool) -> String {
     let result = Command::new(env!("CARGO_BIN_EXE_annatarr"))
         .current_dir(dir)
+        .env("PATH", "")
         .arg("config")
         .args(args)
         .output()
@@ -80,4 +81,30 @@ data_dir = 'data/"test"/\(read("env:HOME"))'
         cli(root, &["show"], true),
         cli(root, &["show", "--config", "config.toml"], true)
     );
+}
+
+#[test]
+fn pkl_imports_stay_inside_config_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("settings");
+    fs::create_dir(&root).unwrap();
+    cli(&root, &["init"], true);
+    let schema = root.join("config/annatarr.pkl");
+    let outside = dir.path().join("outside.pkl");
+    fs::rename(&schema, &outside).unwrap();
+    let config = root.join("config.pkl");
+    let source = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        source.replace("config/annatarr.pkl", "../outside.pkl"),
+    )
+    .unwrap();
+    cli(&root, &["validate"], false);
+
+    #[cfg(unix)]
+    {
+        fs::write(&config, source).unwrap();
+        std::os::unix::fs::symlink(outside, schema).unwrap();
+        cli(&root, &["validate"], false);
+    }
 }
