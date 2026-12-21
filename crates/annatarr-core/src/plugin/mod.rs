@@ -494,6 +494,12 @@ pub trait PluginRuntime: Send + Sync {
         secrets: &BTreeMap<String, SecretString>,
     ) -> Result<LoadedPlugin>;
 
+    /// Returns loaded metadata for any registered plugin, including discovery
+    /// providers and error-disabled plugins.
+    fn loaded_info(&self, name: &str) -> Option<LoadedPlugin> {
+        self.get_loaded(name).map(|(loaded, _)| loaded)
+    }
+
     /// Returns the cached validated [`MediaSchema`] for a loaded plugin.
     async fn describe(&self, plugin: &str) -> Result<MediaSchema>;
 

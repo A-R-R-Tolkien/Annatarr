@@ -191,6 +191,52 @@ impl UnixApiClient {
             .await
     }
 
+    /// Returns the most recent cached plugin update snapshot without hitting the network.
+    pub async fn plugin_updates(
+        &self,
+    ) -> Result<crate::api::service::PluginUpdatesSnapshot> {
+        self.call_json::<(), _>("GET", "/api/v1/plugins/updates", None)
+            .await
+    }
+
+    /// Checks the signed plugin catalog for updates against configured/loaded plugins.
+    pub async fn check_plugin_updates(
+        &self,
+    ) -> Result<crate::api::service::PluginUpdatesSnapshot> {
+        self.call_json::<(), _>("POST", "/api/v1/plugins/updates/check", None)
+            .await
+    }
+
+    /// Downloads, verifies, installs, and hot-reloads one plugin in the daemon.
+    pub async fn update_plugin(
+        &self,
+        name: &str,
+    ) -> Result<crate::api::service::PluginUpdateResult> {
+        self.call_json::<(), _>("POST", &format!("/api/v1/plugins/{name}/update"), None)
+            .await
+    }
+
+    /// Hot-reloads an enabled plugin from disk in the running daemon.
+    pub async fn reload_plugin(&self, name: &str) -> Result<LoadedPlugin> {
+        self.call_json::<(), _>("POST", &format!("/api/v1/plugins/{name}/reload"), None)
+            .await
+    }
+
+    /// Fetches live-editable operational settings and host policy status.
+    pub async fn runtime_settings(&self) -> Result<crate::config::RuntimeSettingsView> {
+        self.call_json::<(), _>("GET", "/api/v1/settings/runtime", None)
+            .await
+    }
+
+    /// Saves live-editable operational settings without restarting the daemon.
+    pub async fn save_runtime_settings(
+        &self,
+        settings: &crate::config::RuntimeSettings,
+    ) -> Result<crate::config::RuntimeSettingsView> {
+        self.call_json("PUT", "/api/v1/settings/runtime", Some(settings))
+            .await
+    }
+
     pub async fn tmdb_status(&self) -> Result<crate::metadata::TmdbStatus> {
         self.call_json::<(), _>("GET", "/api/v1/metadata/tmdb", None)
             .await
@@ -415,5 +461,67 @@ impl UnixApiClient {
             .call_json::<(), _>("DELETE", &format!("/api/v1/libraries/{id}"), None)
             .await?;
         Ok(())
+    }
+
+    /// Lists stored API keys (metadata only).
+    pub async fn list_api_keys(&self) -> Result<Vec<crate::api::keys::ApiKeyInfo>> {
+        self.call_json::<(), _>("GET", "/api/v1/api-keys", None)
+            .await
+    }
+
+    /// Creates a new named API key and returns its plaintext secret once.
+    pub async fn create_api_key(
+        &self,
+        req: &crate::api::keys::CreateApiKeyRequest,
+    ) -> Result<crate::api::keys::CreatedApiKey> {
+        self.call_json("POST", "/api/v1/api-keys", Some(req)).await
+    }
+
+    /// Revokes an API key by ID.
+    pub async fn revoke_api_key(&self, id: i64) -> Result<crate::api::keys::ApiKeyInfo> {
+        self.call_json::<(), _>("POST", &format!("/api/v1/api-keys/{id}/revoke"), None)
+            .await
+    }
+
+    /// Permanently deletes an API key by ID.
+    pub async fn delete_api_key(&self, id: i64) -> Result<()> {
+        let _: serde_json::Value = self
+            .call_json::<(), _>("DELETE", &format!("/api/v1/api-keys/{id}"), None)
+            .await?;
+        Ok(())
+    }
+
+    /// Verifies a plaintext API key against the daemon.
+    pub async fn verify_api_key(
+        &self,
+        raw_key: &str,
+    ) -> Result<crate::api::keys::VerifyApiKeyResponse> {
+        self.call_json(
+            "POST",
+            "/api/v1/api-keys/verify",
+            Some(&crate::api::keys::VerifyApiKeyRequest {
+                key: raw_key.to_owned(),
+            }),
+        )
+        .await
+    }
+
+    /// Forwards an arbitrary already-authorized REST request to the daemon over the Unix socket.
+    pub async fn dispatch_raw(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        body: &[u8],
+    ) -> Result<crate::api::service::ApiResponse> {
+        let payload = if body.is_empty() {
+            None
+        } else {
+            Some(body.to_vec())
+        };
+        let (status, resp_bytes) = self.request_raw(method, path_and_query, payload).await?;
+        Ok(crate::api::service::ApiResponse {
+            status,
+            body: resp_bytes,
+        })
     }
 }

@@ -283,6 +283,7 @@ pub struct LibraryView {
 impl Database {
     /// Opens (or creates) a file-backed SQLite database and runs all pending migrations.
     pub async fn open(path: &Path) -> Result<Self> {
+        tracing::debug!(path = %path.display(), "opening sqlite database");
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -306,11 +307,13 @@ impl Database {
 
         let db = Self { pool };
         db.migrate().await?;
+        tracing::info!(path = %path.display(), "sqlite database ready");
         Ok(db)
     }
 
     /// Opens an in-memory SQLite database (single connection) and runs all migrations.
     pub async fn open_in_memory() -> Result<Self> {
+        tracing::debug!("opening in-memory sqlite database");
         let opts = SqliteConnectOptions::from_str("sqlite::memory:")?.foreign_keys(true);
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
@@ -325,10 +328,12 @@ impl Database {
 
     /// Runs embedded numbered migrations from `migrations/`.
     pub async fn migrate(&self) -> Result<()> {
+        tracing::debug!("running database migrations");
         MIGRATOR
             .run(&self.pool)
             .await
             .context("failed to run database migrations")?;
+        tracing::debug!("database migrations complete");
         Ok(())
     }
 
@@ -715,7 +720,15 @@ impl Database {
         .bind(&grab.updated_at)
         .execute(&self.pool)
         .await?;
-        Ok(result.rows_affected() == 1)
+        let changed = result.rows_affected() == 1;
+        tracing::debug!(
+            grab_id = grab.id,
+            from = %grab.state,
+            to = %state,
+            changed,
+            "reconciled grab state"
+        );
+        Ok(changed)
     }
 
     /// Atomically claim a new submission or reclaim a cooled-down failure.
@@ -1232,6 +1245,232 @@ impl Database {
         tx.commit().await?;
         Ok(Some(path))
     }
+
+    /// Reads persisted live-editable operational settings, if any have been saved.
+    pub async fn get_runtime_settings(&self) -> Result<Option<crate::config::RuntimeSettings>> {
+        let row: Option<(i64, i64, i64, String, i64)> = sqlx::query_as(
+            "SELECT dry_run, max_grabs_per_cycle, imports_enabled, imports_method, imports_fallback_to_copy
+             FROM app_settings WHERE id = 1",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .context("failed to read app_settings")?;
+        let Some((dry_run, max_grabs, imports_enabled, method_str, fallback_to_copy)) = row else {
+            return Ok(None);
+        };
+        let imports_method = match method_str.as_str() {
+            "auto" => crate::importer::Method::Auto,
+            "hardlink" => crate::importer::Method::Hardlink,
+            "move" => crate::importer::Method::Move,
+            "copy" => crate::importer::Method::Copy,
+            other => anyhow::bail!("invalid imports_method '{other}' in app_settings"),
+        };
+        Ok(Some(crate::config::RuntimeSettings {
+            dry_run: dry_run != 0,
+            max_grabs_per_cycle: usize::try_from(max_grabs)
+                .context("invalid max_grabs_per_cycle in app_settings")?,
+            imports_enabled: imports_enabled != 0,
+            imports_method,
+            imports_fallback_to_copy: fallback_to_copy != 0,
+        }))
+    }
+
+    /// Persists live-editable operational settings into `app_settings`.
+    pub async fn save_runtime_settings(&self, s: &crate::config::RuntimeSettings) -> Result<()> {
+        let method_str = match s.imports_method {
+            crate::importer::Method::Auto => "auto",
+            crate::importer::Method::Hardlink => "hardlink",
+            crate::importer::Method::Move => "move",
+            crate::importer::Method::Copy => "copy",
+        };
+        let max_grabs = i64::try_from(s.max_grabs_per_cycle)
+            .context("max_grabs_per_cycle out of range")?;
+        sqlx::query(
+            "INSERT INTO app_settings (id, dry_run, max_grabs_per_cycle, imports_enabled, imports_method, imports_fallback_to_copy)
+             VALUES (1, ?, ?, ?, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET
+                 dry_run = excluded.dry_run,
+                 max_grabs_per_cycle = excluded.max_grabs_per_cycle,
+                 imports_enabled = excluded.imports_enabled,
+                 imports_method = excluded.imports_method,
+                 imports_fallback_to_copy = excluded.imports_fallback_to_copy",
+        )
+        .bind(if s.dry_run { 1_i64 } else { 0_i64 })
+        .bind(max_grabs)
+        .bind(if s.imports_enabled { 1_i64 } else { 0_i64 })
+        .bind(method_str)
+        .bind(if s.imports_fallback_to_copy { 1_i64 } else { 0_i64 })
+        .execute(&self.pool)
+        .await
+        .context("failed to save app_settings")?;
+        Ok(())
+    }
+
+    /// Creates a new named API key, persisting only its SHA-256 hash and returning
+    /// the plaintext secret once.
+    pub async fn create_api_key(
+        &self,
+        name: &str,
+        scope: crate::api::keys::ApiKeyScope,
+    ) -> Result<crate::api::keys::CreatedApiKey> {
+        let name = crate::api::keys::validate_key_name(name)?;
+        let (secret, prefix, key_hash) = crate::api::keys::generate_api_key();
+        let created_at = now_iso8601();
+        let id = sqlx::query_scalar::<_, i64>(
+            "INSERT INTO api_keys (name, key_prefix, key_hash, scope, created_at)
+             VALUES (?, ?, ?, ?, ?)
+             RETURNING id",
+        )
+        .bind(&name)
+        .bind(&prefix)
+        .bind(&key_hash)
+        .bind(scope.as_str())
+        .bind(&created_at)
+        .fetch_one(&self.pool)
+        .await
+        .context("failed to create API key")?;
+
+        Ok(crate::api::keys::CreatedApiKey {
+            key: crate::api::keys::ApiKeyInfo {
+                id,
+                name,
+                key_prefix: prefix,
+                scope,
+                created_at,
+                last_used_at: None,
+                revoked_at: None,
+            },
+            secret,
+        })
+    }
+
+    /// Lists all API keys (metadata only, newest first).
+    pub async fn list_api_keys(&self) -> Result<Vec<crate::api::keys::ApiKeyInfo>> {
+        let rows: Vec<(i64, String, String, String, String, Option<String>, Option<String>)> =
+            sqlx::query_as(
+                "SELECT id, name, key_prefix, scope, created_at, last_used_at, revoked_at
+                 FROM api_keys
+                 ORDER BY id DESC",
+            )
+            .fetch_all(&self.pool)
+            .await
+            .context("failed to list API keys")?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for (id, name, key_prefix, scope_str, created_at, last_used_at, revoked_at) in rows {
+            let scope = scope_str
+                .parse::<crate::api::keys::ApiKeyScope>()
+                .with_context(|| format!("invalid scope '{scope_str}' for api_key {id}"))?;
+            out.push(crate::api::keys::ApiKeyInfo {
+                id,
+                name,
+                key_prefix,
+                scope,
+                created_at,
+                last_used_at,
+                revoked_at,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Marks an API key as revoked if it exists and is not already revoked.
+    /// Returns `None` if no key with `id` exists.
+    pub async fn revoke_api_key(&self, id: i64) -> Result<Option<crate::api::keys::ApiKeyInfo>> {
+        let now = now_iso8601();
+        sqlx::query("UPDATE api_keys SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL")
+            .bind(&now)
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .context("failed to revoke API key")?;
+
+        let row: Option<(i64, String, String, String, String, Option<String>, Option<String>)> =
+            sqlx::query_as(
+                "SELECT id, name, key_prefix, scope, created_at, last_used_at, revoked_at
+                 FROM api_keys
+                 WHERE id = ?",
+            )
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .context("failed to load API key after revocation")?;
+
+        let Some((id, name, key_prefix, scope_str, created_at, last_used_at, revoked_at)) = row
+        else {
+            return Ok(None);
+        };
+        let scope = scope_str
+            .parse::<crate::api::keys::ApiKeyScope>()
+            .with_context(|| format!("invalid scope '{scope_str}' for api_key {id}"))?;
+        Ok(Some(crate::api::keys::ApiKeyInfo {
+            id,
+            name,
+            key_prefix,
+            scope,
+            created_at,
+            last_used_at,
+            revoked_at,
+        }))
+    }
+
+    /// Permanently deletes an API key row. Returns `true` if a row was deleted.
+    pub async fn delete_api_key(&self, id: i64) -> Result<bool> {
+        let res = sqlx::query("DELETE FROM api_keys WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .context("failed to delete API key")?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Verifies a candidate plaintext API key against stored active SHA-256 hashes.
+    /// On success, updates `last_used_at` and returns the key's ID, name, and scope.
+    pub async fn verify_api_key(
+        &self,
+        raw_key: &str,
+    ) -> Result<crate::api::keys::VerifyApiKeyResponse> {
+        let candidate = raw_key.trim();
+        if !crate::api::keys::is_valid_key_length(candidate) {
+            return Ok(crate::api::keys::VerifyApiKeyResponse::invalid());
+        }
+        let hash = crate::api::keys::hash_api_key(candidate);
+        let row: Option<(i64, String, String, String)> = sqlx::query_as(
+            "SELECT id, name, key_hash, scope
+             FROM api_keys
+             WHERE key_hash = ? AND revoked_at IS NULL",
+        )
+        .bind(&hash)
+        .fetch_optional(&self.pool)
+        .await
+        .context("failed to verify API key")?;
+
+        let Some((id, name, stored_hash, scope_str)) = row else {
+            return Ok(crate::api::keys::VerifyApiKeyResponse::invalid());
+        };
+        if stored_hash.len() != hash.len()
+            || !constant_time_eq::constant_time_eq(stored_hash.as_bytes(), hash.as_bytes())
+        {
+            return Ok(crate::api::keys::VerifyApiKeyResponse::invalid());
+        }
+        let scope = scope_str
+            .parse::<crate::api::keys::ApiKeyScope>()
+            .with_context(|| format!("invalid scope '{scope_str}' for api_key {id}"))?;
+        let now = now_iso8601();
+        sqlx::query("UPDATE api_keys SET last_used_at = ? WHERE id = ?")
+            .bind(&now)
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .context("failed to update API key last_used_at")?;
+
+        Ok(crate::api::keys::VerifyApiKeyResponse {
+            valid: true,
+            id: Some(id),
+            name: Some(name),
+            scope: Some(scope),
+        })
+    }
 }
 
 /// Returns the current UTC timestamp formatted as RFC 3339 / ISO 8601.
@@ -1366,6 +1605,55 @@ mod tests {
         sqlx::query("CREATE TRIGGER prevent_delete BEFORE DELETE ON media_items BEGIN SELECT RAISE(ABORT,'test'); END").execute(&db.pool).await?;
         assert!(db.delete_media_item(m).await.is_err());
         assert!(db.grab_exists(r, m).await?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn api_keys_crud_verify_revoke_and_delete() -> Result<()> {
+        use crate::api::keys::ApiKeyScope;
+
+        let db = Database::open_in_memory().await?;
+        let created = db.create_api_key("Home Assistant", ApiKeyScope::Read).await?;
+        assert!(created.secret.starts_with("ann_"));
+        assert_eq!(created.key.name, "Home Assistant");
+        assert_eq!(created.key.scope, ApiKeyScope::Read);
+        assert!(created.key.last_used_at.is_none());
+        assert!(created.key.revoked_at.is_none());
+
+        // Plaintext secret is not stored in SQLite.
+        let stored_hash: String =
+            sqlx::query_scalar("SELECT key_hash FROM api_keys WHERE id = ?")
+                .bind(created.key.id)
+                .fetch_one(&db.pool)
+                .await?;
+        assert_ne!(stored_hash, created.secret);
+        assert_eq!(stored_hash, crate::api::keys::hash_api_key(&created.secret));
+
+        // Invalid key is rejected.
+        assert!(!db.verify_api_key("ann_invalid").await?.valid);
+        assert!(!db.verify_api_key("").await?.valid);
+
+        // Valid key succeeds and updates last_used_at.
+        let verified = db.verify_api_key(&created.secret).await?;
+        assert!(verified.valid);
+        assert_eq!(verified.id, Some(created.key.id));
+        assert_eq!(verified.name.as_deref(), Some("Home Assistant"));
+        assert_eq!(verified.scope, Some(ApiKeyScope::Read));
+
+        let listed = db.list_api_keys().await?;
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].last_used_at.is_some());
+
+        // Revoking immediately prevents verification.
+        let revoked = db.revoke_api_key(created.key.id).await?.unwrap();
+        assert!(revoked.revoked_at.is_some());
+        assert!(!db.verify_api_key(&created.secret).await?.valid);
+        assert!(db.revoke_api_key(9999).await?.is_none());
+
+        // Deleting removes the row permanently.
+        assert!(db.delete_api_key(created.key.id).await?);
+        assert!(!db.delete_api_key(created.key.id).await?);
+        assert!(db.list_api_keys().await?.is_empty());
         Ok(())
     }
 }

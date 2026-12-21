@@ -3,6 +3,7 @@ use anyhow::{Context, Result, bail, ensure};
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashSet,
     env, fs,
     io::Read,
     path::{Path, PathBuf},
@@ -204,10 +205,9 @@ impl Registry {
 
     /// Only manage our own symlink. Leave source trees and user-owned folders intact.
     pub async fn install(&self, name: &str, root: &Path) -> Result<PathBuf> {
-        let package = self
-            .catalog()
-            .await?
-            .into_iter()
+        let catalog = self.catalog().await?;
+        let package = catalog
+            .iter()
             .find(|p| p.name == name)
             .context("Plugin not listed")?;
         let active = root.join(name);
@@ -260,7 +260,7 @@ impl Registry {
             .prefix(&format!("{name}-{}-", package.version))
             .tempdir_in(&versions)?;
         fs::write(stage.path().join(filename(name)), wasm)?;
-        fs::write(stage.path().join("plugin.toml"), package.manifest)?;
+        fs::write(stage.path().join("plugin.toml"), &package.manifest)?;
         let linkdir = tempfile::tempdir_in(root)?;
         let link = linkdir.path().join("current");
         std::os::unix::fs::symlink(
@@ -269,8 +269,32 @@ impl Registry {
         )?;
         fs::rename(link, &active)?;
         let _ = stage.keep();
+        let live: HashSet<&str> = catalog
+            .iter()
+            .flat_map(|p| p.chunks.iter().map(String::as_str))
+            .collect();
+        let _ = gc_cache_chunks(&cache, &live);
         Ok(active.join(filename(name)))
     }
+}
+
+fn gc_cache_chunks(cache: &Path, live: &HashSet<&str>) -> Result<usize> {
+    let mut removed = 0usize;
+    for entry in fs::read_dir(cache)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(hash) = name.to_str() else {
+            continue;
+        };
+        if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) && !live.contains(hash) {
+            fs::remove_file(entry.path())?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 
 fn filename(name: &str) -> String {
@@ -300,6 +324,49 @@ impl Package {
             self.name
         )
     }
+}
+
+#[doc(hidden)]
+pub fn write_signed_test_catalog(
+    out_dir: &Path,
+    packages: &[(&str, &str, &[u8])],
+) -> Result<String> {
+    use ed25519_dalek::{Signer, SigningKey};
+
+    let seed: [u8; 32] = *blake3::hash(b"annatarr-test-signing-key").as_bytes();
+    let key = SigningKey::from_bytes(&seed);
+    fs::create_dir_all(out_dir.join("chunks"))?;
+    let mut entries = Vec::with_capacity(packages.len());
+    for &(name, manifest, wasm) in packages {
+        let meta = validate(name, manifest)?;
+        ensure!(
+            wasm.starts_with(b"\0asm\x0d\0\x01\0") && wasm.len() <= MAX_WASM,
+            "Expected WASM component for {name}"
+        );
+        let mut chunks = Vec::new();
+        for part in wasm.chunks(MAX_CHUNK) {
+            let hash = digest(part);
+            fs::write(
+                out_dir.join(format!("chunks/{hash}.zst")),
+                zstd::bulk::compress(part, 1)?,
+            )?;
+            chunks.push(hash);
+        }
+        entries.push(Package {
+            name: name.to_owned(),
+            version: meta.version,
+            manifest: manifest.to_owned(),
+            wasm_hash: digest(wasm),
+            chunks,
+        });
+    }
+    let mut cbor = Vec::new();
+    ciborium::into_writer(&entries, &mut cbor)?;
+    let mut signed = CONTEXT.to_vec();
+    signed.extend(zstd::bulk::compress(&cbor, 1)?);
+    signed.extend(key.sign(&signed).to_bytes());
+    fs::write(out_dir.join("catalog.signed"), signed)?;
+    Ok(hex::encode(key.verifying_key().as_bytes()))
 }
 
 #[cfg(test)]
@@ -339,5 +406,51 @@ mod tests {
             "https://api.github.com/repos/A-R-R-Tolkien/annatarr-plugins/contents/catalog.signed?ref=plugin-updates"
         );
         assert_eq!(request.headers()["authorization"], "Bearer test-only");
+    }
+
+    #[tokio::test]
+    async fn install_garbage_collects_orphaned_cache_chunks() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dist = tmp.path().join("dist");
+        let installed = tmp.path().join("installed");
+        let wasm_v1 = [b"\0asm\x0d\0\x01\0".as_slice(), b"one"].concat();
+        let wasm_v2 = [b"\0asm\x0d\0\x01\0".as_slice(), b"two"].concat();
+        let v1_hash = digest(&wasm_v1);
+        let v2_hash = digest(&wasm_v2);
+
+        let pubkey = write_signed_test_catalog(
+            &dist,
+            &[(
+                "test",
+                "[plugin]\nname='test'\napi='0.2'\nversion='0.1.0'\n",
+                &wasm_v1,
+            )],
+        )?;
+        let source_path = tmp.path().join("source.toml");
+        fs::write(
+            &source_path,
+            format!(
+                "repository = \"A-R-R-Tolkien/annatarr-plugins\"\nbranch = \"plugin-updates\"\npublic_key = \"{pubkey}\"\ndirectory = \"{}\"\n",
+                dist.display()
+            ),
+        )?;
+        let registry = Registry::open(Some(&source_path))?;
+
+        registry.install("test", &installed).await?;
+        let cache = installed.join(".chunks");
+        assert!(cache.join(&v1_hash).exists());
+
+        write_signed_test_catalog(
+            &dist,
+            &[(
+                "test",
+                "[plugin]\nname='test'\napi='0.2'\nversion='0.2.0'\n",
+                &wasm_v2,
+            )],
+        )?;
+        registry.install("test", &installed).await?;
+        assert!(!cache.join(&v1_hash).exists());
+        assert!(cache.join(&v2_hash).exists());
+        Ok(())
     }
 }

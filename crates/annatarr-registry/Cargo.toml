@@ -17,3 +17,6 @@ serde.workspace = true
 tempfile = "3"
 toml.workspace = true
 zstd = "0.13"
+
+[dev-dependencies]
+tokio.workspace = true

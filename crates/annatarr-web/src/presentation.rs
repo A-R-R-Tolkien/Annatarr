@@ -9,20 +9,198 @@ pub(super) async fn settings_page(
     let Some((_, sess)) = state.validate_session(&headers) else {
         return Redirect::to("/login").into_response();
     };
+    render_settings_page(&state, &sess, &query, None).await
+}
+
+pub(super) async fn render_settings_page(
+    state: &WebState,
+    sess: &SessionEntry,
+    query: &BTreeMap<String, String>,
+    newly_created_key: Option<&annatarr_core::api::CreatedApiKey>,
+) -> Response {
     let Ok(plugins) = state.api.schemas().await else {
         return action_failed();
     };
-    let mut body = String::from(
-        "<h1>Plugin settings</h1><p>Changes apply to future plugin calls across this installation. An item's own quality cutoff takes priority.</p>",
-    );
+    let mut body = String::from("<h1>Settings</h1>");
     if query.contains_key("saved") {
-        body.push_str("<p role=\"status\">Preferences saved.</p>");
+        body.push_str("<p role=\"status\">Settings saved.</p>");
     }
-    if plugins.is_empty() {
-        body.push_str("<p>No plugins are active. Enable a plugin in the configuration and restart Annatarr to use its library.</p>");
+    if query.contains_key("key_revoked") {
+        body.push_str("<p role=\"status\">API key revoked.</p>");
+    }
+    if query.contains_key("key_deleted") {
+        body.push_str("<p role=\"status\">API key deleted.</p>");
     }
     if query.contains_key("deleted") {
         body.push_str(r#"<p role="status">Retained plugin data deleted.</p>"#);
+    }
+    if query.contains_key("checked") {
+        body.push_str(r#"<p role="status">Checked signed plugin catalog for updates.</p>"#);
+    }
+    if let Some(updated) = query.get("updated") {
+        let ver = query
+            .get("version")
+            .map(|v| format!(" {}", escape_html(v)))
+            .unwrap_or_default();
+        let path_note = if query.contains_key("config_path_differs") {
+            " Update its path in <code>config.toml</code> to the managed directory to keep this version across restarts."
+        } else {
+            ""
+        };
+        let _ = write!(
+            body,
+            r#"<p role="status">Updated and hot-reloaded <code>{}</code>{ver}.{path_note}</p>"#,
+            escape_html(updated)
+        );
+    }
+    if let Some(reloaded) = query.get("reloaded") {
+        let _ = write!(
+            body,
+            r#"<p role="status">Hot-reloaded <code>{}</code> from disk.</p>"#,
+            escape_html(reloaded)
+        );
+    }
+    match state.api.runtime_settings().await {
+        Ok(view) => {
+            let rt = &view.settings;
+            let dry_checked = if rt.dry_run { " checked" } else { "" };
+            let imp_checked = if rt.imports_enabled { " checked" } else { "" };
+            let fb_checked = if rt.imports_fallback_to_copy {
+                " checked"
+            } else {
+                ""
+            };
+            let root_note = match view.download_root.as_deref() {
+                Some(root) if view.download_root_configured => format!(
+                    "Read-only host download root: <code>{}</code> (change in <code>config.toml</code>).",
+                    escape_html(root)
+                ),
+                _ => "Read-only host policy: set an absolute <code>imports.download_root</code> in <code>config.toml</code> and restart Annatarr before enabling imports.".into(),
+            };
+            let _ = write!(
+                body,
+                r#"<section class="card"><h2>General &amp; Imports</h2>
+                <p>Changes apply live without restarting Annatarr. Security policy (<code>data_dir</code>, <code>api</code>, plugin grants, and <code>imports.download_root</code>) stays read-only in <code>config.toml</code>.</p>
+                <form method="post" action="/settings/general">
+                <input type="hidden" name="_csrf" value="{}">
+                <label class="switch"><input type="checkbox" name="dry_run"{dry_checked}> Dry run (evaluate candidates without sending grabs)</label>
+                <label class="field-row">Max grabs per cycle<input name="max_grabs_per_cycle" type="number" min="1" max="1000" required value="{}"></label>
+                <label class="switch"><input type="checkbox" name="imports_enabled"{imp_checked}> Enable completed download imports</label>
+                <p><small>{root_note}</small></p>
+                <label class="field-row">Default import method<select name="imports_method">"#,
+                escape_html(&sess.csrf_token),
+                rt.max_grabs_per_cycle
+            );
+            for (val, label, method) in [
+                ("auto", "Automatic (hardlink for torrents, move for NZBs)", annatarr_core::importer::Method::Auto),
+                ("hardlink", "Hardlink", annatarr_core::importer::Method::Hardlink),
+                ("move", "Move", annatarr_core::importer::Method::Move),
+                ("copy", "Copy", annatarr_core::importer::Method::Copy),
+            ] {
+                let selected = if rt.imports_method == method {
+                    " selected"
+                } else {
+                    ""
+                };
+                let _ = write!(
+                    body,
+                    r#"<option value="{val}"{selected}>{label}</option>"#
+                );
+            }
+            let _ = write!(
+                body,
+                r#"</select></label>
+                <label class="switch"><input type="checkbox" name="imports_fallback_to_copy"{fb_checked}> Fall back to copy if hardlink/move fails</label>
+                <button type="submit">Save general settings</button></form></section>"#
+            );
+        }
+        Err(_) => body.push_str("<p>Could not load general settings.</p>"),
+    }
+    body.push_str(r#"<section class="card"><h2>Plugin updates</h2>"#);
+    let _ = write!(
+        body,
+        r#"<p>Check the signed plugin repository for newer versions and hot-reload updated plugins without restarting Annatarr.</p>
+        <form method="post" action="/settings/plugins/check-updates">
+        <input type="hidden" name="_csrf" value="{}">
+        <button type="submit">Check for updates</button></form>"#,
+        escape_html(&sess.csrf_token)
+    );
+    match state.api.plugin_updates().await {
+        Ok(snapshot) if snapshot.checked_at.is_some() => {
+            if let Some(ts) = snapshot.checked_at.as_deref() {
+                let _ = write!(
+                    body,
+                    r#"<p><small>Last checked: {}</small></p>"#,
+                    escape_html(ts)
+                );
+            }
+            if snapshot.plugins.is_empty() {
+                body.push_str("<p>No plugins listed in the catalog.</p>");
+            } else {
+                body.push_str(
+                    r#"<table><thead><tr><th>Plugin</th><th>Installed</th><th>Available</th><th>Status</th><th>Action</th></tr></thead><tbody>"#,
+                );
+                for info in &snapshot.plugins {
+                    let installed = info.installed_version.as_deref().unwrap_or("—");
+                    let action = if info.can_update {
+                        format!(
+                            r#"<form method="post" action="/settings/plugins/{}/update"><input type="hidden" name="_csrf" value="{}"><button type="submit">Update &amp; hot-reload</button></form>"#,
+                            escape_html(&info.name),
+                            escape_html(&sess.csrf_token)
+                        )
+                    } else {
+                        String::from("—")
+                    };
+                    let _ = write!(
+                        body,
+                        r#"<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td><td>{action}</td></tr>"#,
+                        escape_html(&info.name),
+                        escape_html(installed),
+                        escape_html(&info.available_version),
+                        escape_html(&info.status),
+                    );
+                }
+                body.push_str("</tbody></table>");
+            }
+        }
+        Ok(_) => {
+            body.push_str("<p><small>No update check run yet in this session.</small></p>");
+        }
+        Err(_) => {
+            body.push_str("<p>Could not load cached plugin update status.</p>");
+        }
+    }
+    match state.api.plugins().await {
+        Ok(statuses) if !statuses.is_empty() => {
+            body.push_str(
+                r#"<h3>Loaded plugins</h3><table><thead><tr><th>Plugin</th><th>Health</th><th>Action</th></tr></thead><tbody>"#,
+            );
+            for status in &statuses {
+                let health = if status.disabled_due_to_errors {
+                    "disabled (errors)"
+                } else if status.enabled {
+                    "healthy"
+                } else {
+                    "disabled"
+                };
+                let _ = write!(
+                    body,
+                    r#"<tr><td><code>{}</code></td><td>{health}</td><td><form method="post" action="/settings/plugins/{}/reload"><input type="hidden" name="_csrf" value="{}"><button class="secondary" type="submit">Reload</button></form></td></tr>"#,
+                    escape_html(&status.name),
+                    escape_html(&status.name),
+                    escape_html(&sess.csrf_token),
+                );
+            }
+            body.push_str("</tbody></table>");
+        }
+        _ => {}
+    }
+    body.push_str("</section>");
+    body.push_str(
+        "<h2>Plugin settings</h2><p>Changes apply to future plugin calls across this installation. An item's own quality cutoff takes priority.</p>",
+    );
+    if plugins.is_empty() {
+        body.push_str("<p>No plugins are active. Enable a plugin in the configuration and restart Annatarr to use its library.</p>");
     }
     for plugin in plugins {
         let schema = &plugin.schema;
@@ -105,8 +283,153 @@ pub(super) async fn settings_page(
         Err(_) => body.push_str("<p>Could not load retained plugin data.</p>"),
         _ => {}
     }
-    let page = render_layout(&state, &sess, "Plugin settings", &body).await;
-    security_headers_html(StatusCode::OK, page)
+    body.push_str(&api_keys::render_section(state, &sess.csrf_token, newly_created_key).await);
+    let page = render_layout(state, sess, "Plugin settings", &body).await;
+    let mut resp = security_headers_html(StatusCode::OK, page);
+    if newly_created_key.is_some() {
+        resp.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        );
+    }
+    resp
+}
+
+pub(super) async fn general_settings_action(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Form(fields): Form<Vec<(String, String)>>,
+) -> Response {
+    let Some((_, sess)) = state.validate_session(&headers) else {
+        return Redirect::to("/login").into_response();
+    };
+    if !verify_csrf(&fields, &sess.csrf_token) {
+        return security_headers_html(StatusCode::FORBIDDEN, "<h1>Invalid CSRF token</h1>".into());
+    }
+    let max_grabs_per_cycle = form_value(&fields, "max_grabs_per_cycle")
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    let imports_method = match form_value(&fields, "imports_method").as_deref() {
+        Some("hardlink") => annatarr_core::importer::Method::Hardlink,
+        Some("move") => annatarr_core::importer::Method::Move,
+        Some("copy") => annatarr_core::importer::Method::Copy,
+        Some("auto") | None => annatarr_core::importer::Method::Auto,
+        _ => {
+            return security_headers_html(
+                StatusCode::BAD_REQUEST,
+                r#"<h1>Invalid import method</h1><a href="/settings">Back to settings</a>"#.into(),
+            );
+        }
+    };
+    let next = annatarr_core::config::RuntimeSettings {
+        dry_run: form_value(&fields, "dry_run").is_some(),
+        max_grabs_per_cycle,
+        imports_enabled: form_value(&fields, "imports_enabled").is_some(),
+        imports_method,
+        imports_fallback_to_copy: form_value(&fields, "imports_fallback_to_copy").is_some(),
+    };
+    if let Err(err) = state.api.save_runtime_settings(&next).await {
+        let msg = escape_html(&err.to_string());
+        return security_headers_html(
+            StatusCode::BAD_REQUEST,
+            format!(
+                r#"<h1>Settings could not be saved</h1><p>{msg}</p><a href="/settings">Back to settings</a>"#
+            ),
+        );
+    }
+    Redirect::to("/settings?saved=1").into_response()
+}
+
+pub(super) async fn check_plugin_updates_action(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Form(fields): Form<Vec<(String, String)>>,
+) -> Response {
+    let Some((_, sess)) = state.validate_session(&headers) else {
+        return Redirect::to("/login").into_response();
+    };
+    if !verify_csrf(&fields, &sess.csrf_token) {
+        return security_headers_html(StatusCode::FORBIDDEN, "<h1>Invalid CSRF token</h1>".into());
+    }
+    if let Err(err) = state.api.check_plugin_updates().await {
+        let msg = escape_html(&err.to_string());
+        return security_headers_html(
+            StatusCode::BAD_GATEWAY,
+            format!(
+                r#"<h1>Could not check plugin updates</h1><p>{msg}</p><a href="/settings">Back to settings</a>"#
+            ),
+        );
+    }
+    Redirect::to("/settings?checked=1").into_response()
+}
+
+pub(super) async fn update_plugin_action(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Path(plugin): Path<String>,
+    Form(fields): Form<Vec<(String, String)>>,
+) -> Response {
+    let Some((_, sess)) = state.validate_session(&headers) else {
+        return Redirect::to("/login").into_response();
+    };
+    if !verify_csrf(&fields, &sess.csrf_token) {
+        return security_headers_html(StatusCode::FORBIDDEN, "<h1>Invalid CSRF token</h1>".into());
+    }
+    match state.api.update_plugin(&plugin).await {
+        Ok(res) => {
+            let enc = percent_encoding::NON_ALPHANUMERIC;
+            let name = percent_encoding::utf8_percent_encode(&res.name, enc);
+            let version = percent_encoding::utf8_percent_encode(&res.version, enc);
+            let suffix = if res.config_path_differs {
+                "&config_path_differs=1"
+            } else {
+                ""
+            };
+            Redirect::to(&format!("/settings?updated={name}&version={version}{suffix}"))
+                .into_response()
+        }
+        Err(err) => {
+            let msg = escape_html(&err.to_string());
+            security_headers_html(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    r#"<h1>Plugin update failed</h1><p>{msg}</p><a href="/settings">Back to settings</a>"#
+                ),
+            )
+        }
+    }
+}
+
+pub(super) async fn reload_plugin_action(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Path(plugin): Path<String>,
+    Form(fields): Form<Vec<(String, String)>>,
+) -> Response {
+    let Some((_, sess)) = state.validate_session(&headers) else {
+        return Redirect::to("/login").into_response();
+    };
+    if !verify_csrf(&fields, &sess.csrf_token) {
+        return security_headers_html(StatusCode::FORBIDDEN, "<h1>Invalid CSRF token</h1>".into());
+    }
+    match state.api.reload_plugin(&plugin).await {
+        Ok(loaded) => {
+            let name = percent_encoding::utf8_percent_encode(
+                &loaded.name,
+                percent_encoding::NON_ALPHANUMERIC,
+            );
+            Redirect::to(&format!("/settings?reloaded={name}")).into_response()
+        }
+        Err(err) => {
+            let msg = escape_html(&err.to_string());
+            security_headers_html(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    r#"<h1>Plugin reload failed</h1><p>{msg}</p><a href="/settings">Back to settings</a>"#
+                ),
+            )
+        }
+    }
 }
 
 pub(super) async fn purge_action(

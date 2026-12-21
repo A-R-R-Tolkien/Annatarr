@@ -89,7 +89,7 @@ pub(super) fn torrent_hash(bytes: &[u8]) -> Result<String> {
     let info = field(bytes.trim_ascii_start(), b"info").context("missing torrent info")?;
     ensure!(info.starts_with(b"d"), "invalid torrent info");
     if field(info, b"meta version") == Some(b"i2e") && field(info, b"pieces").is_none() {
-        return Ok(hex::encode(&Sha256::digest(info)[..20]));
+        return Ok(hex::encode(&<Sha256 as sha2::Digest>::digest(info)[..20]));
     }
     Ok(hex::encode(Sha1::digest(info)))
 }

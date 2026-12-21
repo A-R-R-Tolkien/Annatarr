@@ -4,59 +4,104 @@ use annatarr_core::api::service::connections::Spec;
 use annatarr_core::importer::{ClientOptions, Method};
 use axum::http::Uri;
 
+fn is_client(kind: &str) -> bool {
+    matches!(kind, "sabnzbd" | "qbittorrent")
+}
+
 fn editor(s: &Spec, editing: bool, csrf: &str) -> String {
     let sab = s.kind == "sabnzbd";
-    let path = if sab {
+    let qbit = s.kind == "qbittorrent";
+    let client = is_client(&s.kind);
+    let rss = s.kind == "rss";
+    let path = if client {
         "/download-clients"
     } else {
         "/indexers"
     };
     let name = escape_html(&s.name);
     let url = escape_html(&s.url);
+    let username = escape_html(&s.username);
     let category = escape_html(&s.category);
     let kind = escape_html(&s.kind);
     let checked = if s.enabled { " checked" } else { "" };
-    let readonly = if editing || sab { " readonly" } else { "" };
-    let hint = if editing {
-        "Leave blank to keep the saved key."
-    } else if sab {
-        "Use the full API Key from SABnzbd → Config → General."
-    } else {
-        "Leave blank for public indexers."
-    };
-    let label = if sab {
+    let readonly = if editing || client { " readonly" } else { "" };
+    let label = if client {
         "Base URL"
+    } else if rss {
+        "HTTPS feed URL"
     } else {
         "HTTPS API endpoint"
     };
-    let cat = if sab {
-        "SABnzbd category (optional)"
-    } else {
-        "Category IDs (optional, comma-separated)"
-    };
     let placeholder = if sab {
         "http://localhost:8080"
+    } else if qbit {
+        "http://localhost:8080"
+    } else if rss {
+        "https://example.org/rss"
     } else {
         "https://example.org/api"
     };
-    let required = if sab && !editing { " required" } else { "" };
     let mut form = format!(
         r#"<form class="connection" method="post" action="{path}">
         <input type="hidden" name="_csrf" value="{csrf}">
         <input type="hidden" name="kind" value="{kind}">
         <input type="hidden" name="editing" value="{editing}">
         <label>Name<input name="name" required maxlength="100" value="{name}"{readonly}></label>
-        <label>{label}<input name="url" type="url" required placeholder="{placeholder}" value="{url}"></label>
-        <label>API key<input type="password" name="key" autocomplete="new-password"{required}><small>{hint}</small></label>
-        <label>{cat}<input name="category" maxlength="128" value="{category}"></label>
-        <label>Poll interval in seconds<input name="interval" type="number" min="1" max="86400" required value="{}"></label>"#,
+        <label>{label}<input name="url" type="url" required placeholder="{placeholder}" value="{url}"></label>"#
+    );
+    if qbit {
+        let _ = write!(
+            form,
+            r#"<label>Username<input name="username" required maxlength="128" value="{username}"></label>"#
+        );
+    }
+    if !rss {
+        let key_label = if qbit { "Password" } else { "API key" };
+        let hint = if editing {
+            if qbit {
+                "Leave blank to keep the saved password."
+            } else {
+                "Leave blank to keep the saved key."
+            }
+        } else if sab {
+            "Use the full API Key from SABnzbd → Config → General."
+        } else if qbit {
+            "qBittorrent WebUI password."
+        } else {
+            "Leave blank for public indexers."
+        };
+        let required = if client && !editing { " required" } else { "" };
+        let _ = write!(
+            form,
+            r#"<label>{key_label}<input type="password" name="key" autocomplete="new-password"{required}><small>{hint}</small></label>"#
+        );
+    }
+    if !qbit && !rss {
+        let cat = if sab {
+            "SABnzbd category (optional)"
+        } else {
+            "Category IDs (optional, comma-separated)"
+        };
+        let _ = write!(
+            form,
+            r#"<label>{cat}<input name="category" maxlength="128" value="{category}"></label>"#
+        );
+    }
+    let _ = write!(
+        form,
+        r#"<label>Poll interval in seconds<input name="interval" type="number" min="1" max="86400" required value="{}"></label>"#,
         s.interval
     );
-    if sab {
-        form.push_str(r#"<details><summary>Advanced import settings</summary><small>Applies when imports are enabled in the daemon configuration.</small><label>Method<select name="import_method">"#);
+    if client {
+        let auto_label = if qbit {
+            "Automatic (hardlink)"
+        } else {
+            "Automatic (move)"
+        };
+        form.push_str(r#"<details><summary>Advanced import settings</summary><small>Applies when imports are enabled in Settings and imports.download_root is set in config.toml.</small><label>Method<select name="import_method">"#);
         for (value, label, method) in [
             ("", "Use configuration (automatic by default)", None),
-            ("auto", "Automatic (move)", Some(Method::Auto)),
+            ("auto", auto_label, Some(Method::Auto)),
             ("move", "Move", Some(Method::Move)),
             ("hardlink", "Hardlink", Some(Method::Hardlink)),
             ("copy", "Copy", Some(Method::Copy)),
@@ -88,8 +133,9 @@ fn editor(s: &Spec, editing: bool, csrf: &str) -> String {
             );
         }
         form.push_str("</select></label></details>");
-    }
-    if !sab {
+    } else if rss {
+        form.push_str(r#"<input type="hidden" name="priority" value="10">"#);
+    } else {
         let _ = write!(
             form,
             r#"<label>Priority (lowest first)<input type="number" min="1" max="255" name="priority" required value="{}"></label>"#,
@@ -106,8 +152,8 @@ fn editor(s: &Spec, editing: bool, csrf: &str) -> String {
         let _ = write!(
             form,
             r#"<details><summary>Remove connection</summary><form method="post" action="{path}">
-        <input type="hidden" name="_csrf" value="{csrf}"><input type="hidden" name="name" value="{name}">
-        <button class="danger" name="action" value="remove">Remove {name} and saved key</button></form></details>"#
+        <input type="hidden" name="_csrf" value="{csrf}"><input type="hidden" name="name" value="{name}"><input type="hidden" name="kind" value="{kind}">
+        <button class="danger" name="action" value="remove">Remove {name} and saved credentials</button></form></details>"#
         );
     }
     form
@@ -125,8 +171,12 @@ pub(super) async fn page(
     let Ok(list) = state.api.connections(&ConnectionRequest::List).await else {
         return action_failed();
     };
-    let sab = uri.path() == "/download-clients";
-    let title = if sab { "Download Clients" } else { "Indexers" };
+    let clients_page = uri.path() == "/download-clients";
+    let title = if clients_page {
+        "Download Clients"
+    } else {
+        "Indexers"
+    };
     let csrf = escape_html(&sess.csrf_token);
     let mut html = format!("<h1>{title}</h1>");
     match q.get("result").map(String::as_str) {
@@ -134,21 +184,41 @@ pub(super) async fn page(
         Some("removed") => html += "<p role=status>Connection removed.</p>",
         _ => {}
     }
-    if sab {
-        html += "<p>Enter the URL as seen by the Annatarr daemon. Include any reverse proxy path. Use HTTPS for remote servers.</p>";
-        if state.api.health().await.is_ok_and(|h| h.dry_run) {
-            html += "<p><strong>Dry run is on.</strong> You can test the connection. Set app.dry_run to false in the daemon configuration and restart to send downloads.</p>";
-        }
-    } else {
-        html += r#"<p>Annatarr tests enabled indexers when you save. Search is available without a media plugin.</p>
-        <nav class="connection-actions"><a href="/indexers?add=nzbgeek">+ NZBGeek</a><a href="/indexers?add=newznab">+ Newznab</a><a href="/indexers?add=torznab">+ Torznab</a></nav>"#;
-    }
     let mut has_sab = false;
-    for (name, kind) in list.external {
-        if sab != matches!(kind.as_str(), "sabnzbd" | "qbittorrent") {
+    let mut has_qbit = false;
+    for (_, kind) in &list.external {
+        if clients_page != is_client(kind) {
             continue;
         }
         has_sab |= kind == "sabnzbd";
+        has_qbit |= kind == "qbittorrent";
+    }
+    has_sab |= list.managed.iter().any(|s| s.kind == "sabnzbd");
+    has_qbit |= list.managed.iter().any(|s| s.kind == "qbittorrent");
+
+    if clients_page {
+        html += "<p>Enter the URL as seen by the Annatarr daemon. Include any reverse proxy path. Use HTTPS for remote servers.</p>";
+        if state.api.health().await.is_ok_and(|h| h.dry_run) {
+            html += r#"<p><strong>Dry run is on.</strong> You can test connections. Disable Dry run in <a href="/settings">Settings</a> to send downloads.</p>"#;
+        }
+        let mut add_links = String::new();
+        if !has_sab {
+            add_links += r#"<a href="/download-clients?add=sabnzbd">+ SABnzbd</a>"#;
+        }
+        if !has_qbit {
+            add_links += r#"<a href="/download-clients?add=qbittorrent">+ qBittorrent</a>"#;
+        }
+        if !add_links.is_empty() {
+            let _ = write!(html, r#"<nav class="connection-actions">{add_links}</nav>"#);
+        }
+    } else {
+        html += r#"<p>Annatarr tests enabled indexers and RSS feeds when you save. Search is available without a media plugin.</p>
+        <nav class="connection-actions"><a href="/indexers?add=nzbgeek">+ NZBGeek</a><a href="/indexers?add=newznab">+ Newznab</a><a href="/indexers?add=torznab">+ Torznab</a><a href="/indexers?add=rss">+ RSS / Atom feed</a></nav>"#;
+    }
+    for (name, kind) in list.external {
+        if clients_page != is_client(&kind) {
+            continue;
+        }
         let _ = write!(
             html,
             "<p><strong>{}</strong> · {} · Managed in the configuration file</p>",
@@ -156,23 +226,32 @@ pub(super) async fn page(
             escape_html(&kind)
         );
     }
-    let preset = if sab {
-        (!has_sab && !list.managed.iter().any(|s| s.kind == "sabnzbd")).then_some("sabnzbd")
-    } else {
-        q.get("add").map(String::as_str)
-    };
-    if let Some(p @ ("nzbgeek" | "newznab" | "torznab" | "sabnzbd")) = preset {
-        let (name, url, kind) = match p {
-            "sabnzbd" => ("SABnzbd", "http://localhost:8080", "sabnzbd"),
-            "nzbgeek" => ("NZBGeek", "https://api.nzbgeek.info/api", "newznab"),
-            _ => ("", "", p),
+    let preset = q.get("add").map(String::as_str).or_else(|| {
+        if clients_page && !has_sab {
+            Some("sabnzbd")
+        } else {
+            None
+        }
+    });
+    if let Some(p @ ("nzbgeek" | "newznab" | "torznab" | "rss" | "sabnzbd" | "qbittorrent")) =
+        preset
+        && (clients_page == is_client(p))
+        && !(p == "sabnzbd" && has_sab)
+        && !(p == "qbittorrent" && has_qbit)
+    {
+        let (name, url, kind, username) = match p {
+            "sabnzbd" => ("SABnzbd", "http://localhost:8080", "sabnzbd", ""),
+            "qbittorrent" => ("qBittorrent", "http://localhost:8080", "qbittorrent", "admin"),
+            "nzbgeek" => ("NZBGeek", "https://api.nzbgeek.info/api", "newznab", ""),
+            _ => ("", "", p, ""),
         };
         let s = Spec {
             name: name.into(),
             url: url.into(),
+            username: username.into(),
             kind: kind.into(),
             import_options: Default::default(),
-            interval: if sab { 30 } else { 900 },
+            interval: if clients_page { 30 } else { 900 },
             priority: 10,
             category: String::new(),
             enabled: true,
@@ -184,7 +263,7 @@ pub(super) async fn page(
             editor(&s, false, &csrf)
         );
     }
-    for s in list.managed.iter().filter(|s| sab == (s.kind == "sabnzbd")) {
+    for s in list.managed.iter().filter(|s| clients_page == is_client(&s.kind)) {
         let _ = write!(
             html,
             r#"<details class="card"><summary><strong>{}</strong> · {} · {}</summary>{}</details>"#,
@@ -194,7 +273,7 @@ pub(super) async fn page(
             editor(s, true, &csrf)
         );
     }
-    if !sab {
+    if !clients_page {
         html += &definitions_panel(&state, &sess).await;
     }
     security_headers_html(
@@ -216,19 +295,27 @@ pub(super) async fn save(
         return StatusCode::FORBIDDEN.into_response();
     }
     let field = |k: &str| form_value(&fields, k).unwrap_or_default().trim().to_owned();
-    let sab = uri.path() == "/download-clients";
+    let clients_page = uri.path() == "/download-clients";
+    let kind = field("kind");
     let name = field("name");
     let action = field("action");
-    if sab != (name == "SABnzbd") {
+    let is_remove = action == "remove";
+    if is_remove && kind.is_empty() {
+        // Fallback for forms without kind field.
+        if clients_page != matches!(name.as_str(), "SABnzbd" | "qBittorrent") {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+    } else if clients_page != is_client(&kind) {
         return StatusCode::BAD_REQUEST.into_response();
     }
     let editing = field("editing") == "true";
     let spec = Spec {
         name,
-        kind: field("kind"),
+        kind: kind.clone(),
         url: field("url"),
+        username: field("username"),
         category: field("category"),
-        priority: if sab {
+        priority: if clients_page || kind == "rss" {
             10
         } else {
             field("priority").parse().unwrap_or(0)
@@ -295,7 +382,7 @@ pub(super) async fn save(
         html += "</ul></details>";
     }
     if action != "remove" {
-        html += "<p>Re-enter any new API key before saving. Saved keys stay hidden.</p>";
+        html += "<p>Re-enter any new credentials before saving. Saved credentials stay hidden.</p>";
         html += &editor(&spec, editing, &escape_html(&sess.csrf_token));
     }
     html += "</section>";
@@ -308,7 +395,11 @@ pub(super) async fn save(
         render_layout(
             &state,
             &sess,
-            if sab { "Download Clients" } else { "Indexers" },
+            if clients_page {
+                "Download Clients"
+            } else {
+                "Indexers"
+            },
             &html,
         )
         .await,

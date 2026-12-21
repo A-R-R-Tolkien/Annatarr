@@ -33,7 +33,7 @@ build: build-plugins
 test: build-plugins
     cargo test --workspace
 
-# Initialize config.pkl, data directories, and SQLite database if not already present
+# Initialize config.toml, data directories, and SQLite database if not already present
 init:
     cargo run -p annatarr -- init
 
@@ -51,7 +51,7 @@ web bind="0.0.0.0:8088" socket="./data/annatarr.sock":
 webui bind="0.0.0.0:8088": build-plugins
     #!/usr/bin/env bash
     set -euo pipefail
-    if [ ! -f config.pkl ] && [ ! -f config.toml ]; then
+    if [ ! -f config.toml ]; then
         cargo run -p annatarr -- init
     fi
 

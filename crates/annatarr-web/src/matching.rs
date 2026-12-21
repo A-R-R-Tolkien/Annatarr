@@ -1,6 +1,6 @@
 //! Movie lookups are read-only until the session's preview is confirmed.
 use super::*;
-use annatarr_core::movies::{Candidate, MovieRequest};
+use annatarr_core::movies::{Candidate, MovieRequest, evaluate_duration_match};
 use anyhow::{Context, ensure};
 use serde_json::Value;
 
@@ -35,16 +35,25 @@ pub(super) fn length(seconds: i64) -> String {
 fn comparison(local: Option<i64>, runtime: Option<i64>) -> String {
     let local = local.filter(|v| *v > 0);
     let provider = runtime.filter(|v| (1..=100000).contains(v)).map(|v| v * 60);
-    let display = |n: Option<i64>| n.map(length).unwrap_or_else(|| "Unavailable".into());
-    let delta = match (local, provider) {
-        (Some(a), Some(b)) => format!(" · Difference {}", length((a - b).abs())),
-        _ => String::new(),
-    };
-    format!(
-        "<p>Video length <strong>{}</strong> · Movie runtime <strong>{}</strong>{delta}</p>",
-        display(local),
-        display(provider)
-    )
+    match (evaluate_duration_match(local, runtime), local, provider) {
+        (Some(m), Some(a), Some(b)) => format!(
+            "<p>Video length <strong>{}</strong> · Movie runtime <strong>{}</strong> · Difference {} · <strong>{} ({}%)</strong> — {}</p>",
+            length(a),
+            length(b),
+            length(m.delta_seconds.abs()),
+            m.confidence.label(),
+            m.score,
+            m.reason
+        ),
+        (None, None, Some(b)) => {
+            format!("<p>Movie runtime <strong>{}</strong></p>", length(b))
+        }
+        (None, Some(a), None) => format!(
+            "<p>Video length <strong>{}</strong> · Movie runtime <strong>Unavailable</strong></p>",
+            length(a)
+        ),
+        _ => "<p>Movie runtime <strong>Unavailable</strong></p>".into(),
+    }
 }
 
 pub(super) fn form(
@@ -445,6 +454,20 @@ async fn apply(state: &WebState, p: Pending) -> Result<Response> {
 #[test]
 fn compares_video_seconds_and_movie_minutes() {
     let html = comparison(Some(5782), Some(96));
-    assert!(html.contains("1h 36m 22s") && html.contains("Difference 0h 00m 22s"));
-    assert!(!comparison(None, Some(96)).contains("Difference"));
+    assert!(html.contains("1h 36m 22s"));
+    assert!(html.contains("Difference 0h 00m 22s"));
+    assert!(html.contains("High confidence (100%)"));
+
+    let missing_local = comparison(None, Some(96));
+    assert!(missing_local.contains("1h 36m 00s"));
+    assert!(!missing_local.contains("Difference"));
+    assert!(!missing_local.contains("confidence"));
+
+    let pal = comparison(Some(6912), Some(120));
+    assert!(pal.contains("Good confidence"));
+    assert!(pal.contains("Matches 25 fps PAL speedup"));
+
+    let mismatch = comparison(Some(60), Some(110));
+    assert!(mismatch.contains("Low confidence (mismatch)"));
+    assert!(mismatch.contains("Looks like a sample or clip"));
 }

@@ -284,6 +284,13 @@ impl SafeHttpFetcher {
                 self.redact_url(raw_url)
             );
         }
+        tracing::debug!(
+            source = %source_name,
+            url = %self.redact_url(raw_url),
+            status = resp.status,
+            bytes = resp.body.len(),
+            "fetched feed"
+        );
         Ok(resp.body)
     }
 
@@ -291,6 +298,12 @@ impl SafeHttpFetcher {
     /// or fetches and sniffs `.torrent` / `.nzb` files over HTTPS with SSRF protection.
     pub async fn fetch_payload(&self, source_name: &str, link: &str) -> Result<GrabPayload> {
         if link.starts_with("magnet:") {
+            tracing::debug!(
+                source = %source_name,
+                url = %self.redact_url(link),
+                kind = "magnet",
+                "using magnet release link"
+            );
             return Ok(GrabPayload::Magnet(link.to_owned()));
         }
 
@@ -323,7 +336,19 @@ impl SafeHttpFetcher {
             );
         }
 
-        sniff_payload_bytes(link, resp.body)
+        let payload = sniff_payload_bytes(link, resp.body)?;
+        let kind = match &payload {
+            GrabPayload::Magnet(_) => "magnet",
+            GrabPayload::Torrent { .. } => "torrent",
+            GrabPayload::Nzb { .. } => "nzb",
+        };
+        tracing::debug!(
+            source = %source_name,
+            url = %self.redact_url(link),
+            kind,
+            "fetched and sniffed grab payload"
+        );
+        Ok(payload)
     }
 
     /// Check the supplied TMDB credential without reusing cached responses.
@@ -357,9 +382,16 @@ impl SafeHttpFetcher {
         req: HttpRequest,
         mut use_cache: bool,
     ) -> HttpResponse {
+        let redacted_req_url = self.redact_url(&req.url);
         let parsed_url = match Url::parse(&req.url) {
             Ok(u) => u,
             Err(_) => {
+                tracing::warn!(
+                    plugin = %policy.plugin_name,
+                    url = %redacted_req_url,
+                    reason = "invalid URL",
+                    "blocked plugin HTTP request"
+                );
                 return HttpResponse {
                     id: req.id,
                     status: 0,
@@ -369,28 +401,37 @@ impl SafeHttpFetcher {
             }
         };
 
-        let blocked = move || HttpResponse {
-            id: req.id,
-            status: 0,
-            body: vec![],
-            error: Some(FetchError::Blocked),
+        let plugin_name = policy.plugin_name.clone();
+        let blocked = move |reason: &'static str| {
+            tracing::warn!(
+                plugin = %plugin_name,
+                url = %redacted_req_url,
+                reason,
+                "blocked plugin HTTP request"
+            );
+            HttpResponse {
+                id: req.id,
+                status: 0,
+                body: vec![],
+                error: Some(FetchError::Blocked),
+            }
         };
         let mut req = req;
         let host = parsed_url.host_str();
         let scoped;
         let (policy, parsed_url) = if host == Some(crate::metadata::PROXY) {
             let Some(base) = &policy.proxy_url else {
-                return blocked();
+                return blocked("proxy not configured");
             };
             if req.credential.is_some() || !parsed_url.path().starts_with("/v1/") {
-                return blocked();
+                return blocked("invalid proxy request");
             }
             let Ok(mut target) = base.join(&parsed_url.path()[1..]) else {
-                return blocked();
+                return blocked("invalid proxy target URL");
             };
             target.set_query(parsed_url.query());
             if target.origin() != base.origin() || !target.path().starts_with(base.path()) {
-                return blocked();
+                return blocked("proxy target outside configured base path");
             }
             scoped = EffectivePolicy {
                 allow_hosts: [base.host_str().unwrap().to_owned()].into(),
@@ -406,7 +447,7 @@ impl SafeHttpFetcher {
                 || (req.credential.as_deref() == Some("tmdb")
                     && (host != Some(crate::metadata::HOST) || parsed_url.port().is_some()))
             {
-                return blocked();
+                return blocked("credential scope violation");
             }
             (policy, parsed_url)
         };
@@ -415,7 +456,7 @@ impl SafeHttpFetcher {
                 .allow_hosts
                 .contains(parsed_url.host_str().unwrap_or(""))
         {
-            return blocked();
+            return blocked("disallowed scheme or host");
         }
         // Header hygiene: reject forbidden auth/proxy/cookie headers from plugins.
         let mut header_map = HeaderMap::new();
@@ -434,6 +475,12 @@ impl SafeHttpFetcher {
                 };
             }
             let Ok(hname) = HeaderName::from_bytes(name.as_bytes()) else {
+                tracing::warn!(
+                    plugin = %policy.plugin_name,
+                    header = %name,
+                    reason = "invalid header name",
+                    "blocked plugin HTTP request"
+                );
                 return HttpResponse {
                     id: req.id,
                     status: 0,
@@ -442,6 +489,12 @@ impl SafeHttpFetcher {
                 };
             };
             let Ok(hval) = HeaderValue::from_str(value) else {
+                tracing::warn!(
+                    plugin = %policy.plugin_name,
+                    header = %name,
+                    reason = "invalid header value",
+                    "blocked plugin HTTP request"
+                );
                 return HttpResponse {
                     id: req.id,
                     status: 0,
@@ -540,6 +593,13 @@ impl SafeHttpFetcher {
             let mut cache = self.cache.lock().await;
             if let Some(entry) = cache.get(&cache_key) {
                 if Instant::now() < entry.expires_at {
+                    tracing::debug!(
+                        actor = %actor,
+                        url = %redacted_initial,
+                        status = entry.status,
+                        bytes = entry.body.len(),
+                        "HTTP cache hit"
+                    );
                     let _ = self
                         .db
                         .record_http_audit(
@@ -614,6 +674,14 @@ impl SafeHttpFetcher {
                     Ok(resp) if (resp.status == 429 || resp.status >= 500) && attempt < 2 => {
                         attempt += 1;
                         let backoff = self.retry_base_delay * (1 << (attempt - 1));
+                        tracing::warn!(
+                            actor = %actor,
+                            url = %self.redact_url(current_url.as_str()),
+                            status = resp.status,
+                            attempt,
+                            backoff_ms = backoff.as_millis() as u64,
+                            "retrying HTTP request"
+                        );
                         tokio::time::sleep(backoff).await;
                     }
                     other => break other,
@@ -623,6 +691,12 @@ impl SafeHttpFetcher {
             let raw = match raw_res {
                 Ok(r) => r,
                 Err(fetch_err) => {
+                    tracing::warn!(
+                        actor = %actor,
+                        url = %self.redact_url(current_url.as_str()),
+                        error = ?fetch_err,
+                        "HTTP request failed"
+                    );
                     let _ = self
                         .db
                         .record_http_audit(
@@ -645,6 +719,13 @@ impl SafeHttpFetcher {
             if let Some(cl) = raw.content_length
                 && cl as usize > max_bytes
             {
+                tracing::warn!(
+                    actor = %actor,
+                    url = %self.redact_url(current_url.as_str()),
+                    content_length = cl,
+                    max_bytes,
+                    "HTTP response exceeded size cap"
+                );
                 return HttpResponse {
                     id: 0,
                     status: raw.status,
@@ -655,6 +736,12 @@ impl SafeHttpFetcher {
 
             if is_redirect_status(raw.status) {
                 let Some(loc) = raw.location else {
+                    tracing::warn!(
+                        actor = %actor,
+                        url = %self.redact_url(current_url.as_str()),
+                        status = raw.status,
+                        "blocked HTTP redirect missing Location header"
+                    );
                     return HttpResponse {
                         id: 0,
                         status: raw.status,
@@ -663,6 +750,12 @@ impl SafeHttpFetcher {
                     };
                 };
                 let Ok(next_url) = current_url.join(&loc) else {
+                    tracing::warn!(
+                        actor = %actor,
+                        url = %self.redact_url(current_url.as_str()),
+                        status = raw.status,
+                        "blocked HTTP redirect with invalid Location URL"
+                    );
                     return HttpResponse {
                         id: 0,
                         status: 0,
@@ -671,6 +764,12 @@ impl SafeHttpFetcher {
                     };
                 };
                 if credential_name.is_some() && next_url.origin() != current_url.origin() {
+                    tracing::warn!(
+                        actor = %actor,
+                        from = %self.redact_url(current_url.as_str()),
+                        to = %self.redact_url(next_url.as_str()),
+                        "blocked cross-origin HTTP redirect carrying credential"
+                    );
                     return HttpResponse {
                         id: 0,
                         status: 0,
@@ -678,6 +777,14 @@ impl SafeHttpFetcher {
                         error: Some(FetchError::Blocked),
                     };
                 }
+                tracing::debug!(
+                    actor = %actor,
+                    hop = _hop,
+                    status = raw.status,
+                    from = %self.redact_url(current_url.as_str()),
+                    to = %self.redact_url(next_url.as_str()),
+                    "following HTTP redirect"
+                );
                 current_url = next_url;
                 continue;
             }
@@ -694,7 +801,8 @@ impl SafeHttpFetcher {
                 )
                 .await;
 
-            if use_cache && raw.status == 200 {
+            let cached = use_cache && raw.status == 200;
+            if cached {
                 let mut cache = self.cache.lock().await;
                 cache.insert(
                     cache_key,
@@ -706,6 +814,15 @@ impl SafeHttpFetcher {
                 );
             }
 
+            tracing::debug!(
+                actor = %actor,
+                url = %redacted_final,
+                status = raw.status,
+                bytes = raw.body.len(),
+                cached,
+                "completed HTTP GET"
+            );
+
             return HttpResponse {
                 id: 0,
                 status: raw.status,
@@ -714,6 +831,12 @@ impl SafeHttpFetcher {
             };
         }
 
+        tracing::warn!(
+            actor = %actor,
+            url = %self.redact_url(current_url.as_str()),
+            max_redirects = MAX_REDIRECTS,
+            "HTTP request exceeded redirect limit"
+        );
         HttpResponse {
             id: 0,
             status: 0,
@@ -788,6 +911,11 @@ impl SafeHttpFetcher {
             bucket.take_or_wait()
         };
         if !wait.is_zero() {
+            tracing::trace!(
+                host = %host,
+                wait_ms = wait.as_millis() as u64,
+                "rate-limiting outbound HTTP request"
+            );
             tokio::time::sleep(wait).await;
         }
     }
@@ -1178,6 +1306,7 @@ mod tests {
             name: "demo".into(),
             kind: "newznab".into(),
             url: "https://indexer.example.org/api".into(),
+            username: String::new(),
             category: "2000".into(),
             enabled: true,
             interval: 900,

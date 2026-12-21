@@ -1,4 +1,4 @@
-//! Connections maintained by the daemon independently of read-only Pkl/TOML settings.
+//! Connections maintained by the daemon independently of read-only TOML settings.
 use super::*;
 use crate::config::IndexerConfig;
 use std::{fs, io::Write, os::unix::fs::PermissionsExt};
@@ -8,6 +8,8 @@ pub struct Spec {
     pub name: String,
     pub kind: String,
     pub url: String,
+    #[serde(default)]
+    pub username: String,
     pub category: String,
     pub enabled: bool,
     pub priority: u8,
@@ -50,12 +52,24 @@ pub(super) struct Saved {
 }
 
 impl Spec {
-    fn sab(&self) -> bool {
+    fn is_sab(&self) -> bool {
         self.kind == "sabnzbd"
+    }
+    fn is_qbit(&self) -> bool {
+        self.kind == "qbittorrent"
+    }
+    fn is_client(&self) -> bool {
+        self.is_sab() || self.is_qbit()
+    }
+    fn is_rss(&self) -> bool {
+        self.kind == "rss"
     }
     fn validate(&self) -> Result<()> {
         anyhow::ensure!(
-            matches!(self.kind.as_str(), "torznab" | "newznab" | "sabnzbd"),
+            matches!(
+                self.kind.as_str(),
+                "torznab" | "newznab" | "rss" | "sabnzbd" | "qbittorrent"
+            ),
             "Unknown protocol"
         );
         anyhow::ensure!(
@@ -68,7 +82,7 @@ impl Spec {
         anyhow::ensure!(
             self.url.len() <= 2048
                 && url.host_str().is_some()
-                && (url.scheme() == "https" || (self.sab() && url.scheme() == "http"))
+                && (url.scheme() == "https" || (self.is_client() && url.scheme() == "http"))
                 && url.username().is_empty()
                 && url.password().is_none()
                 && url.fragment().is_none()
@@ -82,11 +96,25 @@ impl Spec {
                 && !self.category.contains(char::is_control),
             "Invalid options"
         );
-        if self.sab() {
+        if self.is_sab() {
             anyhow::ensure!(self.name == "SABnzbd", "Invalid client name");
+        } else if self.is_qbit() {
+            anyhow::ensure!(
+                self.name == "qBittorrent"
+                    && !self.username.trim().is_empty()
+                    && self.username.len() <= 128
+                    && !self.username.contains(char::is_control),
+                "Invalid client name or username"
+            );
+        } else if self.is_rss() {
+            anyhow::ensure!(
+                self.name != "SABnzbd" && self.name != "qBittorrent",
+                "Invalid feed name"
+            );
         } else {
             anyhow::ensure!(
                 self.name != "SABnzbd"
+                    && self.name != "qBittorrent"
                     && (self.category.is_empty()
                         || self.category.split(',').all(|s| s.parse::<u32>().is_ok())),
                 "Invalid indexer"
@@ -108,6 +136,16 @@ impl Saved {
                 self.secret().context("Missing API key")?,
             )?
             .with_category(Some(self.spec.category.clone())),
+        ))
+    }
+    #[cfg(feature = "qbittorrent")]
+    fn qbit_client(&self) -> Result<Arc<crate::clients::qbittorrent::QbittorrentClient>> {
+        Ok(Arc::new(
+            crate::clients::qbittorrent::QbittorrentClient::new(
+                self.spec.url.clone(),
+                self.spec.username.clone(),
+                self.secret().context("Missing password")?,
+            )?,
         ))
     }
 }
@@ -142,17 +180,31 @@ impl ApiService {
             .as_ref()
             .is_some_and(|c| c.enabled)
     }
+    fn external_qbit(&self) -> bool {
+        self.config
+            .clients
+            .qbittorrent
+            .as_ref()
+            .is_some_and(|c| c.enabled)
+    }
     fn reserved(&self, name: &str) -> bool {
         self.config.indexers.iter().any(|i| i.name == name)
             || self.config.feeds.iter().any(|f| f.name == name)
             || (name == "SABnzbd" && self.external_sab())
+            || (name == "qBittorrent" && self.external_qbit())
     }
     fn activate(&self, entries: Vec<Saved>, persist: bool) -> Result<()> {
         #[cfg(feature = "sabnzbd")]
         let client = entries
             .iter()
-            .find(|e| e.spec.sab() && e.spec.enabled && !self.external_sab())
+            .find(|e| e.spec.is_sab() && e.spec.enabled && !self.external_sab())
             .map(Saved::client)
+            .transpose()?;
+        #[cfg(feature = "qbittorrent")]
+        let qbit = entries
+            .iter()
+            .find(|e| e.spec.is_qbit() && e.spec.enabled && !self.external_qbit())
+            .map(Saved::qbit_client)
             .transpose()?;
         if persist {
             let dir = &self.config.app.data_dir;
@@ -173,6 +225,8 @@ impl ApiService {
         }
         #[cfg(feature = "sabnzbd")]
         self.grabber.set_managed_sab(client);
+        #[cfg(feature = "qbittorrent")]
+        self.grabber.set_managed_qbit(qbit);
         *self.connections.lock().unwrap() = entries;
         self.search_cache.lock().unwrap().clear();
         Ok(())
@@ -180,9 +234,7 @@ impl ApiService {
 
     pub(crate) fn readers(&self) -> Vec<Arc<dyn ClientReader>> {
         let mut readers = self.client_readers.clone();
-        if let Some(reader) = self.grabber.managed_reader() {
-            readers.push(reader);
-        }
+        readers.extend(self.grabber.managed_readers());
         readers
     }
 
@@ -196,6 +248,23 @@ impl ApiService {
             .collect()
     }
 
+    pub(super) fn feed_sources(&self) -> Vec<crate::config::FeedConfig> {
+        let mut entries = self.config.feeds.clone();
+        for entry in self.connections.lock().unwrap().iter() {
+            let s = &entry.spec;
+            if !s.is_rss() || !s.enabled || self.reserved(&s.name) {
+                continue;
+            }
+            entries.push(crate::config::FeedConfig {
+                name: s.name.clone(),
+                url: s.url.clone(),
+                poll_interval_secs: s.interval.into(),
+                plugins: vec![],
+            });
+        }
+        entries
+    }
+
     pub(super) fn indexer_sources(&self) -> Vec<(IndexerConfig, Option<SecretString>)> {
         let mut entries: Vec<_> = self
             .config
@@ -205,7 +274,7 @@ impl ApiService {
             .collect();
         for entry in self.connections.lock().unwrap().iter() {
             let s = &entry.spec;
-            if s.sab() || !s.enabled || self.reserved(&s.name) {
+            if s.is_client() || s.is_rss() || !s.enabled || self.reserved(&s.name) {
                 continue;
             }
             let mut url = url::Url::parse(&s.url).expect("validated connection");
@@ -249,6 +318,12 @@ impl ApiService {
                     .indexers
                     .iter()
                     .map(|i| (i.name.clone(), i.kind.clone()))
+                    .chain(
+                        self.config
+                            .feeds
+                            .iter()
+                            .map(|f| (f.name.clone(), "rss".into())),
+                    )
                     .collect();
                 for c in &self.client_readers {
                     reply
@@ -283,18 +358,20 @@ impl ApiService {
                 if key.is_empty()
                     && let Some(old) = previous
                 {
-                    if (old.spec.url != spec.url || old.spec.kind != spec.kind)
+                    if (old.spec.url != spec.url
+                        || old.spec.kind != spec.kind
+                        || old.spec.username != spec.username)
                         && !old.key.is_empty()
                     {
-                        return fail("Re-enter the key when changing the endpoint or protocol.");
+                        return fail("Re-enter the key when changing the endpoint, protocol, or username.");
                     }
                     key.clone_from(&old.key);
                 }
-                if (spec.sab() && key.is_empty())
+                if (spec.is_client() && key.is_empty())
                     || key.len() > 4096
                     || key.contains(char::is_whitespace)
                 {
-                    return fail("Enter a valid API key.");
+                    return fail("Enter a valid API key or password.");
                 }
                 let entry = Saved { spec, key };
                 if !save || entry.spec.enabled {
@@ -323,7 +400,7 @@ impl ApiService {
         entry: &Saved,
         _reply: &mut Reply,
     ) -> std::result::Result<(), &'static str> {
-        if entry.spec.sab() {
+        if entry.spec.is_sab() {
             #[cfg(feature = "sabnzbd")]
             {
                 let client = entry.client().map_err(|_| "Cannot initialize SABnzbd.")?;
@@ -334,6 +411,31 @@ impl ApiService {
             }
             #[cfg(not(feature = "sabnzbd"))]
             return Err("SABnzbd support is disabled in this daemon.");
+        }
+        if entry.spec.is_qbit() {
+            #[cfg(feature = "qbittorrent")]
+            {
+                let client = entry
+                    .qbit_client()
+                    .map_err(|_| "Cannot initialize qBittorrent.")?;
+                client.queue().await.map_err(
+                    |_| "Cannot read the qBittorrent queue. Check the base URL, username, and password.",
+                )?;
+                return Ok(());
+            }
+            #[cfg(not(feature = "qbittorrent"))]
+            return Err("qBittorrent support is disabled in this daemon.");
+        }
+        if entry.spec.is_rss() {
+            let s = &entry.spec;
+            let error = "Could not fetch or parse the RSS/Atom feed. Check the HTTPS URL.";
+            let xml = self
+                .fetcher
+                .fetch_feed(&s.name, &s.url)
+                .await
+                .map_err(|_| error)?;
+            crate::feeds::parse_feed_bytes(&s.name, &xml).map_err(|_| error)?;
+            return Ok(());
         }
         #[cfg(feature = "torznab")]
         {
@@ -407,6 +509,7 @@ async fn connection_sab_lifecycle() -> Result<()> {
         name: "SABnzbd".into(),
         kind: "sabnzbd".into(),
         url,
+        username: String::new(),
         category: "movies".into(),
         priority: 10,
         interval: 30,
@@ -469,5 +572,153 @@ async fn connection_sab_lifecycle() -> Result<()> {
     );
     assert!(ctx.api.connections(Request::List).await.managed.is_empty());
     task.abort();
+    Ok(())
+}
+
+#[cfg(all(test, feature = "qbittorrent"))]
+#[tokio::test]
+async fn connection_qbit_lifecycle() -> Result<()> {
+    use crate::daemon::AppContext;
+    use axum::{Json, Router, routing::{get, post}};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let server = Router::new()
+        .route(
+            "/api/v2/auth/login",
+            post(|body: String| async move {
+                if body.contains("username=admin") && body.contains("password=qbit-secret") {
+                    "Ok."
+                } else {
+                    "Fails."
+                }
+            }),
+        )
+        .route(
+            "/api/v2/torrents/info",
+            get(|| async { Json(serde_json::json!([])) }),
+        );
+    let task = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+    let dir = tempfile::tempdir()?;
+    let mut cfg = Config::default();
+    cfg.app.data_dir = dir.path().to_owned();
+    let ctx = AppContext::initialize(cfg.clone()).await?;
+    let mut spec = Spec {
+        name: "qBittorrent".into(),
+        kind: "qbittorrent".into(),
+        url,
+        username: "admin".into(),
+        category: String::new(),
+        priority: 10,
+        interval: 30,
+        import_options: Default::default(),
+        enabled: true,
+    };
+    let save = |spec: &Spec, key: &str, editing| Request::Save {
+        spec: spec.clone(),
+        key: key.into(),
+        editing,
+    };
+    assert!(
+        !ctx.api
+            .connections(save(&spec, "wrong", false))
+            .await
+            .success
+    );
+    assert!(
+        ctx.api
+            .connections(Request::Test {
+                spec: spec.clone(),
+                key: "qbit-secret".into(),
+                editing: false
+            })
+            .await
+            .success
+    );
+    assert!(
+        ctx.api
+            .connections(save(&spec, "qbit-secret", false))
+            .await
+            .success
+    );
+    assert_eq!(ctx.api.readers().len(), 1);
+    assert_eq!(ctx.api.readers()[0].client_type(), "qbittorrent");
+    let reply = ctx.api.connections(Request::List).await;
+    assert!(!serde_json::to_string(&reply)?.contains("qbit-secret"));
+    // Changing username requires re-entering the password.
+    let mut renamed_user = spec.clone();
+    renamed_user.username = "other".into();
+    assert!(
+        !ctx.api
+            .connections(save(&renamed_user, "", true))
+            .await
+            .success
+    );
+    drop(ctx);
+    let ctx = AppContext::initialize(cfg).await?;
+    assert_eq!(ctx.api.readers().len(), 1);
+    assert!(ctx.api.readers()[0].queue().await?.is_empty());
+    spec.enabled = false;
+    assert!(ctx.api.connections(save(&spec, "", true)).await.success);
+    assert!(ctx.api.readers().is_empty());
+    assert!(
+        ctx.api
+            .connections(Request::Remove { name: spec.name })
+            .await
+            .success
+    );
+    task.abort();
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn connection_rss_validation_and_persistence() -> Result<()> {
+    use crate::daemon::AppContext;
+    let dir = tempfile::tempdir()?;
+    let mut cfg = Config::default();
+    cfg.app.data_dir = dir.path().to_owned();
+    let ctx = AppContext::initialize(cfg.clone()).await?;
+    let mut spec = Spec {
+        name: "My RSS".into(),
+        kind: "rss".into(),
+        url: "http://example.org/rss".into(),
+        username: String::new(),
+        category: String::new(),
+        priority: 10,
+        interval: 600,
+        import_options: Default::default(),
+        enabled: false,
+    };
+    // Non-HTTPS RSS feed must be rejected.
+    assert!(
+        !ctx.api
+            .connections(Request::Save {
+                spec: spec.clone(),
+                key: String::new(),
+                editing: false
+            })
+            .await
+            .success
+    );
+    spec.url = "https://example.org/rss".into();
+    assert!(
+        ctx.api
+            .connections(Request::Save {
+                spec: spec.clone(),
+                key: String::new(),
+                editing: false
+            })
+            .await
+            .success
+    );
+    assert!(ctx.api.feed_sources().is_empty());
+    assert_eq!(ctx.api.connections(Request::List).await.managed.len(), 1);
+    assert!(
+        ctx.api
+            .connections(Request::Remove { name: spec.name })
+            .await
+            .success
+    );
+    assert!(ctx.api.connections(Request::List).await.managed.is_empty());
     Ok(())
 }

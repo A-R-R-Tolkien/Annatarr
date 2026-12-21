@@ -42,6 +42,7 @@ impl QbittorrentClient {
 
     async fn ensure_login(&self) -> Result<()> {
         let login_url = format!("{}/api/v2/auth/login", self.base_url);
+        tracing::debug!(base_url = %self.base_url, "authenticating with qBittorrent");
         let (status, body) = self
             .http
             .post_form(
@@ -54,6 +55,7 @@ impl QbittorrentClient {
             .await
             .context("qBittorrent login request failed")?;
         if !(200..300).contains(&status) || body.trim() == "Fails." {
+            tracing::warn!(status, "qBittorrent authentication failed");
             bail!("qBittorrent authentication failed (HTTP {status})");
         }
         Ok(())
@@ -72,6 +74,7 @@ impl QbittorrentClient {
         }
         let items: Vec<QbitTorrentInfo> =
             serde_json::from_str(&text).context("invalid qBittorrent torrents/info JSON")?;
+        tracing::debug!(torrents = items.len(), "fetched qBittorrent torrents");
         Ok(items)
     }
 }
@@ -155,7 +158,7 @@ impl Downloader for QbittorrentClient {
     async fn add(&self, payload: GrabPayload) -> Result<ClientRef> {
         self.ensure_login().await?;
         let url = format!("{}/api/v2/torrents/add", self.base_url);
-        let reference = match payload {
+        let (kind, reference) = match payload {
             GrabPayload::Magnet(magnet) => {
                 let hash = magnet_hash(&magnet)?;
                 let (status, body) = self
@@ -165,7 +168,7 @@ impl Downloader for QbittorrentClient {
                 if !(200..300).contains(&status) || body.trim() == "Fails." {
                     bail!("qBittorrent failed to add magnet (HTTP {status})");
                 }
-                hash
+                ("magnet", hash)
             }
             GrabPayload::Torrent { filename, bytes } => {
                 let hash = torrent_hash(&bytes)?;
@@ -176,13 +179,14 @@ impl Downloader for QbittorrentClient {
                 if !(200..300).contains(&status) || body.trim() == "Fails." {
                     bail!("qBittorrent failed to add torrent file (HTTP {status})");
                 }
-                hash
+                ("torrent", hash)
             }
             GrabPayload::Nzb { .. } => {
                 bail!("qBittorrent does not support NZB payloads")
             }
         };
 
+        tracing::debug!(kind, hash = %reference, "added payload to qBittorrent");
         Ok(ClientRef {
             client_type: "qbittorrent".to_owned(),
             reference,

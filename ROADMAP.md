@@ -72,7 +72,7 @@ release dates and presentation hints. Keep media names out of host control flow.
    - [ ] Render albums as covers with track lists.
    - [x] Generate controls for language, upgrade policy and quality cutoff with installation-wide persistence.
    - [ ] Add region, provider and per-user preferences.
-     Apply core defaults, plugin defaults, config.pkl overrides and per-user preferences in order.
+     Apply core defaults, plugin defaults, config.toml overrides and per-user preferences in order.
      Reject invalid overrides and prevent presentation preferences from granting privileges.
 4. **Plugin lifecycle and proof**
    - [ ] Discover installed manifests, check compatibility and preview capabilities before enabling.

@@ -56,10 +56,13 @@ impl ApiService {
         };
         match self.search(request).await {
             Ok(reply) => ApiResponse::json(200, &reply),
-            Err(_) => ApiResponse::err(
-                400,
-                "Search or grab failed. Check indexer, client, or expired result.",
-            ),
+            Err(err) => {
+                tracing::warn!(error = %err, "manual search request failed");
+                ApiResponse::err(
+                    400,
+                    "Search or grab failed. Check indexer, client, or expired result.",
+                )
+            }
         }
     }
 
@@ -120,6 +123,13 @@ impl ApiService {
                     .await
                     .map_err(|_| anyhow::anyhow!("Indexer request failed"))?;
                 let results = parse(&xml, idx, key)?;
+                tracing::debug!(
+                    indexer = %indexer,
+                    query = %query.trim(),
+                    category = ?category,
+                    results = results.len(),
+                    "completed manual indexer search"
+                );
                 let mut cache = self.search_cache.lock().unwrap();
                 let mut items = Vec::new();
                 for (item, row) in results {
@@ -144,6 +154,12 @@ impl ApiService {
                     .find(|(at, id, _)| id == &token && at.elapsed().as_secs() < 900)
                     .map(|(_, _, row)| row.clone())
                     .context("Expired result")?;
+                tracing::debug!(
+                    indexer = %row.indexer,
+                    title = %row.title,
+                    client = ?client,
+                    "dispatching manual search grab"
+                );
                 Ok(Reply::Grab {
                     result: self
                         .grabber

@@ -46,23 +46,30 @@ def api(directory, method, path):
 
 
 def seed(directory):
-    shutil.copy(ROOT / "config/annatarr.pkl", directory / "annatarr.pkl")
     for kind in ("show", "movie"):
         folder = directory / (kind + "-plugin")
         folder.mkdir()
         for filename in ("plugin.toml", kind + "_plugin.wasm"):
             shutil.copy(ROOT / "plugins" / folder.name / filename, folder / filename)
         (directory / kind).mkdir()
-    (directory / "config.pkl").write_text('''amends "annatarr.pkl"
-app { dry_run = true }
-plugins {
-  new { name = "show-plugin"; path = "show-plugin/show_plugin.wasm" }
-  new { name = "movie-plugin"; path = "movie-plugin/movie_plugin.wasm" }
-}
-library {
-  new { path = "show"; plugin = "show-plugin" }
-  new { path = "movie"; plugin = "movie-plugin" }
-}
+    (directory / "config.toml").write_text('''[app]
+dry_run = true
+
+[[plugins]]
+name = "show-plugin"
+path = "show-plugin/show_plugin.wasm"
+
+[[plugins]]
+name = "movie-plugin"
+path = "movie-plugin/movie_plugin.wasm"
+
+[[library]]
+path = "show"
+plugin = "show-plugin"
+
+[[library]]
+path = "movie"
+plugin = "movie-plugin"
 ''')
     for name in ("Glass.Harbor.S01E01", "Glass.Harbor.S01E02", "Glass.Harbor.S02E01",
                  "The.Orchard.S01E01", "Night.Train.S01E01"):

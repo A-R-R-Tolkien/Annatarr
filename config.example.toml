@@ -1,5 +1,8 @@
-# annatarr configuration example
-# Copy to config.toml and adjust paths, feeds, plugins, and environment secrets.
+# annatarr host & security policy configuration
+# Keep this file minimal and read-only. Operational settings (dry run, grab cap,
+# import policy, download clients, indexers, RSS feeds, and libraries) are
+# managed live in the Web UI and stored in data_dir.
+#
 # Secrets must ALWAYS be supplied via environment variables (*_env) or files (*_file),
 # never as literal strings in this file.
 
@@ -8,54 +11,31 @@
 # max_concurrent_calls = 4
 
 [app]
-# Directory where SQLite database, unix socket, and runtime state are stored.
+# Directory where SQLite database, unix socket, credentials, and runtime state are stored.
 data_dir = "./data"
 # Tracing log level: trace | debug | info | warn | error
 log_level = "info"
-# Safe default: when true, annatarr evaluates candidates and logs would-grabs
-# without sending anything to download clients.
-dry_run = true
-# Maximum number of grabs dispatched in a single pipeline cycle.
-max_grabs_per_cycle = 5
 
 [api]
 # Local Unix domain socket used by the CLI and annatarr-web.
 unix_socket = "./data/annatarr.sock"
 
 # Optional HTTP API (requires building annatarr-core with `--features api-http`).
-# Always binds to localhost (127.0.0.1) and requires a bearer token from an env var or file.
+# Always binds to localhost (127.0.0.1). Accepts database-backed API keys
+# (managed in Web UI Settings or via `annatarr api-keys`) and, optionally,
+# a static bearer token from an env var or file.
 # [api.http]
 # bind = "127.0.0.1:7878"
 # token_env = "ANNATARR_API_TOKEN"
 
-# Optional RSS/Atom feeds polled on a schedule.
-[[feeds]]
-name = "example-feed"
-url = "https://example.com/rss"
-poll_interval_secs = 900
-# Optional list of plugins bound to this feed; if omitted, all enabled plugins run.
-plugins = ["show-plugin"]
+[imports]
+# Absolute directory below / where completed downloads are read from.
+# Imports can only be enabled in Settings once this is configured.
+download_root = "/downloads"
 
-# Standard Torznab / Newznab indexers (no separate definition file needed).
-# The host queries ?t=caps and caches capabilities in SQLite.
-[[indexers]]
-name = "example-torznab"
-url = "https://example.com/torznab"
-kind = "torznab"
-api_key_env = "EXAMPLE_INDEXER_KEY"
-poll_interval_secs = 900
-
-# The watcher observes these folders. Optional completed imports write into them.
-# Libraries bind to plugins by name, keeping the host completely media-type agnostic.
-[[library]]
-path = "./data/library/shows"
-plugin = "show-plugin"
-
-[[library]]
-path = "./data/library/movies"
-plugin = "movie-plugin"
-
-# Runtime WASM plugins. Each `.wasm` requires a sibling `plugin.toml` manifest.
+# Runtime WASM plugins and capability grants.
+# Each `.wasm` requires a sibling `plugin.toml` manifest.
+# Capability grants are intersected with the plugin's plugin.toml requests.
 [[plugins]]
 name = "show-plugin"
 path = "./plugins/show-plugin/show_plugin.wasm"
@@ -70,7 +50,6 @@ name = "movie-plugin"
 path = "./plugins/movie-plugin/movie_plugin.wasm"
 enabled = true
 
-# Capability grants are intersected with the plugin's plugin.toml requests.
 [plugins.grants]
 http_hosts = ["api.themoviedb.org", "api.radarr.video"]
 credentials = { tmdb = { secret_env = "TMDB_API_KEY" } }
@@ -83,40 +62,3 @@ enabled = true
 [plugins.grants]
 http_hosts = ["api.themoviedb.org"]
 credentials = { tmdb = { secret_env = "TMDB_API_KEY" } }
-
-# Download clients (credentials must come from *_env or *_file).
-[clients.qbittorrent]
-enabled = false
-url = "http://127.0.0.1:8080"
-username = "admin"
-password_env = "QBIT_PASSWORD"
-poll_interval_secs = 30
-
-[clients.sabnzbd]
-enabled = false
-url = "http://127.0.0.1:8081"
-api_key_env = "SAB_API_KEY"
-# category = "annatarr"  # Optional existing SABnzbd category
-poll_interval_secs = 30
-
-# Indexer definitions directory and update metadata (Section 18).
-[definitions]
-dir = "./data/indexers"
-# source = "https://example.com/annatarr-indexers/index.json"
-pinned_key_env = "ANNATARR_DEFINITIONS_KEY"
-auto_update = false
-
-# Only import tracked downloads with app.dry_run = false.
-[imports]
-enabled = false
-download_root = "/downloads"
-method = "auto"
-fallback_to_copy = true
-
-[imports.qbittorrent]
-# method = "hardlink"
-# cleanup = false
-
-[imports.sabnzbd]
-# method = "move"
-# cleanup = true

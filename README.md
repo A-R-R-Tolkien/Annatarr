@@ -57,12 +57,9 @@ shows the TMDB ID. The plugin does not follow redirects.
 
 Prerequisites: Rust toolchain with `wasm32-wasip2` target (`rustup target add wasm32-wasip2`).
 
-The Rust daemon calls FFmpeg in process through a small C binding. Install a C
-compiler, pkg-config and development libraries for libavformat, libavcodec and
-libavutil. Alternatively, run `scripts/build-ffmpeg.sh` before the first build
-to compile the minimal static libraries locally. This Linux build needs curl,
-sha256sum, tar, xz and make. Repeat after deleting `target/native`. No ffmpeg or
-ffprobe executable is needed at runtime.
+Video duration probing uses a built-in pure-Rust container header parser
+(MP4/MOV/M4V/3GP, MKV/WebM, and AVI) with no external FFmpeg dependency.
+Unparseable or unsupported files are ignored for matching.
 
 ```bash
 # Build all WASM plugins and stage them next to their plugin.toml manifests
@@ -80,7 +77,7 @@ make test
 Both GitHub Actions workflows run on pull requests, pushes to `main`, `v*` tags
 and manual dispatch. **Build Annatarr** uploads a Linux amd64 tarball containing
 `annatarr` and `annatarr-web`, plus a SHA-256 checksum. The binaries use Debian
-13 glibc and link the project's minimal FFmpeg libraries statically.
+13 glibc.
 
 **Build Annatarr container** checks daemon startup and socket creation. Only
 pushes publish to `ghcr.io/<owner>/<repository>` (lowercase) using the workflow
@@ -216,7 +213,7 @@ In **Administration → Metadata**, select a provider for each library and click
 **Save provider**. For a movie, use **Find match** to confirm the identity first. **Refresh metadata** reuses the saved provider ID. Settings are
 saved per plugin. Refreshes send the title or provider ID to the selected service.
 The offline demo has no network grants. Existing installations can merge the
-host lists from [config.example.pkl](config.example.pkl) and restart the daemon.
+host lists from [config.example.toml](config.example.toml) and restart the daemon.
 
 | Provider | Library | Identifier under Edit | Authentication |
 |---|---|---|---|
@@ -233,17 +230,14 @@ episodes under [CC BY-SA](https://creativecommons.org/licenses/by-sa/4.0/).
 
 ### Custom proxy
 
-Set the base URL under the appropriate plugin's grants in `config.pkl`.
+Set the base URL under the appropriate plugin's grants in `config.toml`.
 Keep any existing grants for other providers. The proxy needs a public HTTPS
 address. Private and loopback hosts are blocked by the daemon's network policy.
 
-```pkl
-grants {
-  proxy_url = "https://metadata.example.org/api/"
-  credentials {
-    ["proxy"] { secret_env = "METADATA_PROXY_TOKEN" }
-  }
-}
+```toml
+[plugins.grants]
+proxy_url = "https://metadata.example.org/api/"
+credentials = { proxy = { secret_env = "METADATA_PROXY_TOKEN" } }
 ```
 
 Omit the proxy credential for a keyless service. Restart the daemon, then
@@ -256,8 +250,8 @@ The proxy never receives the TMDB Direct credential.
 ### Discover movies
 
 Build with `just build-plugins` or `make build-plugins`. Existing installations can
-copy the `tmdb-discover` entry and grants from [config.example.pkl](config.example.pkl)
-or [config.example.toml](config.example.toml) and restart the daemon. Enable a
+copy the `tmdb-discover` entry and grants from [config.example.toml](config.example.toml)
+and restart the daemon. Enable a
 media plugin that exposes `movie`. Configure TMDB Direct under **Administration →
 Metadata** or supply the read access token through `TMDB_API_KEY`.
 
@@ -297,7 +291,7 @@ loaded from the environment or configured files at startup. The optional
 `TMDB_API_KEY` environment variable still expects the API Read Access Token.
 
 For existing configurations, copy the show plugin's `grants` block from
-[config.example.pkl](config.example.pkl). The offline demo has no network grants.
+[config.example.toml](config.example.toml). The offline demo has no network grants.
 Open **TV Shows**, choose a series and click **Refresh metadata**. To disambiguate
 a title, use **Edit** to enter the numeric TMDB series ID from its TV page.
 Choose the language under **Plugin settings**. Refresh again after changing it.
@@ -314,7 +308,7 @@ This product uses the TMDB API but is not endorsed or certified by TMDB.
 The [show schema](plugins/show-plugin/src/schema.rs) and
 [movie schema](plugins/movie-plugin/src/schema.rs) are written in Rust.
 Both use [shared settings](plugins/schema_common.rs) and derive cutoff choices
-from their quality rankings. Building plugins requires no Pkl installation.
+from their quality rankings.
 Rebuild with `just build-plugins` and restart the daemon after editing them.
 The runtime needs only the WASM and its sibling `plugin.toml` for each plugin.
 
@@ -327,52 +321,69 @@ these with `annatarr_plugin_sdk::setting("name")`. Keep credentials in host gran
 
 The web form uses select and toggle definitions. Values are installation-wide.
 Precedence from lowest to highest is embedded defaults, the plugin's `settings`
-mapping in `config.pkl`, then saved web preferences. For example, inside the
+table in `config.toml`, then saved web preferences. For example, inside the
 movie plugin entry:
 
-```pkl
-settings {
-  ["language"] = "en-AU"
-  ["allow_upgrades"] = "false"
-  ["quality_cutoff"] = "1080p-bluray"
-}
+```toml
+[plugins.settings]
+language = "en-AU"
+allow_upgrades = "false"
+quality_cutoff = "1080p-bluray"
 ```
 
-Update the local `config/annatarr.pkl` schema on older installations before adding
-that mapping. Plugin-dependent choices are validated when the component loads.
+Plugin-dependent choices are validated when the component loads.
 The API exposes definitions and effective values through `GET /api/v1/schemas`.
 `PUT /api/v1/plugins/{name}/settings` replaces saved overrides with a JSON object
 of string pairs. An empty object restores configured defaults. A media item's
 own quality cutoff wins over the plugin default.
 
-## Configuration
+## REST API & API Keys
 
-Annatarr looks for `config.pkl` in the working directory. If it is absent,
-Annatarr reads `config.toml`. Use `--config PATH` to select a file explicitly.
-Invalid Pkl stops startup even when a TOML file exists.
+`annatarr-web` exposes the core REST API under `/api/v1/*` authenticated by
+named API keys. Only SHA-256 hashes are stored in SQLite; plaintext keys are
+shown once at creation.
 
-Annatarr evaluates Pkl in process with [pklr](https://github.com/jdx/pklr).
-Running the daemon and configuration tests requires no external Pkl CLI.
+Manage keys from **Settings → API Keys** in the Web UI or from the CLI:
 
 ```bash
-annatarr config init       # Create config.pkl and config/annatarr.pkl
+annatarr api-keys create --name "Home Assistant" --scope read
+annatarr api-keys list
+annatarr api-keys revoke --id 1
+annatarr api-keys delete --id 1
+```
+
+Scopes:
+- `read` (default): permits `GET` and `HEAD` requests only.
+- `full`: permits all endpoints except API key management (`/api/v1/api-keys*`).
+
+Pass the key in either header (query parameters are ignored):
+
+```bash
+curl -H "Authorization: Bearer ann_..." http://127.0.0.1:8088/api/v1/health
+curl -H "X-Api-Key: ann_..." http://127.0.0.1:8088/api/v1/media
+```
+
+API key management endpoints remain restricted to the local Unix socket and
+authenticated Web UI sessions; browser session cookies are not accepted on
+`/api/v1/*`. When `annatarr-core` is compiled with `--features api-http` and
+`[api.http]` is configured, the loopback HTTP API listener accepts the same
+database-backed API keys alongside an optional static `token_env`/`token_file`.
+
+## Configuration
+
+Annatarr looks for `config.toml` in the working directory. Use `--config PATH`
+(or `ANNATARR_CONFIG`) to select a file explicitly.
+
+```bash
+annatarr config init       # Create config.toml
 annatarr config validate   # Check types and runtime policy
 annatarr config show       # Print effective JSON with URLs masked
 ```
 
-For an existing TOML installation, use `annatarr config migrate` instead of
-`config init`. Migration checks that both files produce the same effective settings
-before publishing the new file. It preserves the original TOML file and refuses to
-overwrite the destination. Comments are not converted. For custom locations use
-`annatarr --config old.toml config migrate --output settings.pkl`.
+Use lowercase filenames and snake_case keys. Edit [config.example.toml](config.example.toml)
+as a reference. Paths inside settings are relative to the daemon's working
+directory. Plugin manifests stay in TOML.
 
-Use lowercase filenames and snake_case keys. Edit [config.example.pkl](config.example.pkl)
-as a reference. Its first line loads the [schema](config/annatarr.pkl) relative
-to the config file. Deploy both files with that directory structure. Paths inside
-settings are relative to the daemon's working directory. Plugin manifests stay in TOML.
-
-Annatarr requests cancellation after five seconds. Imports are limited to the
-standard library and files under the config directory. Resource reads are blocked.
 Use trusted configuration files. Reference credentials with `*_env` or `*_file`.
 The daemon resolves them after validation. Neither validation nor display contacts
 download clients or verifies the credentials.
@@ -455,8 +466,7 @@ its own directory. If using the systemd example below, move the library paths
 to `ReadWritePaths` and allow writes to downloads for cleanup.
 
 Set `app.dry_run = false` when ready to submit downloads and import them.
-Add the following to TOML, or use the equivalent block in `config.example.pkl`,
-then restart the daemon.
+Add the following to `config.toml`, then restart the daemon.
 
 ```toml
 [imports]
@@ -497,19 +507,16 @@ empty job directories only. Other files and the download root remain in place.
 
 ### File-based SABnzbd setup
 
-For a file-managed connection, edit the existing client section in `config.pkl`. Use the base URL of your
+For a file-managed connection, edit the existing client section in `config.toml`. Use the base URL of your
 SABnzbd installation, including any reverse proxy subpath.
 
-```pkl
-clients {
-  sabnzbd = new {
-    enabled = true
-    url = "http://127.0.0.1:8081"
-    api_key_env = "SAB_API_KEY"
-    poll_interval_secs = 30
-    // category = "annatarr"
-  }
-}
+```toml
+[clients.sabnzbd]
+enabled = true
+url = "http://127.0.0.1:8081"
+api_key_env = "SAB_API_KEY"
+poll_interval_secs = 30
+# category = "annatarr"
 ```
 
 Supply the full SABnzbd API key to the daemon through `SAB_API_KEY`, or replace
@@ -546,19 +553,16 @@ max_response_bytes = 2000000
 attach = "bearer"
 ```
 
-The operator grants access using secret references in `config.pkl`.
+The operator grants access using secret references in `config.toml`.
 
-```pkl
-plugins {
-  new {
-    name = "movie-plugin"
-    path = "./plugins/movie-plugin/movie_plugin.wasm"
-    grants {
-      http_hosts { "api.themoviedb.org" }
-      credentials { ["tmdb"] { secret_env = "TMDB_API_KEY" } }
-    }
-  }
-}
+```toml
+[[plugins]]
+name = "movie-plugin"
+path = "./plugins/movie-plugin/movie_plugin.wasm"
+
+[plugins.grants]
+http_hosts = ["api.themoviedb.org"]
+credentials = { tmdb = { secret_env = "TMDB_API_KEY" } }
 ```
 
 The host computes the **intersection** of manifest requests and config grants. Plugins never see credential values; the host attaches them only to allowlisted HTTPS requests and redacts them from logs and `http_audit`.
@@ -651,7 +655,7 @@ User=annatarr
 Group=media
 UMask=0002
 WorkingDirectory=/var/lib/annatarr
-ExecStart=/usr/local/bin/annatarr watch --config /etc/annatarr/config.pkl
+ExecStart=/usr/local/bin/annatarr watch --config /etc/annatarr/config.toml
 ExecReload=/bin/kill -HUP $MAINPID
 
 # Hardening

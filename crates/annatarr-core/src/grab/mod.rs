@@ -4,6 +4,7 @@
 //! instances. Every grab passes through the single `dry_run` check here.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
@@ -34,10 +35,12 @@ pub enum GrabOutcome {
 pub struct Grabber {
     #[cfg(feature = "sabnzbd")]
     managed_sab: std::sync::RwLock<Option<Arc<crate::clients::sabnzbd::SabnzbdClient>>>,
+    #[cfg(feature = "qbittorrent")]
+    managed_qbit: std::sync::RwLock<Option<Arc<crate::clients::qbittorrent::QbittorrentClient>>>,
     db: Database,
     fetcher: Arc<SafeHttpFetcher>,
     downloaders: Vec<Arc<dyn Downloader>>,
-    dry_run: bool,
+    dry_run: AtomicBool,
 }
 
 impl Grabber {
@@ -51,10 +54,12 @@ impl Grabber {
         Self {
             #[cfg(feature = "sabnzbd")]
             managed_sab: Default::default(),
+            #[cfg(feature = "qbittorrent")]
+            managed_qbit: Default::default(),
             db,
             fetcher,
             downloaders,
-            dry_run,
+            dry_run: AtomicBool::new(dry_run),
         }
     }
 
@@ -65,21 +70,40 @@ impl Grabber {
     ) {
         *self.managed_sab.write().unwrap() = client;
     }
-    pub(crate) fn managed_reader(&self) -> Option<Arc<dyn crate::clients::ClientReader>> {
-        #[cfg(feature = "sabnzbd")]
-        {
-            self.managed_sab
-                .read()
-                .unwrap()
-                .clone()
-                .map(|c| c as Arc<dyn crate::clients::ClientReader>)
-        }
-        #[cfg(not(feature = "sabnzbd"))]
-        None
+
+    #[cfg(feature = "qbittorrent")]
+    pub(crate) fn set_managed_qbit(
+        &self,
+        client: Option<Arc<crate::clients::qbittorrent::QbittorrentClient>>,
+    ) {
+        *self.managed_qbit.write().unwrap() = client;
     }
+
+    pub(crate) fn managed_readers(&self) -> Vec<Arc<dyn crate::clients::ClientReader>> {
+        #[cfg_attr(
+            not(any(feature = "sabnzbd", feature = "qbittorrent")),
+            allow(unused_mut)
+        )]
+        let mut out: Vec<Arc<dyn crate::clients::ClientReader>> = Vec::new();
+        #[cfg(feature = "sabnzbd")]
+        if let Some(c) = self.managed_sab.read().unwrap().clone() {
+            out.push(c);
+        }
+        #[cfg(feature = "qbittorrent")]
+        if let Some(c) = self.managed_qbit.read().unwrap().clone() {
+            out.push(c);
+        }
+        out
+    }
+
     /// Returns whether dry-run mode is enabled.
     pub fn is_dry_run(&self) -> bool {
-        self.dry_run
+        self.dry_run.load(Ordering::Relaxed)
+    }
+
+    /// Updates dry-run mode live without restarting the daemon.
+    pub fn set_dry_run(&self, value: bool) {
+        self.dry_run.store(value, Ordering::Relaxed);
     }
 
     /// Dispatches a grab (or logs `would-grab` when `dry_run = true`).
@@ -101,6 +125,7 @@ impl Grabber {
             .await
     }
 
+    #[tracing::instrument(skip_all, fields(release_id = release.id, media_id, action = %action.as_str(), indexer = %release.indexer))]
     async fn dispatch(
         &self,
         release: &ReleaseRow,
@@ -116,11 +141,17 @@ impl Grabber {
         if let Some(id) = existing
             && self.db.submission_blocked(id, media_id).await?
         {
+            tracing::debug!(
+                release_id = id,
+                media_id,
+                title = %release.title,
+                "skipping grab: submission already exists or is blocked"
+            );
             return Ok(GrabOutcome::AlreadyGrabbed);
         }
 
         // Single dry_run gate enforced before any payload fetch or client submission.
-        if self.dry_run {
+        if self.is_dry_run() {
             tracing::info!(
                 release_id = release.id,
                 media_id,
@@ -136,6 +167,10 @@ impl Grabber {
         let mut downloaders = self.downloaders.clone();
         #[cfg(feature = "sabnzbd")]
         if let Some(c) = self.managed_sab.read().unwrap().clone() {
+            downloaders.push(c);
+        }
+        #[cfg(feature = "qbittorrent")]
+        if let Some(c) = self.managed_qbit.read().unwrap().clone() {
             downloaders.push(c);
         }
         if downloaders.is_empty() {
@@ -197,9 +232,24 @@ impl Grabber {
             )
             .await?
         else {
+            tracing::debug!(
+                release_id,
+                media_id,
+                downloader = %downloader.client_type(),
+                title = %release.title,
+                "skipping grab: concurrent grab claim already exists"
+            );
             return Ok(GrabOutcome::AlreadyGrabbed);
         };
 
+        tracing::debug!(
+            grab_id,
+            release_id,
+            media_id,
+            downloader = %downloader.client_type(),
+            title = %release.title,
+            "submitting payload to download client"
+        );
         match downloader.add(payload).await {
             Ok(client_ref) => {
                 self.db
@@ -220,6 +270,14 @@ impl Grabber {
                 })
             }
             Err(err) => {
+                tracing::error!(
+                    grab_id,
+                    release_id,
+                    media_id,
+                    client = %downloader.client_type(),
+                    error = %err,
+                    "download client rejected grab"
+                );
                 self.db.update_grab_state(grab_id, "failed", None).await?;
                 Err(err)
             }

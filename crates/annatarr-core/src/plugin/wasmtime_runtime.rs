@@ -244,6 +244,14 @@ impl WasmtimeRuntime {
                     error = %err_msg,
                     "disabling plugin after repeated errors/timeouts"
                 );
+            } else if !entry.disabled_due_to_errors {
+                tracing::warn!(
+                    plugin = %plugin_name,
+                    consecutive_failures = entry.consecutive_failures,
+                    max_failures = self.limits.max_consecutive_failures,
+                    error = %err_msg,
+                    "recorded WASM plugin failure"
+                );
             }
         }
     }
@@ -312,6 +320,8 @@ impl WasmtimeRuntime {
         let values = loaded.schema.values.clone();
         let mut store = self.build_store(plugin_name)?;
         let timeout = self.limits.call_timeout;
+        let started = std::time::Instant::now();
+        tracing::trace!(plugin = %plugin_name, op = %op_name, "invoking WASM plugin");
 
         let join_handle = tokio::task::spawn_blocking(move || -> Result<T> {
             let _permit = permit;
@@ -345,9 +355,27 @@ impl WasmtimeRuntime {
             validate(&loaded.schema, &mut output)?;
             Ok(output)
         });
+        let elapsed_ms = started.elapsed().as_millis() as u64;
         match &result {
-            Ok(_) => self.record_success(plugin_name),
-            Err(err) => self.record_failure(plugin_name, &err.to_string()),
+            Ok(_) => {
+                tracing::debug!(
+                    plugin = %plugin_name,
+                    op = %op_name,
+                    elapsed_ms,
+                    "WASM plugin call succeeded"
+                );
+                self.record_success(plugin_name);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    plugin = %plugin_name,
+                    op = %op_name,
+                    elapsed_ms,
+                    error = %err,
+                    "WASM plugin call failed"
+                );
+                self.record_failure(plugin_name, &err.to_string());
+            }
         }
 
         result
@@ -438,6 +466,7 @@ impl PluginRuntime for WasmtimeRuntime {
         cfg: &PluginConfig,
         secrets: &BTreeMap<String, SecretString>,
     ) -> Result<LoadedPlugin> {
+        tracing::debug!(plugin = %cfg.name, path = %cfg.path.display(), "loading WASM plugin");
         let manifest = PluginManifest::load_for_wasm(&cfg.path)?;
         if manifest.plugin.name != cfg.name {
             bail!(
@@ -599,7 +628,10 @@ impl PluginRuntime for WasmtimeRuntime {
 
         tracing::info!(
             plugin = %loaded.name,
+            version = %loaded.version,
             media_type = %loaded.schema.media_type,
+            discovery = discovery_role,
+            enrich_enabled = loaded.enrich_enabled,
             hosts = ?loaded.effective_hosts,
             "loaded WASM plugin"
         );
@@ -791,6 +823,11 @@ impl PluginRuntime for WasmtimeRuntime {
             return None;
         }
         Some(((*entry.loaded).clone(), entry.policy.clone()))
+    }
+
+    fn loaded_info(&self, name: &str) -> Option<LoadedPlugin> {
+        let map = self.plugins.read().ok()?;
+        map.get(name).map(|entry| (*entry.loaded).clone())
     }
 
     fn list_loaded(&self) -> Vec<LoadedPlugin> {

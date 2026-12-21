@@ -56,11 +56,11 @@ dependencies = [
 name = "annatarr-core"
 version = "0.1.0"
 dependencies = [
+ "annatarr-registry",
  "anyhow",
  "async-trait",
  "axum",
  "bytes",
- "cc",
  "chrono",
  "constant_time_eq 0.4.2",
  "data-encoding",
@@ -72,14 +72,12 @@ dependencies = [
  "hyper",
  "hyper-util",
  "notify",
- "pkg-config",
- "pklr",
  "quick-xml 0.39.4",
  "rand 0.9.5",
  "reqwest",
  "serde",
  "serde_json",
- "sha1 0.10.7",
+ "sha1",
  "sha2 0.10.9",
  "sqlx",
  "tempfile",
@@ -117,6 +115,7 @@ dependencies = [
  "semver",
  "serde",
  "tempfile",
+ "tokio",
  "toml 0.8.23",
  "zstd 0.13.6",
 ]
@@ -126,6 +125,7 @@ name = "annatarr-web"
 version = "0.1.0"
 dependencies = [
  "annatarr-core",
+ "annatarr-registry",
  "anyhow",
  "async-trait",
  "axum",
@@ -339,21 +339,6 @@ name = "base64ct"
 version = "1.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
-
-[[package]]
-name = "bit-set"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08807e080ed7f9d5433fa9b275196cfc35414f66a0c79d864dc51a0d825231a3"
-dependencies = [
- "bit-vec",
-]
-
-[[package]]
-name = "bit-vec"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5e764a1d40d510daf35e07be9eb06e75770908c27d411ee6c92109c9840eaaf7"
 
 [[package]]
 name = "bitflags"
@@ -1142,17 +1127,6 @@ checksum = "5a23add41df1562121a9393cb065eab5146a1242410f23a644851e90cfd669d2"
 dependencies = [
  "parking",
  "pin-project-lite",
-]
-
-[[package]]
-name = "fancy-regex"
-version = "0.20.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0a2e16b9a584b602f1e0e5e22c30ca0906786088c27500653e432d086def8b53"
-dependencies = [
- "bit-set",
- "regex-automata",
- "regex-syntax",
 ]
 
 [[package]]
@@ -2131,15 +2105,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "movie-plugin"
-version = "0.1.0"
-dependencies = [
- "annatarr-plugin-sdk",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "multiversion_no_op"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2336,24 +2301,6 @@ name = "pkg-config"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
-
-[[package]]
-name = "pklr"
-version = "7.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "747a51f044456a4ee3665dec3035ab505c8da88cde528a345b1a7431712a2ba1"
-dependencies = [
- "fancy-regex",
- "indexmap",
- "libm",
- "md-5",
- "rustc-hash",
- "serde_json",
- "sha1 0.11.0",
- "sha2 0.11.2",
- "thiserror 2.0.21",
- "url",
-]
 
 [[package]]
 name = "portable-atomic"
@@ -2704,12 +2651,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "regex-lite"
-version = "0.1.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8d942b98df5e658f56f20d592c7f868833fe38115e65c33003d8cd224b0155da"
-
-[[package]]
 name = "regex-syntax"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3054,17 +2995,6 @@ dependencies = [
 
 [[package]]
 name = "sha1"
-version = "0.10.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a978451301f4db1d02937a4ab3ccce137717b81826e79b7d49ffe3244a13c3b8"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.2.17",
- "digest 0.10.7",
-]
-
-[[package]]
-name = "sha1"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214"
@@ -3110,16 +3040,6 @@ name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
-
-[[package]]
-name = "show-plugin"
-version = "0.1.0"
-dependencies = [
- "annatarr-plugin-sdk",
- "regex-lite",
- "serde",
- "serde_json",
-]
 
 [[package]]
 name = "signal-hook-registry"
@@ -3309,7 +3229,7 @@ dependencies = [
  "log",
  "percent-encoding",
  "serde",
- "sha1 0.11.0",
+ "sha1",
  "sha2 0.11.2",
  "sqlx-core",
  "thiserror 2.0.21",
@@ -3568,14 +3488,6 @@ name = "tinyvec"
 version = "1.13.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
-
-[[package]]
-name = "tmdb-discover"
-version = "0.1.0"
-dependencies = [
- "annatarr-plugin-sdk",
- "serde_json",
-]
 
 [[package]]
 name = "tokio"

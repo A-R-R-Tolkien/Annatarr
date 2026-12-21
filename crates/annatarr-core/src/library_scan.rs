@@ -80,6 +80,11 @@ async fn scan_files(
     mut import: Option<(&MediaSchema, &mut ImportCache)>,
 ) -> Result<usize> {
     // Backpressure keeps traversal bounded even on very large network mounts.
+    tracing::debug!(
+        library = %lib_root.display(),
+        plugin = %plugin_name,
+        "starting library directory scan"
+    );
     const BATCH: usize = 64;
     let root = lib_root.to_owned();
     let (tx, mut rx) = tokio::sync::mpsc::channel(BATCH);
@@ -146,6 +151,12 @@ async fn scan_files(
         count += rows.len();
     }
     walk.await?;
+    tracing::info!(
+        library = %lib_root.display(),
+        plugin = %plugin_name,
+        files = count,
+        "completed library directory scan"
+    );
     Ok(count)
 }
 
@@ -192,6 +203,14 @@ pub async fn observe_library_file(
         db.record_file_event(&path_str, ev, Some(size_bytes))
             .await?;
     }
+    tracing::trace!(
+        path = %path_str,
+        plugin = %plugin_name,
+        size_bytes,
+        quality = ?quality,
+        event_type = ?event_type,
+        "observed library file"
+    );
     Ok(())
 }
 

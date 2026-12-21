@@ -8,6 +8,7 @@ pub mod clients;
 pub mod config;
 pub mod daemon;
 pub mod db;
+pub mod duration;
 pub mod enrich;
 pub mod entities;
 pub mod feeds;

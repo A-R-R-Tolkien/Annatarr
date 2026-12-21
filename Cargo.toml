@@ -47,3 +47,9 @@ url = "2.5"
 wasmtime = "51.0"
 wasmtime-wasi = "51.0"
 wit-bindgen = "0.61"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2

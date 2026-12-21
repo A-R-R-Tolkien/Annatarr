@@ -6,6 +6,7 @@
 use futures_util::{StreamExt, stream};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -51,7 +52,7 @@ pub struct Pipeline {
     db: Database,
     runtime: Arc<dyn PluginRuntime>,
     grabber: Arc<Grabber>,
-    max_grabs_per_cycle: usize,
+    max_grabs_per_cycle: AtomicUsize,
 }
 
 impl Pipeline {
@@ -66,11 +67,17 @@ impl Pipeline {
             db,
             runtime,
             grabber,
-            max_grabs_per_cycle,
+            max_grabs_per_cycle: AtomicUsize::new(max_grabs_per_cycle),
         }
     }
 
+    /// Updates the per-cycle grab cap live without restarting the daemon.
+    pub fn set_max_grabs_per_cycle(&self, value: usize) {
+        self.max_grabs_per_cycle.store(value, Ordering::Relaxed);
+    }
+
     /// Processes a batch of releases against bound plugins (or all enabled plugins).
+    #[tracing::instrument(skip_all, fields(releases = releases.len()))]
     pub async fn process_releases(
         &self,
         releases: &[ReleaseRow],
@@ -109,6 +116,13 @@ impl Pipeline {
                 }
             }
         }
+
+        tracing::debug!(
+            releases = releases.len(),
+            plugins = active_plugins.len(),
+            client_titles = client_titles.len(),
+            "starting release pipeline"
+        );
 
         // One immutable snapshot per pass. Keep catalogs separate even when
         // they use the same plugin and contain identically named items.
@@ -200,25 +214,53 @@ impl Pipeline {
                 winner.verdict.action,
                 VerdictAction::Grab | VerdictAction::Upgrade
             ) {
+                tracing::debug!(
+                    release_id = release_row.id,
+                    plugin = %winner.plugin_name,
+                    action = %winner.verdict.action.as_str(),
+                    reason = %winner.verdict.reason,
+                    "skipping grab: non-grab verdict"
+                );
                 summary.skipped += 1;
                 continue;
             }
 
             let Some(media_id) = winner.media_id else {
+                tracing::debug!(
+                    release_id = release_row.id,
+                    plugin = %winner.plugin_name,
+                    "skipping grab: winner verdict missing media_id"
+                );
                 summary.skipped += 1;
                 continue;
             };
 
             // Host-owned policy checks before dispatching to Grabber.
             let Some(item_row) = self.db.get_media_item(media_id).await? else {
+                tracing::debug!(
+                    release_id = release_row.id,
+                    media_id,
+                    "skipping grab: media item not found"
+                );
                 summary.skipped += 1;
                 continue;
             };
             if item_row.monitored == 0 {
+                tracing::debug!(
+                    release_id = release_row.id,
+                    media_id,
+                    title = %item_row.title,
+                    "skipping grab: media item is unmonitored"
+                );
                 summary.skipped += 1;
                 continue;
             }
             if self.db.grab_exists(release_row.id, media_id).await? {
+                tracing::debug!(
+                    release_id = release_row.id,
+                    media_id,
+                    "skipping grab: grab already exists"
+                );
                 summary.skipped += 1;
                 continue;
             }
@@ -231,9 +273,10 @@ impl Pipeline {
                 summary.skipped += 1;
                 continue;
             }
-            if grabs_this_cycle >= self.max_grabs_per_cycle {
+            let max_grabs = self.max_grabs_per_cycle.load(Ordering::Relaxed);
+            if grabs_this_cycle >= max_grabs {
                 tracing::warn!(
-                    cap = self.max_grabs_per_cycle,
+                    cap = max_grabs,
                     release_id = release_row.id,
                     "skipping grab: per-cycle grab cap reached"
                 );
@@ -250,6 +293,11 @@ impl Pipeline {
                     summary.would_grabs += 1;
                 }
                 GrabOutcome::AlreadyGrabbed => {
+                    tracing::debug!(
+                        release_id = release_row.id,
+                        media_id,
+                        "skipping grab: already grabbed"
+                    );
                     summary.skipped += 1;
                 }
                 GrabOutcome::Grabbed { .. } => {
@@ -258,6 +306,26 @@ impl Pipeline {
                     client_titles.insert(normalize_key(&release_row.title));
                 }
             }
+        }
+
+        if summary.grabs_dispatched > 0 || summary.would_grabs > 0 {
+            tracing::info!(
+                releases_processed = summary.releases_processed,
+                candidates_recorded = summary.candidates_recorded,
+                grabs_dispatched = summary.grabs_dispatched,
+                would_grabs = summary.would_grabs,
+                skipped = summary.skipped,
+                "completed release pipeline cycle"
+            );
+        } else {
+            tracing::debug!(
+                releases_processed = summary.releases_processed,
+                candidates_recorded = summary.candidates_recorded,
+                grabs_dispatched = summary.grabs_dispatched,
+                would_grabs = summary.would_grabs,
+                skipped = summary.skipped,
+                "completed release pipeline cycle"
+            );
         }
 
         Ok(summary)
@@ -301,6 +369,13 @@ impl Pipeline {
                     let path = plugin.schema.entity_path(&properties);
                     let (entity, monitored) = self.db.resolve_entity(item_id as i64, &path).await?;
                     if !monitored {
+                        tracing::debug!(
+                            plugin = %plugin.name,
+                            release_id = release_row.id,
+                            catalog_id,
+                            media_id = item_id,
+                            "skipping matched release: entity or ancestor is unmonitored"
+                        );
                         evals.push(PluginEval {
                             plugin_name: plugin.name.clone(),
                             media_id: Some(item_id as i64),
@@ -316,6 +391,14 @@ impl Pipeline {
                         .db
                         .catalog_evaluation_files(&plugin.name, entity, Some(catalog_id))
                         .await?;
+                    tracing::trace!(
+                        plugin = %plugin.name,
+                        release_id = release_row.id,
+                        catalog_id,
+                        media_id = item_id,
+                        existing_files = existing_rows.len(),
+                        "evaluating matched release against existing files"
+                    );
                     let existing: Vec<FileInfo> = existing_rows
                         .into_iter()
                         .map(|f| FileInfo {
@@ -342,6 +425,15 @@ impl Pipeline {
                         }
                     };
 
+                    tracing::debug!(
+                        plugin = %plugin.name,
+                        release_id = release_row.id,
+                        catalog_id,
+                        media_id = item_id,
+                        action = %verdict.action.as_str(),
+                        reason = %verdict.reason,
+                        "plugin evaluated release"
+                    );
                     evals.push(PluginEval {
                         plugin_name: plugin.name.clone(),
                         media_id: Some(item_id as i64),
@@ -349,6 +441,13 @@ impl Pipeline {
                         parsed: match_res.parsed,
                     });
                 } else {
+                    tracing::trace!(
+                        plugin = %plugin.name,
+                        release_id = release_row.id,
+                        catalog_id,
+                        reason = %match_res.reason,
+                        "release did not match library item"
+                    );
                     evals.push(PluginEval {
                         plugin_name: plugin.name.clone(),
                         media_id: None,

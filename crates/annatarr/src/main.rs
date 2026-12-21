@@ -26,7 +26,7 @@ use tracing_subscriber::EnvFilter;
     about = "Plugin-driven media release monitor"
 )]
 struct Cli {
-    /// Path to config.pkl or a legacy TOML file.
+    /// Path to config.toml.
     #[arg(long, global = true)]
     config: Option<PathBuf>,
 
@@ -78,6 +78,38 @@ enum Commands {
     Plugins {
         #[command(subcommand)]
         cmd: PluginsCmd,
+    },
+    /// API key management commands for REST authentication.
+    ApiKeys {
+        #[command(subcommand)]
+        cmd: ApiKeysCmd,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ApiKeysCmd {
+    /// Create a new named API key (plaintext secret is printed once).
+    Create {
+        /// Human-readable name for this key.
+        #[arg(long)]
+        name: String,
+        /// Access scope: read or full.
+        #[arg(long, default_value = "read")]
+        scope: String,
+    },
+    /// List stored API keys (metadata only).
+    List,
+    /// Revoke an active API key by ID.
+    Revoke {
+        /// Numeric API key ID.
+        #[arg(long)]
+        id: i64,
+    },
+    /// Permanently delete an API key by ID.
+    Delete {
+        /// Numeric API key ID.
+        #[arg(long)]
+        id: i64,
     },
 }
 
@@ -258,10 +290,39 @@ async fn main() -> Result<()> {
         } => {
             let registry = annatarr_registry::Registry::open(source.as_deref())?;
             let path = registry.install(name, root).await?;
-            println!(
-                "Verified {name} at {}. Configure this path and restart the daemon to load it.",
-                path.display()
-            );
+            let reloaded = match Config::from_file(&config) {
+                Ok(cfg) => {
+                    let client = UnixApiClient::new(&cfg.api.unix_socket);
+                    if client.is_available().await {
+                        match client.reload_plugin(name).await {
+                            Ok(loaded) => {
+                                println!(
+                                    "Verified and hot-reloaded {name} {} in the running daemon ({}).",
+                                    loaded.version,
+                                    path.display()
+                                );
+                                true
+                            }
+                            Err(err) => {
+                                println!(
+                                    "Verified {name} at {} (daemon hot-reload failed: {err}).",
+                                    path.display()
+                                );
+                                true
+                            }
+                        }
+                    } else {
+                        false
+                    }
+                }
+                Err(_) => false,
+            };
+            if !reloaded {
+                println!(
+                    "Verified {name} at {}. Configure this path and restart the daemon to load it.",
+                    path.display()
+                );
+            }
             Ok(())
         }
         Commands::Plugins {
@@ -566,6 +627,61 @@ async fn dispatch_cli(
                 );
             }
         }
+        Commands::ApiKeys { cmd: key_cmd } => match key_cmd {
+            ApiKeysCmd::Create { name, scope } => {
+                let parsed_scope: annatarr_core::api::ApiKeyScope = scope.parse()?;
+                let created = if use_daemon {
+                    client
+                        .create_api_key(&annatarr_core::api::CreateApiKeyRequest {
+                            name: name.clone(),
+                            scope: parsed_scope,
+                        })
+                        .await?
+                } else {
+                    std::fs::create_dir_all(&cfg.app.data_dir)?;
+                    let db = Database::open(&cfg.app.database_path()).await?;
+                    db.create_api_key(name, parsed_scope).await?
+                };
+                println!("{}", serde_json::to_string_pretty(&created)?);
+                eprintln!(
+                    "Save this API key secret now; it is hashed in SQLite and will not be shown again."
+                );
+            }
+            ApiKeysCmd::List => {
+                let keys = if use_daemon {
+                    client.list_api_keys().await?
+                } else {
+                    std::fs::create_dir_all(&cfg.app.data_dir)?;
+                    let db = Database::open(&cfg.app.database_path()).await?;
+                    db.list_api_keys().await?
+                };
+                println!("{}", serde_json::to_string_pretty(&keys)?);
+            }
+            ApiKeysCmd::Revoke { id } => {
+                let info = if use_daemon {
+                    client.revoke_api_key(*id).await?
+                } else {
+                    std::fs::create_dir_all(&cfg.app.data_dir)?;
+                    let db = Database::open(&cfg.app.database_path()).await?;
+                    db.revoke_api_key(*id)
+                        .await?
+                        .with_context(|| format!("API key {id} not found"))?
+                };
+                println!("{}", serde_json::to_string_pretty(&info)?);
+            }
+            ApiKeysCmd::Delete { id } => {
+                if use_daemon {
+                    client.delete_api_key(*id).await?;
+                } else {
+                    std::fs::create_dir_all(&cfg.app.data_dir)?;
+                    let db = Database::open(&cfg.app.database_path()).await?;
+                    if !db.delete_api_key(*id).await? {
+                        bail!("API key {id} not found");
+                    }
+                }
+                println!("{}", serde_json::to_string_pretty(&serde_json::json!({"deleted": true}))?);
+            }
+        },
         Commands::Config { .. }
         | Commands::Init
         | Commands::Watch { .. }

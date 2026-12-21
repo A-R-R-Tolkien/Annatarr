@@ -117,6 +117,7 @@ impl ClientReader for SabnzbdClient {
         }
         let parsed: SabQueueWrapper =
             serde_json::from_str(&text).context("invalid SABnzbd queue JSON")?;
+        tracing::debug!(slots = parsed.queue.slots.len(), "fetched SABnzbd queue");
         Ok(parsed
             .queue
             .slots
@@ -158,6 +159,7 @@ impl ClientReader for SabnzbdClient {
         }
         let parsed: SabHistoryWrapper =
             serde_json::from_str(&text).context("invalid SABnzbd history JSON")?;
+        tracing::debug!(slots = parsed.history.slots.len(), "fetched SABnzbd history");
         Ok(parsed
             .history
             .slots
@@ -236,6 +238,11 @@ impl Downloader for SabnzbdClient {
             .filter(|id| !id.trim().is_empty())
             .context("SABnzbd returned no job ID. Check its queue before retrying")?;
 
+        tracing::debug!(
+            nzo_id = %reference,
+            category = ?self.category,
+            "added NZB to SABnzbd"
+        );
         Ok(ClientRef {
             client_type: "sabnzbd".to_owned(),
             reference,

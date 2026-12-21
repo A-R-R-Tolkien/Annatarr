@@ -1,10 +1,8 @@
 //! Configuration structs, defaults, loading, and exhaustive validation.
 
-mod pkl;
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{AddrParseError, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -34,7 +32,7 @@ impl fmt::Display for ConfigValidationError {
 
 impl std::error::Error for ConfigValidationError {}
 
-/// Top-level `annatarr` configuration parsed from Pkl or TOML.
+/// Top-level `annatarr` configuration parsed from TOML.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Config {
     /// Runtime limits shared across plugins.
@@ -67,6 +65,51 @@ pub struct Config {
     /// Indexer definition storage and update settings.
     #[serde(default)]
     pub definitions: DefinitionsConfig,
+}
+
+/// Non-secret operational settings editable live from the Web UI and stored in SQLite.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RuntimeSettings {
+    /// When `true`, candidates are evaluated without dispatching grabs to download clients.
+    pub dry_run: bool,
+    /// Maximum number of grabs dispatched per pipeline cycle.
+    pub max_grabs_per_cycle: usize,
+    /// Whether completed tracked downloads are imported into libraries.
+    pub imports_enabled: bool,
+    /// Default import transfer method (`auto`, `hardlink`, `move`, `copy`).
+    pub imports_method: crate::importer::Method,
+    /// Whether failed hardlinks/moves may fall back to copying.
+    pub imports_fallback_to_copy: bool,
+}
+
+impl RuntimeSettings {
+    /// Builds initial runtime settings from static configuration defaults.
+    pub fn from_config(cfg: &Config) -> Self {
+        Self {
+            dry_run: cfg.app.dry_run,
+            max_grabs_per_cycle: cfg.app.max_grabs_per_cycle,
+            imports_enabled: cfg.imports.enabled,
+            imports_method: cfg.imports.method,
+            imports_fallback_to_copy: cfg.imports.fallback_to_copy,
+        }
+    }
+}
+
+/// API view combining live runtime settings with read-only host policy status.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeSettingsView {
+    /// Active operational settings.
+    #[serde(flatten)]
+    pub settings: RuntimeSettings,
+    /// Whether `imports.download_root` is validly configured in `config.toml`.
+    pub download_root_configured: bool,
+    /// Configured `imports.download_root` path (read-only host policy).
+    pub download_root: Option<String>,
+}
+
+/// Returns `true` when `path` is an absolute directory strictly below `/`.
+pub fn valid_download_root(path: Option<&Path>) -> bool {
+    path.is_some_and(|p| p.is_absolute() && p.parent().is_some())
 }
 
 /// Limits on simultaneous sandbox invocations.
@@ -147,11 +190,60 @@ impl Default for ApiConfig {
     }
 }
 
+/// Unvalidated socket address string parsed from configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct NetAddress(pub String);
+
+impl fmt::Display for NetAddress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl NetAddress {
+    /// Validates and parses the address as an IPv4 or IPv6 socket address.
+    pub fn validate(&self) -> Result<ValidAddress, AddrParseError> {
+        match self.0.parse::<SocketAddr>()? {
+            SocketAddr::V4(v4) => Ok(ValidAddress::Ipv4(v4)),
+            SocketAddr::V6(v6) => Ok(ValidAddress::Ipv6(v6)),
+        }
+    }
+}
+
+/// A validated IPv4 or IPv6 socket address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValidAddress {
+    /// IPv4 socket address (`host:port`).
+    Ipv4(SocketAddrV4),
+    /// IPv6 socket address (`[host]:port`).
+    Ipv6(SocketAddrV6),
+}
+
+impl ValidAddress {
+    /// Returns `true` if the underlying IP address is a loopback address.
+    pub fn is_loopback(&self) -> bool {
+        match self {
+            Self::Ipv4(addr) => addr.ip().is_loopback(),
+            Self::Ipv6(addr) => addr.ip().is_loopback(),
+        }
+    }
+}
+
+impl From<ValidAddress> for SocketAddr {
+    fn from(addr: ValidAddress) -> Self {
+        match addr {
+            ValidAddress::Ipv4(v4) => SocketAddr::V4(v4),
+            ValidAddress::Ipv6(v6) => SocketAddr::V6(v6),
+        }
+    }
+}
+
 /// Optional HTTP API listener settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiHttpConfig {
     /// Local loopback socket address, e.g. `127.0.0.1:7878`.
-    pub bind: String,
+    pub bind: NetAddress,
     /// Environment variable supplying the required bearer token.
     #[serde(default)]
     pub token_env: Option<String>,
@@ -359,26 +451,22 @@ impl Default for DefinitionsConfig {
 }
 
 impl Config {
-    /// Loads and validates configuration from a Pkl or TOML file on disk.
+    /// Loads and validates configuration from a TOML file on disk.
     pub fn from_file(path: &Path) -> Result<Self> {
-        if path.extension().is_some_and(|ext| ext == "pkl") {
-            let path = path
-                .canonicalize()
-                .with_context(|| format!("cannot open {}", path.display()))?;
-            let root = path.parent().context("configuration must be a file")?;
-            // Evaluator diagnostics may include source literals and secrets.
-            let module = pkl::evaluate(&path, root).map_err(|_| anyhow::anyhow!(
-                "Pkl evaluation failed for {}. Check imports, field types and resource restrictions",
-                path.display()
-            ))?;
-            let cfg: Self = serde_json::from_value(module)
-                .map_err(|_| anyhow::anyhow!("Pkl module does not match Annatarr configuration"))?;
-            cfg.validate()?;
-            return Ok(cfg);
-        }
+        tracing::debug!(path = %path.display(), format = "toml", "loading configuration");
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read config file '{}'", path.display()))?;
-        Self::from_toml_str(&raw)
+        let cfg = Self::from_toml_str(&raw)?;
+        tracing::info!(
+            path = %path.display(),
+            plugins = cfg.plugins.len(),
+            feeds = cfg.feeds.len(),
+            indexers = cfg.indexers.len(),
+            libraries = cfg.library.len(),
+            dry_run = cfg.app.dry_run,
+            "loaded configuration"
+        );
+        Ok(cfg)
     }
 
     /// Parses and validates configuration from a TOML string.
@@ -391,13 +479,7 @@ impl Config {
     /// Validates all configuration sections and returns every problem in one error.
     pub fn validate(&self) -> std::result::Result<(), ConfigValidationError> {
         let mut errors = Vec::new();
-        if self.imports.enabled
-            && !self
-                .imports
-                .download_root
-                .as_ref()
-                .is_some_and(|p| p.is_absolute() && p.parent().is_some())
-        {
+        if self.imports.enabled && !valid_download_root(self.imports.download_root.as_deref()) {
             errors.push("imports.download_root must be an absolute directory below /".into());
         }
 
@@ -450,9 +532,9 @@ impl Config {
                     .to_owned(),
             );
 
-            match http.bind.parse::<SocketAddr>() {
+            match http.bind.validate() {
                 Ok(addr) => {
-                    if !addr.ip().is_loopback() {
+                    if !addr.is_loopback() {
                         errors.push(format!(
                             "api.http.bind '{}' must be a loopback address (e.g. 127.0.0.1:7878)",
                             http.bind
@@ -468,7 +550,7 @@ impl Config {
                 http.token.as_deref(),
                 http.token_env.as_deref(),
                 http.token_file.as_deref(),
-                true,
+                false,
                 errors,
             );
         }
@@ -773,8 +855,12 @@ mod tests {
         let cfg = Config::from_toml_str(example).expect("example config must validate");
         assert!(cfg.app.dry_run);
         assert_eq!(cfg.plugins.len(), 3);
-        assert_eq!(cfg.feeds.len(), 1);
-        assert_eq!(cfg.indexers.len(), 1);
+        assert_eq!(cfg.feeds.len(), 0);
+        assert_eq!(cfg.indexers.len(), 0);
+        assert_eq!(cfg.library.len(), 0);
+        assert!(cfg.clients.qbittorrent.is_none());
+        assert!(cfg.clients.sabnzbd.is_none());
+        assert!(valid_download_root(cfg.imports.download_root.as_deref()));
     }
 
     #[test]
@@ -809,5 +895,29 @@ password = "literal-password"
         assert!(msg.contains("must use the https scheme"));
 
         assert!(msg.contains("inline secret 'clients.qbittorrent.password' is forbidden"));
+    }
+
+    #[test]
+    fn net_address_validates_ipv4_ipv6_loopback_and_rejects_invalid() {
+        let v4 = NetAddress("127.0.0.1:7878".to_owned())
+            .validate()
+            .expect("IPv4 loopback socket address must be valid");
+        assert!(matches!(v4, ValidAddress::Ipv4(_)));
+        assert!(v4.is_loopback());
+
+        let v6 = NetAddress("[::1]:7878".to_owned())
+            .validate()
+            .expect("IPv6 loopback socket address must be valid");
+        assert!(matches!(v6, ValidAddress::Ipv6(_)));
+        assert!(v6.is_loopback());
+
+        let non_loopback = NetAddress("0.0.0.0:7878".to_owned())
+            .validate()
+            .expect("non-loopback IPv4 socket address must parse");
+        assert!(matches!(non_loopback, ValidAddress::Ipv4(_)));
+        assert!(!non_loopback.is_loopback());
+
+        assert!(NetAddress("127.0.0.1".to_owned()).validate().is_err());
+        assert!(NetAddress("not-an-address".to_owned()).validate().is_err());
     }
 }

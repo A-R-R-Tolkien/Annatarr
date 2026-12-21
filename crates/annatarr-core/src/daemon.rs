@@ -45,6 +45,10 @@ pub struct AppContext {
 impl AppContext {
     /// Opens the database from `config.app.database_path()` and initializes all core components.
     pub async fn initialize(config: Config) -> Result<Self> {
+        tracing::debug!(
+            data_dir = %config.app.data_dir.display(),
+            "initializing application context"
+        );
         std::fs::create_dir_all(&config.app.data_dir).with_context(|| {
             format!(
                 "failed to create data_dir '{}'",
@@ -63,6 +67,7 @@ impl AppContext {
         let mut plugin_secrets: BTreeMap<String, BTreeMap<String, SecretString>> = BTreeMap::new();
         for p in &config.plugins {
             if !p.enabled {
+                tracing::debug!(plugin = %p.name, "skipping disabled plugin");
                 continue;
             }
             let mut creds = BTreeMap::new();
@@ -108,33 +113,14 @@ impl AppContext {
             if p.enabled {
                 let creds = plugin_secrets.get(&p.name).cloned().unwrap_or_default();
                 let loaded = runtime_impl.load_plugin(p, &creds).await?;
-                if let Some(raw) = sqlx::query_scalar::<_, String>(
-                    "SELECT values_json FROM plugin_settings WHERE plugin_name=?",
-                )
-                .bind(&p.name)
-                .fetch_optional(db.pool())
-                .await?
-                {
-                    let mut saved: crate::plugin::presentation::Preferences =
-                        serde_json::from_str(&raw)?;
-                    // Ignore obsolete keys/options after a plugin update.
-                    saved.retain(|key, value| {
-                        loaded
-                            .schema
-                            .settings
-                            .iter()
-                            .any(|s| &s.name == key && s.accepts(value))
-                    });
-                    let mut effective = p.settings.clone();
-                    effective.extend(saved);
-                    runtime_impl.configure(&p.name, &effective)?;
-                }
+                apply_persisted_plugin_settings(&db, runtime_impl.as_ref(), p, &loaded).await?;
             }
         }
         if !runtime_impl.tmdb_consumers().is_empty() {
             if let Some(credential) = crate::metadata::read(&config.app.data_dir)? {
                 fetcher.register_secret(&credential.secret);
                 runtime_impl.set_tmdb(Some(credential))?;
+                tracing::debug!("configured TMDB metadata credential for plugins");
             }
         }
         let runtime: Arc<dyn PluginRuntime> = runtime_impl;
@@ -168,6 +154,11 @@ impl AppContext {
             )?);
             client_readers.push(client.clone());
             downloaders.push(client);
+            tracing::info!(
+                client = "qbittorrent",
+                url = %fetcher.redact_url(&qbit_cfg.url),
+                "configured download client"
+            );
         }
 
         #[cfg(feature = "sabnzbd")]
@@ -187,24 +178,38 @@ impl AppContext {
             );
             client_readers.push(client.clone());
             downloaders.push(client);
+            tracing::info!(
+                client = "sabnzbd",
+                url = %fetcher.redact_url(&sab_cfg.url),
+                "configured download client"
+            );
         }
 
+        let runtime_settings = db
+            .get_runtime_settings()
+            .await?
+            .unwrap_or_else(|| crate::config::RuntimeSettings::from_config(&config));
         let grabber = Arc::new(Grabber::new(
             db.clone(),
             Arc::clone(&fetcher),
             downloaders,
-            config.app.dry_run,
+            runtime_settings.dry_run,
         ));
         let pipeline = Arc::new(Pipeline::new(
             db.clone(),
             Arc::clone(&runtime),
             Arc::clone(&grabber),
-            config.app.max_grabs_per_cycle,
+            runtime_settings.max_grabs_per_cycle,
         ));
         db.catalogs(&runtime.list_loaded()).await?;
         // Seed configured `[[library]]` folders into `libraries` table.
         for lib in &config.library {
             if runtime.get_loaded(&lib.plugin).is_none() {
+                tracing::warn!(
+                    path = %lib.path.display(),
+                    plugin = %lib.plugin,
+                    "skipping configured library: plugin not loaded"
+                );
                 continue;
             }
             let resolved = if lib.path.exists() {
@@ -214,6 +219,11 @@ impl AppContext {
             };
             let path_str = resolved.to_string_lossy().into_owned();
             db.upsert_library(&path_str, &lib.plugin).await?;
+            tracing::debug!(
+                path = %path_str,
+                plugin = %lib.plugin,
+                "seeded configured library"
+            );
         }
 
         let mut api = ApiService::new(
@@ -226,6 +236,8 @@ impl AppContext {
             client_readers.clone(),
             indexer_keys,
         );
+        api.set_initial_runtime_settings(runtime_settings);
+        api.set_plugin_secrets(plugin_secrets);
         api.seerr = crate::api::service::seerr::Plugin::from_env()?;
         let api = Arc::new(api);
         api.load_connections()?;
@@ -240,6 +252,37 @@ impl AppContext {
             api,
         })
     }
+}
+
+/// Re-applies persisted non-secret preferences to a freshly loaded or reloaded plugin,
+/// ignoring obsolete keys or options that no longer match the plugin's schema.
+pub(crate) async fn apply_persisted_plugin_settings(
+    db: &Database,
+    runtime: &dyn PluginRuntime,
+    cfg: &crate::config::PluginConfig,
+    loaded: &crate::plugin::LoadedPlugin,
+) -> Result<()> {
+    if let Some(raw) = sqlx::query_scalar::<_, String>(
+        "SELECT values_json FROM plugin_settings WHERE plugin_name=?",
+    )
+    .bind(&cfg.name)
+    .fetch_optional(db.pool())
+    .await?
+    {
+        let mut saved: crate::plugin::presentation::Preferences = serde_json::from_str(&raw)?;
+        saved.retain(|key, value| {
+            loaded
+                .schema
+                .settings
+                .iter()
+                .any(|s| &s.name == key && s.accepts(value))
+        });
+        let mut effective = cfg.settings.clone();
+        effective.extend(saved);
+        runtime.configure(&cfg.name, &effective)?;
+        tracing::debug!(plugin = %cfg.name, "applied persisted plugin settings");
+    }
+    Ok(())
 }
 
 /// Runs the headless `annatarr` daemon until interrupted (`SIGINT`/`SIGTERM`)
@@ -269,15 +312,17 @@ pub async fn run_daemon(
     let http_handle = if let Some(http_cfg) = &ctx.config.api.http {
         let addr: std::net::SocketAddr = http_cfg
             .bind
-            .parse()
-            .context("invalid api.http.bind address")?;
+            .validate()
+            .context("invalid api.http.bind address")?
+            .into();
         let token = resolve_secret(
             "api.http.token",
             http_cfg.token_env.as_deref(),
             http_cfg.token_file.as_deref(),
-        )?
-        .context("api.http enabled without resolved bearer token")?;
-        ctx.fetcher.register_secret(&token);
+        )?;
+        if let Some(ref secret) = token {
+            ctx.fetcher.register_secret(secret);
+        }
         let http_api = Arc::clone(&ctx.api);
         let http_shutdown = shutdown_rx.clone();
         Some(tokio::spawn(async move {
@@ -326,6 +371,11 @@ pub async fn run_daemon(
         let mut sd = shutdown_rx.clone();
         let interval = Duration::from_secs(feed.poll_interval_secs);
         bg_handles.push(tokio::spawn(async move {
+            tracing::debug!(
+                feed = %feed.name,
+                interval_secs = interval.as_secs(),
+                "started scheduled feed poller"
+            );
             let mut ticker = tokio::time::interval(interval);
             loop {
                 tokio::select! {
@@ -366,6 +416,11 @@ pub async fn run_daemon(
         .unwrap_or(30);
 
         bg_handles.push(tokio::spawn(async move {
+            tracing::debug!(
+                client = %reader.client_type(),
+                interval_secs = poll_secs,
+                "started download client poller"
+            );
             let mut ticker = tokio::time::interval(Duration::from_secs(poll_secs));
             loop {
                 tokio::select! {
@@ -408,14 +463,18 @@ pub async fn run_daemon(
                         s.name.clone(),
                         (s.interval, now + Duration::from_secs(s.interval.into())),
                     );
-                    if s.kind == "sabnzbd" {
-                        if let Some(reader) = ctx.grabber.managed_reader()
+                    if s.kind == "sabnzbd" || s.kind == "qbittorrent" {
+                        if let Some(reader) = ctx
+                            .grabber
+                            .managed_readers()
+                            .into_iter()
+                            .find(|r| r.client_type() == s.kind)
                             && poll_clients(&ctx.db, &[reader], Some(&ctx)).await.is_err()
                         {
-                            tracing::warn!("SABnzbd poll failed");
+                            tracing::warn!(client = %s.name, "Managed download client poll failed");
                         }
                     } else if ctx.api.poll_sources(Some(&s.name)).await.is_err() {
-                        tracing::warn!(indexer=%s.name,"Managed indexer poll failed");
+                        tracing::warn!(source = %s.name, "Managed feed/indexer poll failed");
                     }
                 }
             }
@@ -452,8 +511,9 @@ pub async fn run_daemon(
             }
             _ = sighup.recv() => {
                 tracing::info!("received SIGHUP, reloading indexer definitions");
-                if let Err(err) = reload_definitions(&ctx_sig.db, &ctx_sig.config).await {
-                    tracing::error!(error = %err, "SIGHUP definitions reload failed");
+                match reload_definitions(&ctx_sig.db, &ctx_sig.config).await {
+                    Ok(defs) => tracing::info!(definitions = defs.len(), "reloaded indexer definitions"),
+                    Err(err) => tracing::error!(error = %err, "SIGHUP definitions reload failed"),
                 }
             }
             _ = sd_wait.changed() => {
@@ -476,6 +536,7 @@ pub async fn run_daemon(
         }
     }
 
+    tracing::info!("waiting for background daemon tasks to stop");
     let _ = unix_handle.await;
     #[cfg(feature = "api-http")]
     if let Some(h) = http_handle {
@@ -505,10 +566,30 @@ async fn poll_clients(
     let mut failures = Vec::new();
 
     for reader in readers {
-        let (Ok(queue), Ok(history)) = (reader.queue().await, reader.history().await) else {
-            failures.push(reader.client_type());
-            continue;
+        let client_type = reader.client_type();
+        let queue = match reader.queue().await {
+            Ok(items) => items,
+            Err(err) => {
+                tracing::warn!(client = %client_type, error = %err, "client queue poll failed");
+                failures.push(client_type);
+                continue;
+            }
         };
+        let history = match reader.history().await {
+            Ok(items) => items,
+            Err(err) => {
+                tracing::warn!(client = %client_type, error = %err, "client history poll failed");
+                failures.push(client_type);
+                continue;
+            }
+        };
+        tracing::debug!(
+            client = %client_type,
+            queue = queue.len(),
+            history = history.len(),
+            active_grabs = grabs.len(),
+            "polled download client"
+        );
 
         let snap = QueueSnapshotResponse {
             queue: queue.clone(),
@@ -541,17 +622,24 @@ async fn poll_clients(
                 };
                 if g.state != target_state {
                     if let Some(ctx) = context.filter(|ctx| {
+                        let rt = ctx.api.runtime_settings();
                         target_state == "completed"
-                            && ctx.config.imports.enabled
-                            && !ctx.config.app.dry_run
+                            && rt.imports_enabled
+                            && !rt.dry_run
                             && g.dry_run == 0
                             && g.media_id.is_some()
                     }) {
                         if let Err(error) = crate::importer::run(ctx, g, item).await {
                             tracing::warn!(grab=g.id, error=?error,"Import deferred, will retry on next poll");
                         }
-                    } else {
-                        db.reconcile_grab(g, target_state).await?;
+                    } else if db.reconcile_grab(g, target_state).await? {
+                        tracing::info!(
+                            grab_id = g.id,
+                            client = %reader.client_type(),
+                            from = %g.state,
+                            to = %target_state,
+                            "updated grab state from download client"
+                        );
                     }
                 }
             }

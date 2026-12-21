@@ -408,3 +408,149 @@ async fn concurrent_matching_keeps_feed_order_and_grab_cap() -> anyhow::Result<(
     assert_eq!(db.list_grabs(10).await?[0].release_id, releases[0].id);
     Ok(())
 }
+
+#[tokio::test]
+async fn runtime_settings_persist_toggle_live_and_guard_download_root() -> anyhow::Result<()> {
+    use annatarr_core::config::RuntimeSettings;
+    use annatarr_core::daemon::AppContext;
+    use annatarr_core::importer::Method;
+
+    let db = Database::open_in_memory().await?;
+    let mut cfg = Config::default();
+    assert!(cfg.app.dry_run);
+    assert!(cfg.imports.download_root.is_none());
+
+    let ctx = AppContext::with_database(cfg.clone(), db.clone()).await?;
+    assert!(ctx.grabber.is_dry_run());
+    let resp = ctx.api.dispatch("GET", "/api/v1/health", &[]).await;
+    let health: serde_json::Value = serde_json::from_slice(&resp.body)?;
+    assert_eq!(health["dry_run"], true);
+    assert!(!ctx.api.runtime_settings_view().download_root_configured);
+
+    // Enabling imports without imports.download_root in config.toml must be rejected.
+    let mut bad = ctx.api.runtime_settings();
+    bad.imports_enabled = true;
+    let err = ctx.api.save_runtime_settings(bad).await.unwrap_err();
+    assert!(err.to_string().contains("imports.download_root"));
+
+    // Max grabs out of range must be rejected.
+    let mut zero = ctx.api.runtime_settings();
+    zero.max_grabs_per_cycle = 0;
+    assert!(ctx.api.save_runtime_settings(zero).await.is_err());
+
+    // Live toggle of dry_run and max_grabs_per_cycle applies immediately without restart.
+    let next = RuntimeSettings {
+        dry_run: false,
+        max_grabs_per_cycle: 12,
+        imports_enabled: false,
+        imports_method: Method::Copy,
+        imports_fallback_to_copy: false,
+    };
+    let view = ctx.api.save_runtime_settings(next.clone()).await?;
+    assert_eq!(view.settings, next);
+    assert!(!ctx.grabber.is_dry_run());
+    let resp = ctx.api.dispatch("GET", "/api/v1/health", &[]).await;
+    let health: serde_json::Value = serde_json::from_slice(&resp.body)?;
+    assert_eq!(health["dry_run"], false);
+
+    // Persisted settings survive a simulated restart and override config.toml defaults.
+    drop(ctx);
+    cfg.imports.download_root = Some(PathBuf::from("/downloads"));
+    let ctx2 = AppContext::with_database(cfg, db.clone()).await?;
+    assert_eq!(ctx2.api.runtime_settings(), next);
+    assert!(!ctx2.grabber.is_dry_run());
+    assert!(ctx2.api.runtime_settings_view().download_root_configured);
+
+    // Now that download_root is configured, imports_enabled can be turned on live.
+    let mut enabled = next.clone();
+    enabled.imports_enabled = true;
+    let view2 = ctx2.api.save_runtime_settings(enabled.clone()).await?;
+    assert!(view2.settings.imports_enabled);
+    assert_eq!(db.get_runtime_settings().await?, Some(enabled));
+    Ok(())
+}
+
+#[tokio::test]
+async fn plugin_updates_install_and_hot_reload_in_place() -> anyhow::Result<()> {
+    use annatarr_core::daemon::AppContext;
+
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let initial_dir = root.join("initial/sandbox-test-plugin");
+    let catalog_dir = root.join("catalog");
+    let data_dir = root.join("data");
+    std::fs::create_dir_all(&initial_dir)?;
+    std::fs::create_dir_all(&data_dir)?;
+
+    let wasm_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../plugins/sandbox-test-plugin/sandbox_test_plugin.wasm");
+    let wasm = std::fs::read(&wasm_path)?;
+    let v1_manifest = "[plugin]\nname = \"sandbox-test-plugin\"\nversion = \"0.1.0\"\napi = \"0.2\"\nmedia_type = \"sandbox-test\"\n";
+    let v2_manifest = "[plugin]\nname = \"sandbox-test-plugin\"\nversion = \"0.2.0\"\napi = \"0.2\"\nmedia_type = \"sandbox-test\"\n";
+
+    std::fs::write(initial_dir.join("plugin.toml"), v1_manifest)?;
+    std::fs::write(initial_dir.join("sandbox_test_plugin.wasm"), &wasm)?;
+
+    let pubkey = annatarr_registry::write_signed_test_catalog(
+        &catalog_dir,
+        &[("sandbox-test-plugin", v2_manifest, &wasm)],
+    )?;
+    let source_path = root.join("source.toml");
+    std::fs::write(
+        &source_path,
+        format!(
+            "repository = \"A-R-R-Tolkien/annatarr-plugins\"\nbranch = \"plugin-updates\"\npublic_key = \"{pubkey}\"\ndirectory = \"{}\"\n",
+            catalog_dir.display()
+        ),
+    )?;
+
+    let mut cfg = Config::default();
+    cfg.app.data_dir = data_dir;
+    cfg.plugins = vec![PluginConfig {
+        name: "sandbox-test-plugin".to_owned(),
+        path: initial_dir.join("sandbox_test_plugin.wasm"),
+        enabled: true,
+        grants: Default::default(),
+        settings: BTreeMap::new(),
+    }];
+
+    let db = Database::open_in_memory().await?;
+    let ctx = AppContext::with_database(cfg, db).await?;
+    ctx.api.set_plugin_source(source_path);
+    assert_eq!(
+        ctx.runtime
+            .loaded_info("sandbox-test-plugin")
+            .unwrap()
+            .version,
+        "0.1.0"
+    );
+
+    let snapshot = ctx.api.check_plugin_updates().await?;
+    assert!(snapshot.checked_at.is_some());
+    assert_eq!(snapshot.plugins.len(), 1);
+    assert_eq!(snapshot.plugins[0].name, "sandbox-test-plugin");
+    assert_eq!(snapshot.plugins[0].installed_version.as_deref(), Some("0.1.0"));
+    assert_eq!(snapshot.plugins[0].available_version, "0.2.0");
+    assert_eq!(snapshot.plugins[0].status, "update available");
+    assert!(snapshot.plugins[0].can_update);
+
+    let result = ctx.api.update_plugin("sandbox-test-plugin").await?;
+    assert!(result.reloaded);
+    assert_eq!(result.version, "0.2.0");
+    assert!(result.config_path_differs);
+    assert_eq!(
+        ctx.runtime
+            .loaded_info("sandbox-test-plugin")
+            .unwrap()
+            .version,
+        "0.2.0"
+    );
+
+    let after = ctx.api.check_plugin_updates().await?;
+    assert_eq!(after.plugins[0].status, "current");
+    assert!(!after.plugins[0].can_update);
+
+    let reloaded = ctx.api.reload_plugin("sandbox-test-plugin").await?;
+    assert_eq!(reloaded.version, "0.2.0");
+    Ok(())
+}

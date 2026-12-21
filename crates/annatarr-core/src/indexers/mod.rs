@@ -23,6 +23,12 @@ struct DefinitionFileHeader {
 /// Scans `definitions.dir` and configured Torznab/Newznab indexers, updating
 /// the `definitions` table in SQLite.
 pub async fn reload_definitions(db: &Database, cfg: &Config) -> Result<Vec<DefinitionRow>> {
+    let dir: &Path = &cfg.definitions.dir;
+    tracing::debug!(
+        dir = %dir.display(),
+        configured_indexers = cfg.indexers.len(),
+        "reloading indexer definitions"
+    );
     // Sync built-in configured Torznab/Newznab indexers (standard APIs need no external definition file).
     for idx in &cfg.indexers {
         let digest = sha256_hex(format!("{}:{}:{}", idx.name, idx.kind, idx.url).as_bytes());
@@ -31,7 +37,6 @@ pub async fn reload_definitions(db: &Database, cfg: &Config) -> Result<Vec<Defin
     }
 
     // Load data-driven definition files from `definitions.dir` on disk.
-    let dir: &Path = &cfg.definitions.dir;
     if dir.exists() {
         for entry in std::fs::read_dir(dir)
             .with_context(|| format!("failed to read definitions dir '{}'", dir.display()))?
@@ -92,7 +97,9 @@ pub async fn reload_definitions(db: &Database, cfg: &Config) -> Result<Vec<Defin
         }
     }
 
-    db.list_definitions().await
+    let defs = db.list_definitions().await?;
+    tracing::info!(total = defs.len(), "loaded indexer definitions");
+    Ok(defs)
 }
 
 impl DefinitionFileHeader {

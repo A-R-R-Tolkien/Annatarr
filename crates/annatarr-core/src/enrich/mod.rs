@@ -14,6 +14,7 @@ use crate::plugin::{
 };
 
 /// Drives a plugin's `enrich_step` state machine to completion for one media item.
+#[tracing::instrument(skip_all, fields(item_id))]
 pub async fn run_enrichment(
     db: &Database,
     runtime: &dyn PluginRuntime,
@@ -56,10 +57,17 @@ pub async fn run_enrichment(
         properties: existing_props,
     };
 
+    tracing::debug!(
+        plugin = %row.plugin_name,
+        title = %row.title,
+        max_rounds = policy.max_rounds,
+        "starting media item enrichment"
+    );
+
     let mut state: Option<Vec<u8>> = None;
     let mut responses = Vec::new();
 
-    for _round in 0..policy.max_rounds {
+    for round in 0..policy.max_rounds {
         let step = match runtime
             .enrich_step(&row.plugin_name, &media_item, state.as_deref(), &responses)
             .await
@@ -105,6 +113,13 @@ pub async fn run_enrichment(
                     .context("updated media item disappeared");
             }
             EnrichStep::Failed(msg) => {
+                tracing::warn!(
+                    plugin = %row.plugin_name,
+                    item_id,
+                    round,
+                    error = %msg,
+                    "plugin reported enrichment failure"
+                );
                 let _ = db
                     .update_media_enrichment(item_id, &row.properties_json, "failed")
                     .await;
@@ -112,6 +127,14 @@ pub async fn run_enrichment(
             }
             EnrichStep::Need(need) => {
                 if need.requests.len() > policy.max_requests_per_step {
+                    tracing::warn!(
+                        plugin = %row.plugin_name,
+                        item_id,
+                        round,
+                        requests = need.requests.len(),
+                        max_requests_per_step = policy.max_requests_per_step,
+                        "plugin exceeded max_requests_per_step during enrichment"
+                    );
                     let _ = db
                         .update_media_enrichment(item_id, &row.properties_json, "failed")
                         .await;
@@ -122,12 +145,25 @@ pub async fn run_enrichment(
                         policy.max_requests_per_step
                     );
                 }
+                tracing::debug!(
+                    plugin = %row.plugin_name,
+                    item_id,
+                    round,
+                    requests = need.requests.len(),
+                    "executing enrichment HTTP requests"
+                );
                 responses = fetcher.execute_all(&policy, need.requests).await;
                 state = Some(need.state);
             }
         }
     }
 
+    tracing::warn!(
+        plugin = %row.plugin_name,
+        item_id,
+        max_rounds = policy.max_rounds,
+        "plugin enrichment exceeded max rounds"
+    );
     let _ = db
         .update_media_enrichment(item_id, &row.properties_json, "failed")
         .await;
@@ -191,5 +227,10 @@ async fn store_entities(
         }
     }
     tx.commit().await?;
+    tracing::debug!(
+        media_id = row.id,
+        entities = count,
+        "stored enriched child entities"
+    );
     Ok(())
 }

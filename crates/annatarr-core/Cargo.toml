@@ -14,7 +14,7 @@ torznab = ["dep:quick-xml"]
 api-http = ["dep:axum", "dep:tower"]
 
 [dependencies]
-pklr = { version = "7", default-features = false, features = ["eval-core"] }
+annatarr-registry = { path = "../annatarr-registry" }
 tempfile = "3"
 anyhow.workspace = true
 async-trait.workspace = true
@@ -36,7 +36,7 @@ reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-sha1 = "0.10"
+sha1 = "0.11.0"
 data-encoding = "2"
 sqlx.workspace = true
 thiserror.workspace = true
@@ -51,7 +51,3 @@ wasmtime-wasi.workspace = true
 [dev-dependencies]
 axum.workspace = true
 tower = { workspace = true, features = ["util"] }
-
-[build-dependencies]
-cc = "1"
-pkg-config = "0.3"

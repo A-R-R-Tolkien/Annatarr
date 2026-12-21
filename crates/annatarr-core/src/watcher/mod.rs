@@ -40,9 +40,12 @@ pub fn spawn_library_watcher(
     let (tx, mut rx) = mpsc::unbounded_channel::<notify::Event>();
 
     let mut watcher: RecommendedWatcher =
-        notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-            if let Ok(ev) = res {
+        notify::recommended_watcher(move |res: notify::Result<notify::Event>| match res {
+            Ok(ev) => {
                 let _ = tx.send(ev);
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "filesystem watcher error");
             }
         })
         .context("failed to initialize filesystem watcher")?;
@@ -72,7 +75,11 @@ pub fn spawn_library_watcher(
                                 }
                             }
                             WatcherCommand::Unwatch(path) => {
-                                let _ = watcher.unwatch(&path);
+                                if let Err(err) = watcher.unwatch(&path) {
+                                    tracing::warn!(path = %path.display(), error = %err, "failed to unwatch library directory");
+                                } else {
+                                    tracing::info!(path = %path.display(), "stopped watching library directory");
+                                }
                                 libraries.retain(|l| l.path != path);
                             }
                         }
@@ -95,12 +102,18 @@ pub fn spawn_library_watcher(
                         let matching_lib = libraries.iter().find(|l| path.starts_with(&l.path));
                         if ev_type == "deleted" {
                             let path_str = path.to_string_lossy().into_owned();
-                            let _ = db.record_file_event(&path_str, "deleted", None).await;
-                            let _ = db.remove_library_file(&path_str).await;
+                            tracing::debug!(path = %path_str, event = ev_type, "library file event");
+                            if let Err(err) = db.record_file_event(&path_str, "deleted", None).await {
+                                tracing::warn!(path = %path_str, error = %err, "failed to record deleted file event");
+                            }
+                            if let Err(err) = db.remove_library_file(&path_str).await {
+                                tracing::warn!(path = %path_str, error = %err, "failed to remove library file record");
+                            }
                         } else if path.is_file()
                             && let Some(lib) = matching_lib
                         {
-                            let _ = observe_library_file(
+                            tracing::trace!(path = %path.display(), event = ev_type, plugin = %lib.plugin, "library file event");
+                            if let Err(err) = observe_library_file(
                                 &db,
                                 runtime.as_ref(),
                                 &lib.path,
@@ -108,7 +121,10 @@ pub fn spawn_library_watcher(
                                 &path,
                                 Some(ev_type),
                             )
-                            .await;
+                            .await
+                            {
+                                tracing::warn!(path = %path.display(), event = ev_type, error = %err, "failed to observe library file event");
+                            }
                         }
                     }
                 }

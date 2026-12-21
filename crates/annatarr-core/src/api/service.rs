@@ -30,9 +30,53 @@ use crate::library_scan::{
 use crate::metadata::{self, TmdbResult, TmdbStatus};
 use crate::pipeline::{Pipeline, PipelineSummary};
 use crate::plugin::{
-    LoadedPlugin, PluginRuntime, PluginStatus, VerdictAction, validate_item_properties_json,
+    LoadedPlugin, PluginManifest, PluginRuntime, PluginStatus, VerdictAction,
+    validate_item_properties_json,
 };
 use crate::secrets::SecretString;
+
+/// Per-plugin update status returned by plugin update endpoints.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PluginUpdateInfo {
+    /// Plugin name from the signed catalog.
+    pub name: String,
+    /// Whether this plugin appears in `config.toml`.
+    pub configured: bool,
+    /// Whether this plugin is enabled in `config.toml`.
+    pub enabled: bool,
+    /// Currently installed/loaded version, if known.
+    pub installed_version: Option<String>,
+    /// Version advertised in the signed catalog.
+    pub available_version: String,
+    /// Status string (`current`, `update available`, `missing`, `not configured`, `disabled`, or error).
+    pub status: String,
+    /// Whether the Web UI/API can apply an update and hot-reload it now.
+    pub can_update: bool,
+}
+
+/// Cached or freshly checked signed plugin update snapshot.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PluginUpdatesSnapshot {
+    /// RFC 3339 timestamp of the last check, if one has occurred.
+    pub checked_at: Option<String>,
+    /// Catalog entries joined with configured/loaded plugin state.
+    pub plugins: Vec<PluginUpdateInfo>,
+}
+
+/// Result of installing and hot-reloading a signed plugin update.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PluginUpdateResult {
+    /// Plugin name.
+    pub name: String,
+    /// Version now active in the runtime.
+    pub version: String,
+    /// Installed `.wasm` path under the managed plugins directory.
+    pub installed_path: String,
+    /// Whether the runtime hot-reloaded the updated plugin in place.
+    pub reloaded: bool,
+    /// Whether `config.toml` points at a different path than the managed install path.
+    pub config_path_differs: bool,
+}
 
 /// Health response returned by `/api/v1/health`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -208,7 +252,12 @@ pub struct ApiService {
     pub(crate) seerr: Option<seerr::Plugin>,
     connections: Mutex<Vec<connections::Saved>>,
     search_cache: Mutex<search::Cache>,
+    runtime_settings: std::sync::RwLock<crate::config::RuntimeSettings>,
     settings_lock: tokio::sync::Mutex<()>,
+    plugin_secrets: BTreeMap<String, BTreeMap<String, SecretString>>,
+    plugin_source: std::sync::RwLock<Option<PathBuf>>,
+    plugin_update_lock: tokio::sync::Mutex<()>,
+    plugin_updates_cache: Mutex<Option<PluginUpdatesSnapshot>>,
     watcher_tx: Arc<Mutex<Option<mpsc::UnboundedSender<WatcherCommand>>>>,
 }
 
@@ -225,6 +274,7 @@ impl ApiService {
         client_readers: Vec<Arc<dyn ClientReader>>,
         indexer_keys: BTreeMap<String, SecretString>,
     ) -> Self {
+        let initial_runtime = crate::config::RuntimeSettings::from_config(&config);
         Self {
             config,
             db,
@@ -237,9 +287,71 @@ impl ApiService {
             seerr: None,
             connections: Mutex::default(),
             search_cache: Mutex::default(),
+            runtime_settings: std::sync::RwLock::new(initial_runtime),
             settings_lock: tokio::sync::Mutex::new(()),
+            plugin_secrets: BTreeMap::new(),
+            plugin_source: std::sync::RwLock::new(
+                std::env::var_os("ANNATARR_PLUGIN_SOURCE").map(PathBuf::from),
+            ),
+            plugin_update_lock: tokio::sync::Mutex::new(()),
+            plugin_updates_cache: Mutex::new(None),
             watcher_tx: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Returns the active live-editable operational settings.
+    pub fn runtime_settings(&self) -> crate::config::RuntimeSettings {
+        self.runtime_settings.read().unwrap().clone()
+    }
+
+    /// Returns active runtime settings paired with read-only host policy metadata.
+    pub fn runtime_settings_view(&self) -> crate::config::RuntimeSettingsView {
+        let settings = self.runtime_settings();
+        let download_root_configured =
+            crate::config::valid_download_root(self.config.imports.download_root.as_deref());
+        let download_root = self
+            .config
+            .imports
+            .download_root
+            .as_ref()
+            .map(|p| p.display().to_string());
+        crate::config::RuntimeSettingsView {
+            settings,
+            download_root_configured,
+            download_root,
+        }
+    }
+
+    pub(crate) fn set_initial_runtime_settings(&self, s: crate::config::RuntimeSettings) {
+        self.grabber.set_dry_run(s.dry_run);
+        self.pipeline
+            .set_max_grabs_per_cycle(s.max_grabs_per_cycle);
+        *self.runtime_settings.write().unwrap() = s;
+    }
+
+    /// Validates, persists, and applies live operational settings without restarting.
+    pub async fn save_runtime_settings(
+        &self,
+        next: crate::config::RuntimeSettings,
+    ) -> Result<crate::config::RuntimeSettingsView> {
+        let _guard = self.settings_lock.lock().await;
+        anyhow::ensure!(
+            (1..=1000).contains(&next.max_grabs_per_cycle),
+            "max_grabs_per_cycle must be between 1 and 1000."
+        );
+        if next.imports_enabled
+            && !crate::config::valid_download_root(self.config.imports.download_root.as_deref())
+        {
+            bail!(
+                "Set imports.download_root in config.toml and restart before enabling imports."
+            );
+        }
+        self.db.save_runtime_settings(&next).await?;
+        self.grabber.set_dry_run(next.dry_run);
+        self.pipeline
+            .set_max_grabs_per_cycle(next.max_grabs_per_cycle);
+        *self.runtime_settings.write().unwrap() = next;
+        Ok(self.runtime_settings_view())
     }
 
     /// Attaches a live filesystem watcher command channel for runtime library updates.
@@ -324,12 +436,39 @@ impl ApiService {
         self.runtime.configure(name, &effective)
     }
 
+    /// Verifies a candidate plaintext API key against stored active SHA-256 hashes.
+    pub async fn verify_api_key(
+        &self,
+        raw_key: &str,
+    ) -> Result<crate::api::keys::VerifyApiKeyResponse> {
+        self.db.verify_api_key(raw_key).await
+    }
+
     /// Dispatches an HTTP-style request `(method, path_and_query, body)` into JSON [`ApiResponse`].
     pub async fn dispatch(&self, method: &str, path_and_query: &str, body: &[u8]) -> ApiResponse {
         let (path, query) = match path_and_query.split_once('?') {
             Some((p, q)) => (p, q),
             None => (path_and_query, ""),
         };
+        let started = std::time::Instant::now();
+        let resp = self.dispatch_inner(method, path, query, body).await;
+        tracing::debug!(
+            method = %method,
+            path = %path,
+            status = resp.status,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "handled API request"
+        );
+        resp
+    }
+
+    async fn dispatch_inner(
+        &self,
+        method: &str,
+        path: &str,
+        query: &str,
+        body: &[u8],
+    ) -> ApiResponse {
 
         if let Some(rest) = path.strip_prefix("/api/v1/media/")
             && let Some((media, suffix)) = rest.split_once("/entities")
@@ -373,6 +512,70 @@ impl ApiService {
                     .await
                 {
                     Ok(data) => ApiResponse::json(200, &data),
+                    Err(err) => ApiResponse::err(400, err.to_string()),
+                }
+            }
+            ("GET", "/api/v1/api-keys") => match self.db.list_api_keys().await {
+                Ok(keys) => ApiResponse::json(200, &keys),
+                Err(e) => ApiResponse::err(500, e.to_string()),
+            },
+            ("POST", "/api/v1/api-keys/verify") => {
+                let Ok(req) =
+                    serde_json::from_slice::<crate::api::keys::VerifyApiKeyRequest>(body)
+                else {
+                    return ApiResponse::err(400, "invalid JSON: expected { key }");
+                };
+                match self.db.verify_api_key(&req.key).await {
+                    Ok(res) => ApiResponse::json(200, &res),
+                    Err(e) => ApiResponse::err(500, e.to_string()),
+                }
+            }
+            ("POST", "/api/v1/api-keys") => {
+                let req: crate::api::keys::CreateApiKeyRequest = match serde_json::from_slice(body) {
+                    Ok(v) => v,
+                    Err(e) => return ApiResponse::err(400, format!("invalid JSON: {e}")),
+                };
+                match self.db.create_api_key(&req.name, req.scope).await {
+                    Ok(created) => ApiResponse::json(201, &created),
+                    Err(e) => ApiResponse::err(400, e.to_string()),
+                }
+            }
+            ("POST", p) if p.starts_with("/api/v1/api-keys/") && p.ends_with("/revoke") => {
+                let Some(id_str) = p
+                    .strip_prefix("/api/v1/api-keys/")
+                    .and_then(|s| s.strip_suffix("/revoke"))
+                else {
+                    return ApiResponse::err(400, "invalid api key id");
+                };
+                let Ok(id) = id_str.parse::<i64>() else {
+                    return ApiResponse::err(400, "invalid api key id");
+                };
+                match self.db.revoke_api_key(id).await {
+                    Ok(Some(info)) => ApiResponse::json(200, &info),
+                    Ok(None) => ApiResponse::err(404, "API key not found"),
+                    Err(e) => ApiResponse::err(500, e.to_string()),
+                }
+            }
+            ("DELETE", p) if p.starts_with("/api/v1/api-keys/") => {
+                let id_str = p.trim_start_matches("/api/v1/api-keys/");
+                let Ok(id) = id_str.parse::<i64>() else {
+                    return ApiResponse::err(400, "invalid api key id");
+                };
+                match self.db.delete_api_key(id).await {
+                    Ok(true) => ApiResponse::json(200, &serde_json::json!({"deleted": true})),
+                    Ok(false) => ApiResponse::err(404, "API key not found"),
+                    Err(e) => ApiResponse::err(500, e.to_string()),
+                }
+            }
+            ("GET", "/api/v1/settings/runtime") => {
+                ApiResponse::json(200, &self.runtime_settings_view())
+            }
+            ("PUT", "/api/v1/settings/runtime") => {
+                let Ok(req) = serde_json::from_slice::<crate::config::RuntimeSettings>(body) else {
+                    return ApiResponse::err(400, "Invalid runtime settings");
+                };
+                match self.save_runtime_settings(req).await {
+                    Ok(view) => ApiResponse::json(200, &view),
                     Err(err) => ApiResponse::err(400, err.to_string()),
                 }
             }
@@ -472,6 +675,13 @@ impl ApiService {
                 }
             }
             ("GET", "/api/v1/schemas") => ApiResponse::json(200, &self.runtime.list_loaded()),
+            ("GET", "/api/v1/plugins/updates") => {
+                ApiResponse::json(200, &self.cached_plugin_updates())
+            }
+            ("POST", "/api/v1/plugins/updates/check") => match self.check_plugin_updates().await {
+                Ok(snapshot) => ApiResponse::json(200, &snapshot),
+                Err(err) => ApiResponse::err(502, err.to_string()),
+            },
             ("GET", "/api/v1/plugins/dormant") => match self.dormant_plugins().await {
                 Ok(names) => ApiResponse::json(200, &names),
                 Err(e) => ApiResponse::err(500, e.to_string()),
@@ -491,6 +701,30 @@ impl ApiService {
                 }
             }
             ("GET", "/api/v1/plugins") => ApiResponse::json(200, &self.runtime.plugin_statuses()),
+            ("POST", p) if p.starts_with("/api/v1/plugins/") && p.ends_with("/update") => {
+                let Some(name) = p
+                    .strip_prefix("/api/v1/plugins/")
+                    .and_then(|p| p.strip_suffix("/update"))
+                else {
+                    return ApiResponse::err(400, "invalid plugin update path");
+                };
+                match self.update_plugin(name).await {
+                    Ok(res) => ApiResponse::json(200, &res),
+                    Err(err) => ApiResponse::err(400, err.to_string()),
+                }
+            }
+            ("POST", p) if p.starts_with("/api/v1/plugins/") && p.ends_with("/reload") => {
+                let Some(name) = p
+                    .strip_prefix("/api/v1/plugins/")
+                    .and_then(|p| p.strip_suffix("/reload"))
+                else {
+                    return ApiResponse::err(400, "invalid plugin reload path");
+                };
+                match self.reload_plugin(name).await {
+                    Ok(loaded) => ApiResponse::json(200, &loaded),
+                    Err(err) => ApiResponse::err(400, err.to_string()),
+                }
+            }
             ("PUT", p) if p.starts_with("/api/v1/plugins/") && p.ends_with("/settings") => {
                 let Some(name) = p
                     .strip_prefix("/api/v1/plugins/")
@@ -772,6 +1006,13 @@ impl ApiService {
                 &props_json,
             )
             .await?;
+        tracing::info!(
+            item_id = row.id,
+            plugin = %row.plugin_name,
+            title = %row.title,
+            monitored = req.monitored,
+            "created media item"
+        );
 
         if req.enrich && catalog.metadata_enabled {
             match run_enrichment(&self.db, self.runtime.as_ref(), &self.fetcher, row.id).await {
@@ -880,6 +1121,12 @@ impl ApiService {
             .grabber
             .dispatch_grab(&release, media_id, VerdictAction::Grab)
             .await?;
+        tracing::info!(
+            candidate_id,
+            release_id = release.id,
+            media_id,
+            "manually approved candidate"
+        );
         Ok(serde_json::to_value(outcome)?)
     }
 
@@ -888,6 +1135,190 @@ impl ApiService {
             .list_loaded()
             .iter()
             .any(|p| bindings.is_empty() || bindings.contains(&p.name))
+    }
+
+    /// Stores resolved per-plugin credentials for hot-reloading plugins in place.
+    pub fn set_plugin_secrets(
+        &mut self,
+        secrets: BTreeMap<String, BTreeMap<String, SecretString>>,
+    ) {
+        self.plugin_secrets = secrets;
+    }
+
+    /// Overrides the trusted plugin update source TOML path (used for testing or local catalogs).
+    pub fn set_plugin_source(&self, path: PathBuf) {
+        if let Ok(mut guard) = self.plugin_source.write() {
+            *guard = Some(path);
+        }
+    }
+
+    fn plugin_source_path(&self) -> Option<PathBuf> {
+        self.plugin_source
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    /// Returns the most recent cached plugin update check without hitting the network.
+    pub fn cached_plugin_updates(&self) -> PluginUpdatesSnapshot {
+        self.plugin_updates_cache
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
+    /// Checks the signed plugin catalog against configured/loaded plugins and caches the result.
+    pub async fn check_plugin_updates(&self) -> Result<PluginUpdatesSnapshot> {
+        let registry = annatarr_registry::Registry::open(self.plugin_source_path().as_deref())?;
+        let catalog = registry.catalog().await?;
+        let mut plugins = Vec::with_capacity(catalog.len());
+        for pkg in catalog {
+            let cfg_entry = self.config.plugins.iter().find(|p| p.name == pkg.name);
+            let loaded = self.runtime.loaded_info(&pkg.name);
+            let (configured, enabled, installed_version, status) = match cfg_entry {
+                None => (false, false, None, "not configured".to_owned()),
+                Some(cfg) if !cfg.enabled => {
+                    let installed = PluginManifest::load_for_wasm(&cfg.path)
+                        .ok()
+                        .map(|m| m.plugin.version);
+                    (true, false, installed, "disabled".to_owned())
+                }
+                Some(cfg) => {
+                    let check_path = loaded
+                        .as_ref()
+                        .map(|l| l.path.as_path())
+                        .unwrap_or(cfg.path.as_path());
+                    let installed = loaded.as_ref().map(|l| l.version.clone()).or_else(|| {
+                        PluginManifest::load_for_wasm(check_path)
+                            .ok()
+                            .map(|m| m.plugin.version)
+                    });
+                    let status = match pkg.status(check_path) {
+                        Ok(s) => s.to_owned(),
+                        Err(err) => err.to_string(),
+                    };
+                    (true, true, installed, status)
+                }
+            };
+            let can_update =
+                configured && enabled && matches!(status.as_str(), "update available" | "missing");
+            plugins.push(PluginUpdateInfo {
+                name: pkg.name,
+                configured,
+                enabled,
+                installed_version,
+                available_version: pkg.version,
+                status,
+                can_update,
+            });
+        }
+        let snapshot = PluginUpdatesSnapshot {
+            checked_at: Some(chrono::Utc::now().to_rfc3339()),
+            plugins,
+        };
+        if let Ok(mut guard) = self.plugin_updates_cache.lock() {
+            *guard = Some(snapshot.clone());
+        }
+        Ok(snapshot)
+    }
+
+    async fn reload_plugin_from_path(
+        &self,
+        name: &str,
+        path_override: Option<PathBuf>,
+    ) -> Result<LoadedPlugin> {
+        let cfg = self
+            .config
+            .plugins
+            .iter()
+            .find(|p| p.name == name && p.enabled)
+            .with_context(|| format!("plugin '{name}' is not configured and enabled"))?;
+        let mut effective_cfg = cfg.clone();
+        if let Some(path) = path_override {
+            effective_cfg.path = path;
+        } else if let Some(loaded) = self.runtime.loaded_info(name) {
+            effective_cfg.path = loaded.path;
+        }
+        let creds = self.plugin_secrets.get(name).cloned().unwrap_or_default();
+        let loaded = self.runtime.load_plugin(&effective_cfg, &creds).await?;
+        crate::daemon::apply_persisted_plugin_settings(
+            &self.db,
+            self.runtime.as_ref(),
+            &effective_cfg,
+            &loaded,
+        )
+        .await?;
+        if !self.runtime.tmdb_consumers().is_empty()
+            && let Some(cred) = metadata::read(&self.config.app.data_dir)?
+        {
+            self.fetcher.register_secret(&cred.secret);
+            self.runtime.set_tmdb(Some(cred))?;
+        }
+        self.db.catalogs(&self.runtime.list_loaded()).await?;
+        Ok(loaded)
+    }
+
+    /// Downloads, verifies, installs, and hot-reloads a single configured plugin.
+    pub async fn update_plugin(&self, name: &str) -> Result<PluginUpdateResult> {
+        let _guard = self.plugin_update_lock.lock().await;
+        let cfg = self
+            .config
+            .plugins
+            .iter()
+            .find(|p| p.name == name && p.enabled)
+            .with_context(|| format!("plugin '{name}' is not configured and enabled"))?;
+        let managed_root = self.config.app.data_dir.join("plugins");
+        std::fs::create_dir_all(&managed_root).with_context(|| {
+            format!(
+                "failed to create managed plugin directory '{}'",
+                managed_root.display()
+            )
+        })?;
+        let registry = annatarr_registry::Registry::open(self.plugin_source_path().as_deref())?;
+        let installed_path = registry.install(name, &managed_root).await?;
+        let loaded = self
+            .reload_plugin_from_path(name, Some(installed_path.clone()))
+            .await?;
+        let cfg_canon = std::fs::canonicalize(&cfg.path).unwrap_or_else(|_| cfg.path.clone());
+        let inst_canon =
+            std::fs::canonicalize(&installed_path).unwrap_or_else(|_| installed_path.clone());
+        let config_path_differs = cfg_canon != inst_canon;
+        if let Ok(mut guard) = self.plugin_updates_cache.lock()
+            && let Some(snapshot) = guard.as_mut()
+            && let Some(entry) = snapshot.plugins.iter_mut().find(|p| p.name == name)
+        {
+            entry.installed_version = Some(loaded.version.clone());
+            entry.status = "current".to_owned();
+            entry.can_update = false;
+        }
+        tracing::info!(
+            plugin = %name,
+            version = %loaded.version,
+            path = %installed_path.display(),
+            config_path_differs,
+            "updated and hot-reloaded plugin"
+        );
+        Ok(PluginUpdateResult {
+            name: name.to_owned(),
+            version: loaded.version,
+            installed_path: installed_path.display().to_string(),
+            reloaded: true,
+            config_path_differs,
+        })
+    }
+
+    /// Hot-reloads an enabled plugin from disk without restarting the daemon.
+    pub async fn reload_plugin(&self, name: &str) -> Result<LoadedPlugin> {
+        let _guard = self.plugin_update_lock.lock().await;
+        let loaded = self.reload_plugin_from_path(name, None).await?;
+        tracing::info!(
+            plugin = %name,
+            version = %loaded.version,
+            path = %loaded.path.display(),
+            "hot-reloaded plugin"
+        );
+        Ok(loaded)
     }
 
     /// Only explicitly disabled or uninstalled plugins qualify. Runtime failures
@@ -938,6 +1369,7 @@ impl ApiService {
             sqlx::query(statement).bind(name).execute(&mut *tx).await?;
         }
         tx.commit().await?;
+        tracing::info!(plugin = %name, "purged dormant plugin data");
         Ok(())
     }
 
@@ -946,7 +1378,7 @@ impl ApiService {
         let mut entries_new = 0usize;
         let mut combined = PipelineSummary::default();
 
-        for feed in &self.config.feeds {
+        for feed in &self.feed_sources() {
             if let Some(filter) = name_filter
                 && feed.name != filter
             {
@@ -1008,6 +1440,17 @@ impl ApiService {
 
         // Suppress unused warnings when `torznab` feature is compiled out.
         let _ = (&self.indexer_keys, release_row_to_entry);
+
+        tracing::debug!(
+            filter = ?name_filter,
+            entries_new,
+            releases_processed = combined.releases_processed,
+            candidates_recorded = combined.candidates_recorded,
+            grabs_dispatched = combined.grabs_dispatched,
+            would_grabs = combined.would_grabs,
+            skipped = combined.skipped,
+            "completed source poll"
+        );
 
         Ok(PollResponse {
             entries_new,
@@ -1141,6 +1584,12 @@ impl ApiService {
         let canonical_str = canonical.to_string_lossy().into_owned();
 
         let row = self.db.attach_root(&canonical_str, &catalog).await?;
+        tracing::info!(
+            library_id = row.id,
+            path = %canonical_str,
+            plugin = %loaded.name,
+            "created library"
+        );
 
         if let Ok(guard) = self.watcher_tx.lock()
             && let Some(tx) = guard.as_ref()
@@ -1217,8 +1666,9 @@ impl ApiService {
         if let Ok(guard) = self.watcher_tx.lock()
             && let Some(tx) = guard.as_ref()
         {
-            let _ = tx.send(WatcherCommand::Unwatch(PathBuf::from(deleted_path)));
+            let _ = tx.send(WatcherCommand::Unwatch(PathBuf::from(&deleted_path)));
         }
+        tracing::info!(library_id = id, path = %deleted_path, "deleted library");
         Ok(true)
     }
 }

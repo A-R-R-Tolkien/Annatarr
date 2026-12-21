@@ -60,6 +60,7 @@ pub fn is_allowed_release_link(link: &str) -> bool {
 pub fn parse_feed_bytes(indexer_name: &str, bytes: &[u8]) -> Result<Vec<ParsedFeedItem>> {
     let feed = feed_rs::parser::parse(Cursor::new(bytes))
         .with_context(|| format!("failed to parse feed XML from '{indexer_name}'"))?;
+    let total_entries = feed.entries.len();
 
     let mut items = Vec::new();
     for entry in feed.entries {
@@ -119,10 +120,17 @@ pub fn parse_feed_bytes(indexer_name: &str, bytes: &[u8]) -> Result<Vec<ParsedFe
             raw_json,
         });
     }
+    tracing::debug!(
+        indexer = %indexer_name,
+        total_entries,
+        parsed = items.len(),
+        "parsed feed XML"
+    );
     Ok(items)
 }
 
 /// Polls a single RSS/Atom feed through [`SafeHttpFetcher`] and stores new releases.
+#[tracing::instrument(skip_all, fields(feed = %feed.name))]
 pub async fn poll_feed(
     db: &Database,
     fetcher: &SafeHttpFetcher,
@@ -132,9 +140,16 @@ pub async fn poll_feed(
     match fetcher.fetch_feed(&feed.name, &feed.url).await {
         Ok(bytes) => match parse_feed_bytes(&feed.name, &bytes) {
             Ok(items) => {
+                let parsed_count = items.len();
                 let inserted = store_parsed_items(db, &feed.name, items).await?;
-                db.record_feed_poll(&redacted_url, "ok", None, inserted.len() as i64)
+                let new_releases = inserted.len();
+                db.record_feed_poll(&redacted_url, "ok", None, new_releases as i64)
                     .await?;
+                if new_releases > 0 {
+                    tracing::info!(parsed_count, new_releases, "polled feed with new releases");
+                } else {
+                    tracing::debug!(parsed_count, new_releases, "polled feed with no new releases");
+                }
                 Ok(inserted)
             }
             Err(err) => {
@@ -317,6 +332,12 @@ pub mod torznab {
         if let Some(cached) = db.get_indexer_caps(&indexer.name).await?
             && let Ok(caps) = serde_json::from_str::<TorznabCaps>(&cached.caps_json)
         {
+            tracing::debug!(
+                indexer = %indexer.name,
+                cached = true,
+                categories = caps.categories.len(),
+                "resolved Torznab capabilities"
+            );
             return Ok(caps);
         }
 
@@ -327,10 +348,17 @@ pub mod torznab {
         let redacted = fetcher.redact_url(&indexer.url);
         db.upsert_indexer_caps(&indexer.name, &redacted, &caps_json)
             .await?;
+        tracing::debug!(
+            indexer = %indexer.name,
+            cached = false,
+            categories = caps.categories.len(),
+            "resolved Torznab capabilities"
+        );
         Ok(caps)
     }
 
     /// Polls a Torznab/Newznab indexer (`t=search`), ensuring caps are cached first.
+    #[tracing::instrument(skip_all, fields(indexer = %indexer.name))]
     pub async fn poll_indexer(
         db: &Database,
         fetcher: &SafeHttpFetcher,
@@ -347,9 +375,24 @@ pub mod torznab {
         match fetcher.fetch_feed(&indexer.name, &search_url).await {
             Ok(bytes) => {
                 let items = parse_feed_bytes(&indexer.name, &bytes)?;
+                let parsed_count = items.len();
                 let inserted = store_parsed_items(db, &indexer.name, items).await?;
-                db.record_feed_poll(&redacted, "ok", None, inserted.len() as i64)
+                let new_releases = inserted.len();
+                db.record_feed_poll(&redacted, "ok", None, new_releases as i64)
                     .await?;
+                if new_releases > 0 {
+                    tracing::info!(
+                        parsed_count,
+                        new_releases,
+                        "polled indexer with new releases"
+                    );
+                } else {
+                    tracing::debug!(
+                        parsed_count,
+                        new_releases,
+                        "polled indexer with no new releases"
+                    );
+                }
                 Ok(inserted)
             }
             Err(err) => {

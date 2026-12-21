@@ -13,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Method {
     #[default]
@@ -211,7 +211,15 @@ fn publish(e: &mut Entry, method: Method, fallback: bool) -> Result<()> {
             true
         } else {
             match fs::hard_link(&e.src, &e.dst) {
-                Ok(()) => false,
+                Ok(()) => {
+                    tracing::debug!(
+                        src = %e.src.display(),
+                        dst = %e.dst.display(),
+                        method = "hardlink",
+                        "published imported file"
+                    );
+                    false
+                }
                 Err(err)
                     if fallback
                         && matches!(
@@ -221,6 +229,12 @@ fn publish(e: &mut Entry, method: Method, fallback: bool) -> Result<()> {
                                 | io::ErrorKind::PermissionDenied
                         ) =>
                 {
+                    tracing::warn!(
+                        src = %e.src.display(),
+                        dst = %e.dst.display(),
+                        error = %err,
+                        "hardlink failed; falling back to copy"
+                    );
                     true
                 }
                 Err(err) => return Err(err.into()),
@@ -234,7 +248,20 @@ fn publish(e: &mut Entry, method: Method, fallback: bool) -> Result<()> {
             verify(&e.src, tmp.path())?;
             tmp.persist_noclobber(&e.dst)?;
             e.published = Some(copied);
+            tracing::debug!(
+                src = %e.src.display(),
+                dst = %e.dst.display(),
+                method = "copy",
+                "published imported file"
+            );
         }
+    } else {
+        tracing::debug!(
+            src = %e.src.display(),
+            dst = %e.dst.display(),
+            method = "existing",
+            "verified existing destination file"
+        );
     }
     if e.published.is_none() {
         let id = identity(&e.dst)?;
@@ -249,18 +276,31 @@ fn publish(e: &mut Entry, method: Method, fallback: bool) -> Result<()> {
     Ok(())
 }
 
+#[tracing::instrument(skip_all, fields(grab_id = g.id, release_id = g.release_id, media_id = g.media_id, client = %g.client_type))]
 pub(crate) async fn run(ctx: &AppContext, g: &GrabRow, item: &ClientItem) -> Result<()> {
     let db = &ctx.db;
     let mut cfg = ctx.config.imports.clone();
-    if g.client_type == "sabnzbd"
-        && let Some(spec) = ctx
-            .api
-            .managed_schedule()
-            .into_iter()
-            .find(|s| s.kind == "sabnzbd")
+    let rt = ctx.api.runtime_settings();
+    cfg.enabled = rt.imports_enabled;
+    cfg.method = rt.imports_method;
+    cfg.fallback_to_copy = rt.imports_fallback_to_copy;
+    if let Some(spec) = ctx
+        .api
+        .managed_schedule()
+        .into_iter()
+        .find(|s| s.kind == g.client_type)
     {
-        cfg.sabnzbd.method = spec.import_options.method.or(cfg.sabnzbd.method);
-        cfg.sabnzbd.cleanup = spec.import_options.cleanup.or(cfg.sabnzbd.cleanup);
+        match g.client_type.as_str() {
+            "sabnzbd" => {
+                cfg.sabnzbd.method = spec.import_options.method.or(cfg.sabnzbd.method);
+                cfg.sabnzbd.cleanup = spec.import_options.cleanup.or(cfg.sabnzbd.cleanup);
+            }
+            "qbittorrent" => {
+                cfg.qbittorrent.method = spec.import_options.method.or(cfg.qbittorrent.method);
+                cfg.qbittorrent.cleanup = spec.import_options.cleanup.or(cfg.qbittorrent.cleanup);
+            }
+            _ => {}
+        }
     }
     let (method, cleanup) = cfg.policy(&g.client_type)?;
     let media = db
@@ -294,8 +334,16 @@ pub(crate) async fn run(ctx: &AppContext, g: &GrabRow, item: &ClientItem) -> Res
         .content_path
         .clone()
         .context("missing completed download path")?;
+    tracing::debug!(
+        method = ?method,
+        cleanup,
+        job = %job.display(),
+        library = %dest.display(),
+        "starting completed download import"
+    );
     let source = job.clone();
     let files = tokio::task::spawn_blocking(move || discover(&root, &source)).await??;
+    tracing::debug!(discovered_files = files.len(), "discovered files in download job");
     let schema = ctx.runtime.describe(&media.plugin_name).await?;
     let show = media.media_type == "show";
     let props: Value = serde_json::from_str(&media.properties_json)?;
@@ -366,6 +414,7 @@ pub(crate) async fn run(ctx: &AppContext, g: &GrabRow, item: &ClientItem) -> Res
         }
     }
     let fallback = cfg.fallback_to_copy;
+    tracing::debug!(planned_files = plan.len(), video_files = count, "publishing planned import files");
     let plan = tokio::task::spawn_blocking(move || -> Result<_> {
         for e in &plan {
             for ancestor in e
@@ -392,6 +441,7 @@ pub(crate) async fn run(ctx: &AppContext, g: &GrabRow, item: &ClientItem) -> Res
         Ok(plan)
     })
     .await??;
+    let video_count = plan.iter().filter(|e| video(&e.src)).count();
     for e in plan.iter().filter(|e| video(&e.src)) {
         let path = e.dst.to_str().context("invalid filename")?;
         db.upsert_library_file(
@@ -408,7 +458,18 @@ pub(crate) async fn run(ctx: &AppContext, g: &GrabRow, item: &ClientItem) -> Res
             .await?;
         db.link_entity_file(media.id, id, &e.entities).await?;
     }
-    if db.reconcile_grab(g, "completed").await?
+    let reconciled = db.reconcile_grab(g, "completed").await?;
+    tracing::info!(
+        grab_id = g.id,
+        media_id = media.id,
+        title = %media.title,
+        video_files = video_count,
+        total_files = plan.len(),
+        method = ?method,
+        cleanup,
+        "imported completed download"
+    );
+    if reconciled
         && cleanup
         && let Err(error) = clean(&plan, &job)
     {
@@ -439,6 +500,11 @@ fn clean(plan: &[Entry], job: &Path) -> Result<()> {
             }
         }
     }
+    tracing::debug!(
+        files_removed = plan.len(),
+        job = %job.display(),
+        "cleaned up imported download files"
+    );
     Ok(())
 }
 

@@ -12,6 +12,7 @@ use annatarr_core::api::service::search::{Reply as SearchReply, Request as Searc
 #[path = "../../../plugins/seerr/web.rs"]
 mod seerr;
 use annatarr_core::api::service::seerr::{Reply as SeerrReply, Request as SeerrRequest};
+mod api_keys;
 mod calendar;
 mod catalog;
 use annatarr_core::catalog::Change;
@@ -72,6 +73,11 @@ pub trait CoreApiClient: Send + Sync {
     async fn discover(&self, source: &Source, page: u32) -> Result<Page>;
     /// Checks core daemon health.
     async fn health(&self) -> Result<HealthStatus>;
+    async fn runtime_settings(&self) -> Result<annatarr_core::config::RuntimeSettingsView>;
+    async fn save_runtime_settings(
+        &self,
+        settings: &annatarr_core::config::RuntimeSettings,
+    ) -> Result<annatarr_core::config::RuntimeSettingsView>;
     async fn summary(&self) -> Result<LibrarySummary>;
     async fn recent(&self) -> Result<Vec<MediaItemRow>>;
     /// Lists loaded plugin schemas.
@@ -84,6 +90,19 @@ pub trait CoreApiClient: Send + Sync {
     async fn purge_plugin(&self, name: &str, confirmation: &str) -> Result<()>;
     /// Lists plugin statuses.
     async fn plugins(&self) -> Result<Vec<PluginStatus>>;
+    /// Returns cached signed plugin update status without hitting the network.
+    async fn plugin_updates(&self) -> Result<annatarr_core::api::service::PluginUpdatesSnapshot>;
+    /// Checks the signed plugin catalog for updates.
+    async fn check_plugin_updates(
+        &self,
+    ) -> Result<annatarr_core::api::service::PluginUpdatesSnapshot>;
+    /// Installs and hot-reloads a signed plugin update.
+    async fn update_plugin(
+        &self,
+        name: &str,
+    ) -> Result<annatarr_core::api::service::PluginUpdateResult>;
+    /// Hot-reloads an enabled plugin from disk without restarting the daemon.
+    async fn reload_plugin(&self, name: &str) -> Result<LoadedPlugin>;
     /// Lists media items for a plugin (or all).
     async fn list_media(&self, plugin: Option<&str>) -> Result<Vec<MediaItemRow>>;
     /// Gets one media item by ID.
@@ -133,6 +152,29 @@ pub trait CoreApiClient: Send + Sync {
     async fn add_discovered_file(&self, file_id: i64) -> Result<MediaItemRow>;
     /// Removes a watched library directory.
     async fn delete_library(&self, id: i64) -> Result<()>;
+    /// Lists stored API keys (metadata only).
+    async fn list_api_keys(&self) -> Result<Vec<annatarr_core::api::ApiKeyInfo>>;
+    /// Creates a new named API key and returns its plaintext secret once.
+    async fn create_api_key(
+        &self,
+        req: &annatarr_core::api::CreateApiKeyRequest,
+    ) -> Result<annatarr_core::api::CreatedApiKey>;
+    /// Revokes an API key by ID.
+    async fn revoke_api_key(&self, id: i64) -> Result<annatarr_core::api::ApiKeyInfo>;
+    /// Permanently deletes an API key by ID.
+    async fn delete_api_key(&self, id: i64) -> Result<()>;
+    /// Verifies a plaintext API key against the core daemon.
+    async fn verify_api_key(
+        &self,
+        raw_key: &str,
+    ) -> Result<annatarr_core::api::VerifyApiKeyResponse>;
+    /// Forwards an already-authorized REST request to the core daemon.
+    async fn dispatch_raw(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        body: &[u8],
+    ) -> Result<annatarr_core::api::ApiResponse>;
 }
 
 #[async_trait]
@@ -167,6 +209,15 @@ impl CoreApiClient for UnixApiClient {
     async fn health(&self) -> Result<HealthStatus> {
         UnixApiClient::health(self).await
     }
+    async fn runtime_settings(&self) -> Result<annatarr_core::config::RuntimeSettingsView> {
+        UnixApiClient::runtime_settings(self).await
+    }
+    async fn save_runtime_settings(
+        &self,
+        settings: &annatarr_core::config::RuntimeSettings,
+    ) -> Result<annatarr_core::config::RuntimeSettingsView> {
+        UnixApiClient::save_runtime_settings(self, settings).await
+    }
     async fn schemas(&self) -> Result<Vec<LoadedPlugin>> {
         UnixApiClient::schemas(self).await
     }
@@ -187,6 +238,23 @@ impl CoreApiClient for UnixApiClient {
     }
     async fn plugins(&self) -> Result<Vec<PluginStatus>> {
         UnixApiClient::plugins(self).await
+    }
+    async fn plugin_updates(&self) -> Result<annatarr_core::api::service::PluginUpdatesSnapshot> {
+        UnixApiClient::plugin_updates(self).await
+    }
+    async fn check_plugin_updates(
+        &self,
+    ) -> Result<annatarr_core::api::service::PluginUpdatesSnapshot> {
+        UnixApiClient::check_plugin_updates(self).await
+    }
+    async fn update_plugin(
+        &self,
+        name: &str,
+    ) -> Result<annatarr_core::api::service::PluginUpdateResult> {
+        UnixApiClient::update_plugin(self, name).await
+    }
+    async fn reload_plugin(&self, name: &str) -> Result<LoadedPlugin> {
+        UnixApiClient::reload_plugin(self, name).await
     }
     async fn list_media(&self, plugin: Option<&str>) -> Result<Vec<MediaItemRow>> {
         UnixApiClient::list_media(self, plugin).await
@@ -259,6 +327,35 @@ impl CoreApiClient for UnixApiClient {
     }
     async fn delete_library(&self, id: i64) -> Result<()> {
         UnixApiClient::delete_library(self, id).await
+    }
+    async fn list_api_keys(&self) -> Result<Vec<annatarr_core::api::ApiKeyInfo>> {
+        UnixApiClient::list_api_keys(self).await
+    }
+    async fn create_api_key(
+        &self,
+        req: &annatarr_core::api::CreateApiKeyRequest,
+    ) -> Result<annatarr_core::api::CreatedApiKey> {
+        UnixApiClient::create_api_key(self, req).await
+    }
+    async fn revoke_api_key(&self, id: i64) -> Result<annatarr_core::api::ApiKeyInfo> {
+        UnixApiClient::revoke_api_key(self, id).await
+    }
+    async fn delete_api_key(&self, id: i64) -> Result<()> {
+        UnixApiClient::delete_api_key(self, id).await
+    }
+    async fn verify_api_key(
+        &self,
+        raw_key: &str,
+    ) -> Result<annatarr_core::api::VerifyApiKeyResponse> {
+        UnixApiClient::verify_api_key(self, raw_key).await
+    }
+    async fn dispatch_raw(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        body: &[u8],
+    ) -> Result<annatarr_core::api::ApiResponse> {
+        UnixApiClient::dispatch_raw(self, method, path_and_query, body).await
     }
 }
 
@@ -387,7 +484,30 @@ pub fn build_router(state: WebState) -> Router {
         .route("/queue", get(queue_page))
         .route("/file-events", get(file_events_page))
         .route("/metadata", get(metadata::page).post(metadata::save))
+        .route("/api/v1/{*rest}", axum::routing::any(api_keys::proxy_api))
+        .route("/settings/api-keys/create", post(api_keys::create_action))
+        .route(
+            "/settings/api-keys/{id}/revoke",
+            post(api_keys::revoke_action),
+        )
+        .route(
+            "/settings/api-keys/{id}/delete",
+            post(api_keys::delete_action),
+        )
         .route("/settings/data/purge", post(presentation::purge_action))
+        .route("/settings/general", post(presentation::general_settings_action))
+        .route(
+            "/settings/plugins/check-updates",
+            post(presentation::check_plugin_updates_action),
+        )
+        .route(
+            "/settings/plugins/{plugin}/update",
+            post(presentation::update_plugin_action),
+        )
+        .route(
+            "/settings/plugins/{plugin}/reload",
+            post(presentation::reload_plugin_action),
+        )
         .route("/settings", get(presentation::settings_page))
         .route("/settings/{plugin}", post(presentation::settings_action))
         .route("/libraries", get(libraries_page))
@@ -2495,6 +2615,34 @@ mod tests {
                 .await;
             Ok(serde_json::from_slice(&response.body)?)
         }
+        async fn runtime_settings(&self) -> Result<annatarr_core::config::RuntimeSettingsView> {
+            let response = self
+                .api
+                .dispatch("GET", "/api/v1/settings/runtime", &[])
+                .await;
+            Ok(serde_json::from_slice(&response.body)?)
+        }
+        async fn save_runtime_settings(
+            &self,
+            settings: &annatarr_core::config::RuntimeSettings,
+        ) -> Result<annatarr_core::config::RuntimeSettingsView> {
+            let response = self
+                .api
+                .dispatch(
+                    "PUT",
+                    "/api/v1/settings/runtime",
+                    &serde_json::to_vec(settings)?,
+                )
+                .await;
+            if response.status >= 400 {
+                let msg = serde_json::from_slice::<serde_json::Value>(&response.body)
+                    .ok()
+                    .and_then(|v| v["error"].as_str().map(str::to_owned))
+                    .unwrap_or_else(|| "Failed to save runtime settings".into());
+                anyhow::bail!("{msg}");
+            }
+            Ok(serde_json::from_slice(&response.body)?)
+        }
         async fn search(&self, request: &SearchRequest) -> Result<SearchReply> {
             match request {
                 SearchRequest::Options => Ok(SearchReply::Options {
@@ -2598,6 +2746,25 @@ mod tests {
         }
         async fn plugins(&self) -> Result<Vec<PluginStatus>> {
             Ok(self.api.plugin_statuses())
+        }
+        async fn plugin_updates(
+            &self,
+        ) -> Result<annatarr_core::api::service::PluginUpdatesSnapshot> {
+            Ok(self.api.cached_plugin_updates())
+        }
+        async fn check_plugin_updates(
+            &self,
+        ) -> Result<annatarr_core::api::service::PluginUpdatesSnapshot> {
+            self.api.check_plugin_updates().await
+        }
+        async fn update_plugin(
+            &self,
+            name: &str,
+        ) -> Result<annatarr_core::api::service::PluginUpdateResult> {
+            self.api.update_plugin(name).await
+        }
+        async fn reload_plugin(&self, name: &str) -> Result<LoadedPlugin> {
+            self.api.reload_plugin(name).await
         }
         async fn list_media(&self, plugin: Option<&str>) -> Result<Vec<MediaItemRow>> {
             let path = match plugin {
@@ -2717,6 +2884,58 @@ mod tests {
             let removed = self.api.delete_library(id).await?;
             anyhow::ensure!(removed, "library not found");
             Ok(())
+        }
+        async fn list_api_keys(&self) -> Result<Vec<annatarr_core::api::ApiKeyInfo>> {
+            let resp = self.api.dispatch("GET", "/api/v1/api-keys", &[]).await;
+            anyhow::ensure!(resp.status < 400, "failed to list api keys");
+            Ok(serde_json::from_slice(&resp.body)?)
+        }
+        async fn create_api_key(
+            &self,
+            req: &annatarr_core::api::CreateApiKeyRequest,
+        ) -> Result<annatarr_core::api::CreatedApiKey> {
+            let resp = self
+                .api
+                .dispatch("POST", "/api/v1/api-keys", &serde_json::to_vec(req)?)
+                .await;
+            if resp.status >= 400 {
+                let msg = serde_json::from_slice::<serde_json::Value>(&resp.body)
+                    .ok()
+                    .and_then(|v| v["error"].as_str().map(str::to_owned))
+                    .unwrap_or_else(|| "failed to create api key".into());
+                anyhow::bail!("{msg}");
+            }
+            Ok(serde_json::from_slice(&resp.body)?)
+        }
+        async fn revoke_api_key(&self, id: i64) -> Result<annatarr_core::api::ApiKeyInfo> {
+            let resp = self
+                .api
+                .dispatch("POST", &format!("/api/v1/api-keys/{id}/revoke"), &[])
+                .await;
+            anyhow::ensure!(resp.status < 400, "API key not found");
+            Ok(serde_json::from_slice(&resp.body)?)
+        }
+        async fn delete_api_key(&self, id: i64) -> Result<()> {
+            let resp = self
+                .api
+                .dispatch("DELETE", &format!("/api/v1/api-keys/{id}"), &[])
+                .await;
+            anyhow::ensure!(resp.status < 400, "API key not found");
+            Ok(())
+        }
+        async fn verify_api_key(
+            &self,
+            raw_key: &str,
+        ) -> Result<annatarr_core::api::VerifyApiKeyResponse> {
+            self.api.verify_api_key(raw_key).await
+        }
+        async fn dispatch_raw(
+            &self,
+            method: &str,
+            path_and_query: &str,
+            body: &[u8],
+        ) -> Result<annatarr_core::api::ApiResponse> {
+            Ok(self.api.dispatch(method, path_and_query, body).await)
         }
     }
 
@@ -3776,5 +3995,398 @@ mod tests {
         .unwrap();
         assert!(html.contains("No unlinked files found"));
         assert!(!html.contains("CiNEFiLE"));
+    }
+
+    #[tokio::test]
+    async fn runtime_settings_and_new_connection_forms() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut cfg = Config::default();
+        cfg.app.data_dir = temp.path().into();
+        let ctx = AppContext::with_database(cfg, Database::open_in_memory().await?).await?;
+        let app = router_for_context(&ctx);
+        let (cookie, csrf) = login_and_get_cookie_and_csrf(&app, "/settings").await;
+
+        let get = async |path: &str| -> Result<String> {
+            let req = Request::builder()
+                .uri(path)
+                .header(COOKIE, &cookie)
+                .body(axum::body::Body::empty())?;
+            let response = app.clone().oneshot(req).await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            Ok(String::from_utf8(
+                response.into_body().collect().await?.to_bytes().to_vec(),
+            )?)
+        };
+
+        let settings_html = get("/settings").await?;
+        assert!(settings_html.contains("General &amp; Imports"));
+        assert!(settings_html.contains("imports.download_root"));
+
+        // Invalid CSRF rejected.
+        let req = Request::builder()
+            .uri("/settings/general")
+            .method("POST")
+            .header(COOKIE, &cookie)
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(axum::body::Body::from(
+                "_csrf=bad&max_grabs_per_cycle=7&imports_method=copy",
+            ))?;
+        assert_eq!(app.clone().oneshot(req).await?.status(), StatusCode::FORBIDDEN);
+
+        // Enabling imports without download_root fails cleanly with 400.
+        let req = Request::builder()
+            .uri("/settings/general")
+            .method("POST")
+            .header(COOKIE, &cookie)
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(axum::body::Body::from(format!(
+                "_csrf={csrf}&max_grabs_per_cycle=7&imports_enabled=on&imports_method=copy"
+            )))?;
+        let resp = app.clone().oneshot(req).await?;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // Valid update turns dry_run off and updates max_grabs_per_cycle live.
+        let req = Request::builder()
+            .uri("/settings/general")
+            .method("POST")
+            .header(COOKIE, &cookie)
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(axum::body::Body::from(format!(
+                "_csrf={csrf}&max_grabs_per_cycle=9&imports_method=hardlink&imports_fallback_to_copy=on"
+            )))?;
+        let resp = app.clone().oneshot(req).await?;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert!(!ctx.api.runtime_settings().dry_run);
+        assert_eq!(ctx.api.runtime_settings().max_grabs_per_cycle, 9);
+        assert_eq!(
+            ctx.api.runtime_settings().imports_method,
+            annatarr_core::importer::Method::Hardlink
+        );
+
+        // qBittorrent and RSS quick-add forms render properly.
+        let qbit_html = get("/download-clients?add=qbittorrent").await?;
+        assert!(qbit_html.contains("Add qBittorrent"));
+        assert!(qbit_html.contains(r#"name="username""#));
+        assert!(qbit_html.contains("Password"));
+        let rss_html = get("/indexers?add=rss").await?;
+        assert!(rss_html.contains("Add rss"));
+        assert!(rss_html.contains("HTTPS feed URL"));
+        assert!(!rss_html.contains(r#"name="key""#));
+
+        // Save disabled RSS feed through form.
+        let req = Request::builder()
+            .uri("/indexers")
+            .method("POST")
+            .header(COOKIE, &cookie)
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(axum::body::Body::from(format!(
+                "_csrf={csrf}&kind=rss&editing=false&name=TestFeed&url=https%3A%2F%2Fexample.org%2Frss&interval=600&priority=10&action=save"
+            )))?;
+        assert_eq!(app.clone().oneshot(req).await?.status(), StatusCode::SEE_OTHER);
+        assert!(get("/indexers").await?.contains("TestFeed"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn plugin_updates_and_hot_reload_in_web_ui() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let initial_dir = root.join("initial/sandbox-test-plugin");
+        let catalog_dir = root.join("catalog");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&initial_dir)?;
+        std::fs::create_dir_all(&data_dir)?;
+
+        let wasm_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../plugins/sandbox-test-plugin/sandbox_test_plugin.wasm");
+        let wasm = std::fs::read(&wasm_path)?;
+        let v1_manifest = "[plugin]\nname = \"sandbox-test-plugin\"\nversion = \"0.1.0\"\napi = \"0.2\"\nmedia_type = \"sandbox-test\"\n";
+        let v2_manifest = "[plugin]\nname = \"sandbox-test-plugin\"\nversion = \"0.2.0\"\napi = \"0.2\"\nmedia_type = \"sandbox-test\"\n";
+        std::fs::write(initial_dir.join("plugin.toml"), v1_manifest)?;
+        std::fs::write(initial_dir.join("sandbox_test_plugin.wasm"), &wasm)?;
+
+        let pubkey = annatarr_registry::write_signed_test_catalog(
+            &catalog_dir,
+            &[("sandbox-test-plugin", v2_manifest, &wasm)],
+        )?;
+        let source_path = root.join("source.toml");
+        std::fs::write(
+            &source_path,
+            format!(
+                "repository = \"A-R-R-Tolkien/annatarr-plugins\"\nbranch = \"plugin-updates\"\npublic_key = \"{pubkey}\"\ndirectory = \"{}\"\n",
+                catalog_dir.display()
+            ),
+        )?;
+
+        let mut cfg = Config::default();
+        cfg.app.data_dir = data_dir;
+        cfg.plugins = vec![PluginConfig {
+            name: "sandbox-test-plugin".to_owned(),
+            path: initial_dir.join("sandbox_test_plugin.wasm"),
+            enabled: true,
+            grants: Default::default(),
+            settings: BTreeMap::new(),
+        }];
+        let ctx = AppContext::with_database(cfg, Database::open_in_memory().await?).await?;
+        ctx.api.set_plugin_source(source_path);
+        let app = router_for_context(&ctx);
+        let (cookie, csrf) = login_and_get_cookie_and_csrf(&app, "/settings").await;
+
+        let get = async |path: &str| -> Result<String> {
+            let req = Request::builder()
+                .uri(path)
+                .header(COOKIE, &cookie)
+                .body(axum::body::Body::empty())?;
+            let response = app.clone().oneshot(req).await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            Ok(String::from_utf8(
+                response.into_body().collect().await?.to_bytes().to_vec(),
+            )?)
+        };
+
+        let html = get("/settings").await?;
+        assert!(html.contains("Plugin updates"));
+        assert!(html.contains("Check for updates"));
+        assert!(html.contains("No update check run yet"));
+
+        // Invalid CSRF rejected on check and update.
+        let req = Request::builder()
+            .uri("/settings/plugins/check-updates")
+            .method("POST")
+            .header(COOKIE, &cookie)
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(axum::body::Body::from("_csrf=wrong"))?;
+        assert_eq!(app.clone().oneshot(req).await?.status(), StatusCode::FORBIDDEN);
+
+        let req = Request::builder()
+            .uri("/settings/plugins/sandbox-test-plugin/update")
+            .method("POST")
+            .header(COOKIE, &cookie)
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(axum::body::Body::from("_csrf=wrong"))?;
+        assert_eq!(app.clone().oneshot(req).await?.status(), StatusCode::FORBIDDEN);
+
+        // Check for updates via Web UI.
+        let req = Request::builder()
+            .uri("/settings/plugins/check-updates")
+            .method("POST")
+            .header(COOKIE, &cookie)
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(axum::body::Body::from(format!("_csrf={csrf}")))?;
+        let resp = app.clone().oneshot(req).await?;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+
+        let checked_html = get("/settings?checked=1").await?;
+        assert!(checked_html.contains("update available"));
+        assert!(checked_html.contains("Update &amp; hot-reload"));
+
+        // Apply update & hot-reload via Web UI.
+        let req = Request::builder()
+            .uri("/settings/plugins/sandbox-test-plugin/update")
+            .method("POST")
+            .header(COOKIE, &cookie)
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(axum::body::Body::from(format!("_csrf={csrf}")))?;
+        let resp = app.clone().oneshot(req).await?;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            ctx.runtime
+                .loaded_info("sandbox-test-plugin")
+                .unwrap()
+                .version,
+            "0.2.0"
+        );
+
+        let updated_html = get("/settings?updated=sandbox-test-plugin&version=0.2.0&config_path_differs=1").await?;
+        assert!(updated_html.contains("Updated and hot-reloaded"));
+        assert!(updated_html.contains("current"));
+        assert!(updated_html.contains("config.toml"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn api_keys_web_ui_and_rest_proxy() -> Result<()> {
+        let app = setup_web_app().await;
+        let (cookie, csrf) = login_and_get_cookie_and_csrf(&app, "/settings").await;
+
+        // Create a read-only API key via the Settings form.
+        let req = Request::builder()
+            .uri("/settings/api-keys/create")
+            .method("POST")
+            .header(COOKIE, &cookie)
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(axum::body::Body::from(format!(
+                "_csrf={csrf}&name=Reader+%3Cscript%3E&scope=read"
+            )))?;
+        let resp = app.clone().oneshot(req).await?;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let html = String::from_utf8(resp.into_body().collect().await?.to_bytes().to_vec())?;
+        assert!(html.contains("Reader &lt;script&gt;"));
+        assert!(!html.contains("<script>"));
+        assert!(html.contains("Copy it now"));
+
+        let secret_start = html.find("<code>ann_").expect("secret code block") + 6;
+        let secret_end = html[secret_start..].find("</code>").expect("end tag") + secret_start;
+        let read_secret = html[secret_start..secret_end].to_owned();
+        assert!(read_secret.starts_with("ann_"));
+
+        // Revisiting /settings does not show the plaintext secret again.
+        let settings_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/settings")
+                    .header(COOKIE, &cookie)
+                    .body(axum::body::Body::empty())?,
+            )
+            .await?;
+        let settings_html =
+            String::from_utf8(settings_resp.into_body().collect().await?.to_bytes().to_vec())?;
+        assert!(!settings_html.contains(&read_secret));
+        assert!(settings_html.contains(&read_secret[..12]));
+
+        // Extract revoke action id from the API keys table body (skipping /create form).
+        let section_pos = settings_html
+            .find("id=\"api-keys\"")
+            .expect("api keys section");
+        let tbody_pos = settings_html[section_pos..]
+            .find("<tbody>")
+            .expect("keys table body")
+            + section_pos;
+        let revoke_marker = "/settings/api-keys/";
+        let revoke_pos = settings_html[tbody_pos..]
+            .find(revoke_marker)
+            .expect("revoke form")
+            + tbody_pos;
+        let id_rest = &settings_html[revoke_pos + revoke_marker.len()..];
+        let read_id: i64 = id_rest[..id_rest.find('/').unwrap()].parse()?;
+
+        // Browser session cookies alone are rejected on /api/v1/*.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/health")
+                    .header(COOKIE, &cookie)
+                    .body(axum::body::Body::empty())?,
+            )
+            .await?;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Missing or invalid key -> 401.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/health")
+                    .header("x-api-key", "ann_invalid")
+                    .body(axum::body::Body::empty())?,
+            )
+            .await?;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Valid read key works with both Authorization: Bearer and X-Api-Key.
+        for req in [
+            Request::builder()
+                .uri("/api/v1/health")
+                .header(
+                    axum::http::header::AUTHORIZATION,
+                    format!("Bearer {read_secret}"),
+                )
+                .body(axum::body::Body::empty())?,
+            Request::builder()
+                .uri("/api/v1/health")
+                .header("x-api-key", &read_secret)
+                .body(axum::body::Body::empty())?,
+        ] {
+            let resp = app.clone().oneshot(req).await?;
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+
+        // Read key cannot POST.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/media")
+                    .header("x-api-key", &read_secret)
+                    .body(axum::body::Body::from("{}"))?,
+            )
+            .await?;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // Create a full-scope key via UI.
+        let req = Request::builder()
+            .uri("/settings/api-keys/create")
+            .method("POST")
+            .header(COOKIE, &cookie)
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(axum::body::Body::from(format!(
+                "_csrf={csrf}&name=Automation&scope=full"
+            )))?;
+        let resp = app.clone().oneshot(req).await?;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let full_html = String::from_utf8(resp.into_body().collect().await?.to_bytes().to_vec())?;
+        let s = full_html.find("<code>ann_").expect("full secret") + 6;
+        let e = full_html[s..].find("</code>").expect("end") + s;
+        let full_secret = full_html[s..e].to_owned();
+
+        // Full key passes auth on POST /api/v1/media (hits validation -> 400).
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/media")
+                    .header(
+                        axum::http::header::AUTHORIZATION,
+                        format!("Bearer {full_secret}"),
+                    )
+                    .body(axum::body::Body::from("{}"))?,
+            )
+            .await?;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // Full key cannot access /api/v1/api-keys.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/api-keys")
+                    .header("x-api-key", &full_secret)
+                    .body(axum::body::Body::empty())?,
+            )
+            .await?;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // Revoking the read key immediately blocks requests.
+        let req = Request::builder()
+            .uri(format!("/settings/api-keys/{read_id}/revoke"))
+            .method("POST")
+            .header(COOKIE, &cookie)
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(axum::body::Body::from(format!("_csrf={csrf}")))?;
+        let resp = app.clone().oneshot(req).await?;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/health")
+                    .header("x-api-key", &read_secret)
+                    .body(axum::body::Body::empty())?,
+            )
+            .await?;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        Ok(())
     }
 }
