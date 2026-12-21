@@ -10,10 +10,10 @@ mod radarr;
 use std::sync::OnceLock;
 
 use annatarr_plugin_sdk::{
-    Action, EnrichStageOutcome, EnrichState, FieldDef, FileInfo, HttpRequest, HttpResponse,
-    MatchDecision, MatchResult, MediaItem, MediaPlugin, MediaSchema, ParsedRelease,
-    PropertyBuilder, QualityDef, ReleaseEntry, Step, Verdict, best_existing_quality,
-    compare_quality, export_plugin, get_int, get_text, log, meets_cutoff, normalize_title,
+    Action, EnrichStageOutcome, EnrichState, FileInfo, HttpRequest, HttpResponse, MatchDecision,
+    MatchResult, MediaItem, MediaPlugin, MediaSchema, ParsedRelease, PropertyBuilder, ReleaseEntry,
+    Step, Verdict, best_existing_quality, compare_quality, export_plugin, get_int, get_text, log,
+    meets_cutoff, normalize_title,
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -228,10 +228,20 @@ struct TmdbDetailsResponse {
     release_date: Option<String>,
 }
 
-include!(concat!(env!("OUT_DIR"), "/schema.rs"));
+mod schema;
+#[path = "../../schema_common.rs"]
+mod schema_common;
 
 impl MediaPlugin for MoviePlugin {
-    embedded_schema!();
+    fn describe() -> MediaSchema {
+        schema::describe()
+    }
+    fn describe_ui() -> String {
+        schema::UI.into()
+    }
+    fn describe_settings() -> String {
+        schema_common::settings(schema::PROVIDERS, schema::QUALITIES)
+    }
 
     fn parse_release(title: &str) -> ParsedRelease {
         let mut props = PropertyBuilder::new();

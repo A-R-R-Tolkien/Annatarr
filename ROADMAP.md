@@ -31,7 +31,7 @@ working without a hierarchy.
 | Hierarchical entities | Ordered paths implemented | Typed child metadata and independent identifiers |
 | Nested monitoring | Parent gating and child switches implemented | Catalog completeness and missing items |
 | Declarative UI layouts | Tables, grids, badges, metadata and accordions | Artwork and more components |
-| Embedded Pkl schemas | Both reference plugins | Additional plugin examples |
+| Embedded Rust schemas | Both reference plugins | Additional plugin examples |
 | Dynamic plugin settings | Validated and persisted per installation | Per-user preferences |
 | Discovery and installation | Needed | Discover manifests, review grants and opt in |
 | Multi-entity file mapping | Many-to-many storage implemented | Parse all members of packs and multi-episode files |
@@ -59,11 +59,10 @@ release dates and presentation hints. Keep media names out of host control flow.
    - [x] Support an optional describe-hierarchy export and ordered show paths with a flat fallback.
    - [ ] Extend the versioned WIT contract for entity definitions, UI and settings. Validate limits,
      field references and relationships before registration. Support flat schemas by default.
-   - [x] Allow plugin authors to use lowercase schema/media.pkl, ui.pkl, settings.pkl and quality.pkl.
-     Evaluate and validate these in build.rs, embed the results in WASM and expose them through
+   - [x] Define reference plugin schemas in Rust and embed them in WASM. Expose them through
      describe, describe-ui and describe-settings. Support equivalent exports from other languages.
    - [x] Distribute only plugin.toml and the WASM component. Keep identity, compatibility and
-     permission requests in TOML. Never evaluate a downloaded plugin's Pkl source on the host.
+     permission requests in TOML. Never evaluate a downloaded plugin's schema source on the host.
 3. **Generic rendering and settings**
    - [ ] Generate navigation, search, filters, forms, detail pages, calendar events and library views.
    - [x] Offer poster and cover grids, tables, accordions, metadata panels and badges.

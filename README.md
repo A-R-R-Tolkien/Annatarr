@@ -14,7 +14,7 @@ The host (`annatarr-core` / `annatarr`) handles configuration, SQLite persistenc
 
 ## Building & Testing
 
-Prerequisites: Rust toolchain with `wasm32-wasip2` target (`rustup target add wasm32-wasip2`) and the Pkl CLI for building the reference plugins and running configuration tests.
+Prerequisites: Rust toolchain with `wasm32-wasip2` target (`rustup target add wasm32-wasip2`). The configuration tests also require the Pkl CLI.
 
 The Rust daemon calls FFmpeg in process through a small C binding. Install a C
 compiler, pkg-config and development libraries for libavformat, libavcodec and
@@ -218,10 +218,10 @@ This product uses the TMDB API but is not endorsed or certified by TMDB.
 
 ## Embedded plugin schemas
 
-The reference plugins keep their lowercase Pkl files under `schema/`. See the
-[show layout](plugins/show-plugin/schema/ui.pkl) and
-[movie preferences](plugins/movie-plugin/schema/settings.pkl). Their build scripts
-evaluate `media.pkl` and its imports against [the shared types](plugins/schema.pkl).
+The [show schema](plugins/show-plugin/src/schema.rs) and
+[movie schema](plugins/movie-plugin/src/schema.rs) are written in Rust.
+Both use [shared settings](plugins/schema_common.rs) and derive cutoff choices
+from their quality rankings. Building plugins requires no Pkl installation.
 Rebuild with `just build-plugins` and restart the daemon after editing them.
 The runtime needs only the WASM and its sibling `plugin.toml` for each plugin.
 

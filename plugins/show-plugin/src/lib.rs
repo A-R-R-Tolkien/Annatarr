@@ -11,9 +11,9 @@ mod tmdb;
 use std::sync::OnceLock;
 
 use annatarr_plugin_sdk::{
-    Action, FieldDef, FileInfo, MatchDecision, MatchResult, MediaItem, MediaPlugin, MediaSchema,
-    ParsedRelease, PropertyBuilder, QualityDef, ReleaseEntry, Verdict, best_existing_quality,
-    compare_quality, export_plugin, get_int, get_text, log, meets_cutoff, normalize_title,
+    Action, FileInfo, MatchDecision, MatchResult, MediaItem, MediaPlugin, MediaSchema,
+    ParsedRelease, PropertyBuilder, ReleaseEntry, Verdict, best_existing_quality, compare_quality,
+    export_plugin, get_int, get_text, log, meets_cutoff, normalize_title,
 };
 use regex::Regex;
 
@@ -143,7 +143,9 @@ fn clean_extracted_title(prefix: &str) -> String {
         .join(" ")
 }
 
-include!(concat!(env!("OUT_DIR"), "/schema.rs"));
+mod schema;
+#[path = "../../schema_common.rs"]
+mod schema_common;
 
 impl MediaPlugin for ShowPlugin {
     fn enrich_step(
@@ -159,7 +161,18 @@ impl MediaPlugin for ShowPlugin {
         }
     }
 
-    embedded_schema!();
+    fn describe() -> MediaSchema {
+        schema::describe()
+    }
+    fn describe_ui() -> String {
+        schema::UI.into()
+    }
+    fn describe_settings() -> String {
+        schema_common::settings(schema::PROVIDERS, schema::QUALITIES)
+    }
+    fn describe_hierarchy() -> Vec<String> {
+        vec!["season".into(), "episode".into()]
+    }
 
     fn parse_release(title: &str) -> ParsedRelease {
         let mut props = PropertyBuilder::new();
