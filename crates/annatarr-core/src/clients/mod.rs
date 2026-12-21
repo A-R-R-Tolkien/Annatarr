@@ -44,6 +44,9 @@ pub enum ClientItemState {
 /// Normalized queue or history item returned by a [`ClientReader`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClientItem {
+    /// Local path supplied by the client for completed content.
+    #[serde(default, skip_serializing)]
+    pub content_path: Option<std::path::PathBuf>,
     /// Client identifier (`qbittorrent`, `sabnzbd`, `mock`).
     pub client_type: String,
     /// Client-assigned hash, nzo_id, or reference.
@@ -185,6 +188,7 @@ impl Downloader for MockClient {
         let reference = format!("mock-{idx}");
         if let Ok(mut q) = self.queue_items.lock() {
             q.push(ClientItem {
+                content_path: None,
                 client_type: self.name.clone(),
                 client_ref: reference.clone(),
                 title,

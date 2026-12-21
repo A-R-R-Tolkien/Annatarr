@@ -5,7 +5,12 @@ edition.workspace = true
 license.workspace = true
 description = "Zero-host-dependency SDK and test harness for annatarr WASM plugins"
 
+[features]
+release-parser = ["dep:nom", "dep:unicode-properties"]
+
 [dependencies]
+nom = { version = "8", optional = true }
+unicode-properties = { version = "0.1.5", default-features = false, features = ["general-category"], optional = true }
 serde.workspace = true
 serde_json.workspace = true
 wit-bindgen.workspace = true

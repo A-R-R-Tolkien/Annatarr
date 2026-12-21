@@ -1,6 +1,7 @@
 //! Authenticated, script-free connection management. Keys are write-only.
 use super::*;
 use annatarr_core::api::service::connections::Spec;
+use annatarr_core::importer::{ClientOptions, Method};
 use axum::http::Uri;
 
 fn editor(s: &Spec, editing: bool, csrf: &str) -> String {
@@ -51,6 +52,43 @@ fn editor(s: &Spec, editing: bool, csrf: &str) -> String {
         <label>Poll interval in seconds<input name="interval" type="number" min="1" max="86400" required value="{}"></label>"#,
         s.interval
     );
+    if sab {
+        form.push_str(r#"<details><summary>Advanced import settings</summary><small>Applies when imports are enabled in the daemon configuration.</small><label>Method<select name="import_method">"#);
+        for (value, label, method) in [
+            ("", "Use configuration (automatic by default)", None),
+            ("auto", "Automatic (move)", Some(Method::Auto)),
+            ("move", "Move", Some(Method::Move)),
+            ("hardlink", "Hardlink", Some(Method::Hardlink)),
+            ("copy", "Copy", Some(Method::Copy)),
+        ] {
+            let selected = if s.import_options.method == method {
+                " selected"
+            } else {
+                ""
+            };
+            let _ = write!(
+                form,
+                r#"<option value="{value}"{selected}>{label}</option>"#
+            );
+        }
+        form.push_str(r#"</select></label><label>After import<select name="import_cleanup">"#);
+        for (value, label, cleanup) in [
+            ("", "Use configuration or method default", None),
+            ("false", "Keep originals", Some(false)),
+            ("true", "Remove verified originals", Some(true)),
+        ] {
+            let selected = if s.import_options.cleanup == cleanup {
+                " selected"
+            } else {
+                ""
+            };
+            let _ = write!(
+                form,
+                r#"<option value="{value}"{selected}>{label}</option>"#
+            );
+        }
+        form.push_str("</select></label></details>");
+    }
     if !sab {
         let _ = write!(
             form,
@@ -133,6 +171,7 @@ pub(super) async fn page(
             name: name.into(),
             url: url.into(),
             kind: kind.into(),
+            import_options: Default::default(),
             interval: if sab { 30 } else { 900 },
             priority: 10,
             category: String::new(),
@@ -193,6 +232,16 @@ pub(super) async fn save(
             10
         } else {
             field("priority").parse().unwrap_or(0)
+        },
+        import_options: ClientOptions {
+            method: match field("import_method").as_str() {
+                "auto" => Some(Method::Auto),
+                "move" => Some(Method::Move),
+                "copy" => Some(Method::Copy),
+                "hardlink" => Some(Method::Hardlink),
+                _ => None,
+            },
+            cleanup: field("import_cleanup").parse().ok(),
         },
         interval: field("interval").parse().unwrap_or(0),
         enabled: field("enabled") == "on",

@@ -1,0 +1,23 @@
+[Unit]
+Description=Annatarr media monitor and web UI
+
+[Container]
+Image=ghcr.io/a-r-r-tolkien/annatarr:latest
+ContainerName=annatarr
+PublishPort=127.0.0.1:8088:8088
+UserNS=keep-id:uid=65532,gid=65532
+User=65532:65532
+EnvironmentFile=%h/.config/annatarr.env
+Volume=%h/.config/annatarr:/config:rw
+Volume=%h/.local/share/annatarr:/data:rw
+Volume=%h/Media:/media:rw
+# Uncomment for completed imports and match the download client's paths.
+# Volume=%h/Downloads:/downloads:rw
+
+[Service]
+Restart=on-failure
+RestartSec=10
+TimeoutStartSec=900
+
+[Install]
+WantedBy=default.target

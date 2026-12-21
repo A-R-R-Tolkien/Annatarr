@@ -465,6 +465,11 @@ pub struct PluginStatus {
 /// third-party plugins can implement this trait later without changing callers.
 #[async_trait]
 pub trait PluginRuntime: Send + Sync {
+    /// Maximum useful parallelism for independent operations in one batch.
+    fn concurrency(&self) -> usize {
+        1
+    }
+
     fn discovery_sources(&self) -> Vec<discovery::Source> {
         vec![]
     }

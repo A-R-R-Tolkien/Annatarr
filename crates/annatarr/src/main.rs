@@ -44,7 +44,11 @@ enum Commands {
         cmd: configuration::ConfigCmd,
     },
     /// Run the headless annatarr daemon (feeds, watcher, clients, local API).
-    Watch,
+    Watch {
+        /// Start the sibling annatarr-web executable on this address (requires ANNATARR_WEB_PASSWORD).
+        #[arg(long)]
+        web_bind: Option<std::net::SocketAddr>,
+    },
     /// Feed management commands.
     Feeds {
         #[command(subcommand)]
@@ -188,7 +192,10 @@ fn init_tracing(level: &str) {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    cli.config = cli
+        .config
+        .or_else(|| std::env::var_os("ANNATARR_CONFIG").map(PathBuf::from));
 
     if let Commands::Config { cmd } = &cli.command {
         return configuration::run(cmd, cli.config.as_deref());
@@ -199,10 +206,29 @@ async fn main() -> Result<()> {
             init_tracing("info");
             cmd_init(&config).await
         }
-        Commands::Watch => {
+        Commands::Watch { web_bind } => {
             let cfg = Config::from_file(&config)?;
             init_tracing(&cfg.app.log_level);
-            run_daemon(cfg, None).await
+            let Some(bind) = web_bind else {
+                return run_daemon(cfg, None).await;
+            };
+            let executable = std::env::current_exe()?.with_file_name("annatarr-web");
+            let mut web = tokio::process::Command::new(executable)
+                .arg("--bind")
+                .arg(bind.to_string())
+                .arg("--allow-non-loopback")
+                .arg("--socket")
+                .arg(&cfg.api.unix_socket)
+                .kill_on_drop(true)
+                .spawn()
+                .context("starting annatarr-web")?;
+            tokio::select! {
+                result = run_daemon(cfg, None) => {
+                    let _ = web.kill().await;
+                    result
+                }
+                status = web.wait() => bail!("annatarr-web exited unexpectedly: {}", status?),
+            }
         }
         Commands::Plugins {
             cmd: PluginsCmd::CheckUpdates { source },
@@ -540,7 +566,10 @@ async fn dispatch_cli(
                 );
             }
         }
-        Commands::Config { .. } | Commands::Init | Commands::Watch | Commands::Plugins { .. } => {
+        Commands::Config { .. }
+        | Commands::Init
+        | Commands::Watch { .. }
+        | Commands::Plugins { .. } => {
             unreachable!()
         }
     }

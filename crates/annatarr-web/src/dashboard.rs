@@ -18,6 +18,7 @@ pub(super) fn icon(key: &str) -> String {
         "plus" => "M12 4v16M4 12h16",
         "arrow" => "M3 12h17m-6-6 6 6-6 6",
         "clock" => "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 7v5l3 2",
+        "compass" => "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M16 8l-2 6-6 2 2-6z",
         "search" => "M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0m-2 5 6 6",
         "settings" => {
             "M3 6h4m4 0h10M3 12h10m4 0h4M3 18h4m4 0h10M7 4h4v4H7zM13 10h4v4h-4zM7 16h4v4H7z"
@@ -68,7 +69,7 @@ pub(super) fn shell(
     if summary.is_some_and(|s| s.has_discovery) {
         nav.push_str(&link(
             "/discover",
-            "search",
+            "compass",
             "Discover",
             None,
             title == "Discover",
@@ -81,13 +82,30 @@ pub(super) fn shell(
         None,
         title == "Calendar",
     ));
-    for p in plugins {
+    if !plugins.is_empty() {
+        let _ = write!(
+            nav,
+            "<details open><summary>{}Library</summary>",
+            icon("folder")
+        );
+        for p in &catalog::project(plugins, summary) {
+            nav.push_str(&link(
+                &format!("/library/{}", escape_html(&p.name)),
+                &p.schema.ui.icon,
+                &p.schema.display_name,
+                summary.map(|s| s.counts.get(&p.name).copied().unwrap_or(0)),
+                title == p.schema.display_name,
+            ));
+        }
+        nav.push_str(r#"<a href="/libraries#new-library">+ Add library</a></details>"#);
+    }
+    if summary.is_some_and(|s| s.has_seerr) {
         nav.push_str(&link(
-            &format!("/library/{}", escape_html(&p.name)),
-            &p.schema.ui.icon,
-            &p.schema.display_name,
-            summary.map(|s| s.counts.get(&p.name).copied().unwrap_or(0)),
-            title == p.schema.display_name,
+            "/requests",
+            "bookmark",
+            "Requests",
+            None,
+            title == "Requests",
         ));
     }
     for (group, symbol, entries) in [
@@ -110,7 +128,7 @@ pub(super) fn shell(
             "Settings",
             "settings",
             &[
-                ("Media Management", "/libraries", "Libraries"),
+                ("Libraries", "/libraries", "Libraries"),
                 ("Profiles", "", ""),
                 ("Quality", "", ""),
                 ("Custom Formats", "", ""),
@@ -130,7 +148,7 @@ pub(super) fn shell(
             "System",
             "tv",
             &[
-                ("Status", "/#system", ""),
+                ("Status", "/system/status", "System status"),
                 ("Tasks", "", ""),
                 ("Backup", "", ""),
                 ("Updates", "", ""),
@@ -183,14 +201,13 @@ pub(super) fn shell(
     format!(
         r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{} - Annatarr</title><link rel="stylesheet" href="/static/style.css"></head>
-<body class="app"><aside><div class="brand"><a href="/">{film}Annatarr</a><label for="menu">{menu} Menu</label></div>
+<body class="app"><aside><div class="brand"><a href="/"><img src="/static/annatarr.png" width="2172" height="724" alt="Annatarr"></a><label for="menu">{menu} Menu</label></div>
 <input id="menu" type="checkbox" aria-label="Toggle navigation"><nav>{nav}</nav>
 <footer><span class="avatar">{initials}</span><strong>{}</strong><form method="post" action="/logout"><input type="hidden" name="_csrf" value="{}"><button aria-label="Sign out" title="Sign out">{exit}</button></form></footer>
 </aside><main>{body}</main></body></html>"#,
         escape_html(title),
         escape_html(&sess.username),
         escape_html(&sess.csrf_token),
-        film = icon("film"),
         menu = icon("menu"),
         exit = icon("exit")
     )
@@ -209,26 +226,14 @@ pub(super) async fn page(State(state): State<WebState>, headers: HeaderMap) -> R
         return Redirect::to("/login").into_response();
     };
     let api = &state.api;
-    let (schemas, summary, health, statuses, items) = tokio::join!(
-        api.schemas(),
-        api.summary(),
-        api.health(),
-        api.plugins(),
-        api.recent()
-    );
+    let (schemas, summary, items) = tokio::join!(api.schemas(), api.summary(), api.recent());
     let mut plugins = schemas.unwrap_or_default();
     plugins.sort_by_key(|p| p.schema.display_name.to_lowercase());
     let summary = summary.ok();
-    let mode = match health {
-        Ok(h) if h.dry_run => "Dry run",
-        Ok(_) => "Live downloads",
-        Err(_) => "Daemon unavailable",
-    };
     let mut metrics = String::new();
-    let mut actions = String::new();
     let paths = items.as_deref().map(detail_paths).unwrap_or_default();
     let mut shelves = String::new();
-    for p in &plugins {
+    for p in &catalog::project(&plugins, summary.as_ref()) {
         let label = escape_html(&p.schema.display_name);
         let url = format!("/library/{}", escape_html(&p.name));
         let count = summary
@@ -242,14 +247,9 @@ pub(super) async fn page(State(state): State<WebState>, headers: HeaderMap) -> R
             &count,
             "Tracked titles",
         ));
-        let _ = write!(
-            actions,
-            r##"<a href="{url}/add"><i>{}</i><span><strong>Add to {label}</strong><small>Import a file or add new</small></span></a>"##,
-            icon("plus")
-        );
         let mut tiles = String::new();
         if let Ok(rows) = &items {
-            for item in rows.iter().filter(|v| v.plugin_name == p.name) {
+            for item in rows.iter().filter(|v| v.library_slug == p.name) {
                 let title = escape_html(&item.title);
                 let _ = write!(
                     tiles,
@@ -289,15 +289,11 @@ pub(super) async fn page(State(state): State<WebState>, headers: HeaderMap) -> R
         &size,
         "Observed media files",
     ));
-    if plugins.is_empty() {
-        actions.push_str(r#"<a href="/settings">Review retained plugin data</a>"#);
+    let discover = if summary.as_ref().is_some_and(|s| s.has_discovery) {
+        r#"<a class="add-link" href="/discover">Discover</a>"#
     } else {
-        let _ = write!(
-            actions,
-            r#"<a href="/libraries"><i>{}</i><span><strong>Import files</strong><small>Scan and import media</small></span></a>"#,
-            icon("download")
-        );
-    }
+        ""
+    };
     if shelves.is_empty() {
         let note = if plugins.is_empty() {
             "No plugins are active. Enable a plugin in the configuration and restart Annatarr to start tracking media."
@@ -309,6 +305,27 @@ pub(super) async fn page(State(state): State<WebState>, headers: HeaderMap) -> R
         shelves =
             format!(r#"<section class="card"><h2>Recently added</h2><p>{note}</p></section>"#);
     }
+    let body = format!(
+        r##"<div class="dashboard"><div class="welcome"><div><h1>Welcome to Annatarr</h1><p>Your personal media management system</p></div>{discover}</div>
+    <div class="metrics">{metrics}</div>
+    {shelves}</div>"##
+    );
+    security_headers_html(
+        StatusCode::OK,
+        shell(&sess, "Dashboard", &body, &plugins, summary.as_ref()),
+    )
+}
+
+pub(super) async fn status(State(state): State<WebState>, headers: HeaderMap) -> Response {
+    let Some((_, sess)) = state.validate_session(&headers) else {
+        return Redirect::to("/login").into_response();
+    };
+    let (health, statuses) = tokio::join!(state.api.health(), state.api.plugins());
+    let mode = match health {
+        Ok(h) if h.dry_run => "Dry run",
+        Ok(_) => "Live downloads",
+        Err(_) => "Daemon unavailable",
+    };
     let mut rows = String::new();
     let statuses = statuses.unwrap_or_default();
     let active = statuses.iter().filter(|st| st.enabled).count();
@@ -328,17 +345,15 @@ pub(super) async fn page(State(state): State<WebState>, headers: HeaderMap) -> R
         );
     }
     let body = format!(
-        r##"<div class="dashboard"><div class="welcome"><div><h1>Welcome to Annatarr</h1><p>Your personal media management system</p></div><a class="badge" href="#system">{mode}</a></div>
-    <div class="metrics">{metrics}</div><section><h2>Quick Actions</h2><div class="quick">{actions}</div></section>
-    {shelves}<section id="system" class="card"><div class="section-head"><h2>System status</h2>
+        r##"<section id="system" class="card"><div class="section-head"><h1>System status</h1>
     <form method="post" action="/feeds/poll"><input type="hidden" name="_csrf" value="{}"><button>Poll feeds now</button></form></div>
-    <p>{mode} · {} active plugins</p><table><thead><tr><th>Plugin</th><th>Section</th><th>Media type</th><th>State</th><th>Effective hosts</th></tr></thead><tbody>{rows}</tbody></table></section></div>"##,
+    <p>{mode} · {} active plugins</p><table><thead><tr><th>Plugin</th><th>Section</th><th>Media type</th><th>State</th><th>Effective hosts</th></tr></thead><tbody>{rows}</tbody></table></section>"##,
         escape_html(&sess.csrf_token),
         active
     );
     security_headers_html(
         StatusCode::OK,
-        shell(&sess, "Dashboard", &body, &plugins, summary.as_ref()),
+        render_layout(&state, &sess, "System status", &body).await,
     )
 }
 
@@ -389,17 +404,21 @@ pub(super) fn artwork(item: &MediaItemRow) -> String {
 }
 
 pub(super) async fn posters() -> Response {
-    if let Some(path) = std::env::var_os("ANNATARR_DEMO_POSTERS")
-        && let Ok(bytes) = tokio::fs::read(path).await
-    {
-        return (
-            [
-                (CONTENT_TYPE, "image/png"),
-                (axum::http::header::CACHE_CONTROL, "private, max-age=86400"),
-            ],
-            bytes,
-        )
-            .into_response();
-    }
-    StatusCode::NOT_FOUND.into_response()
+    let bytes = match std::env::var_os("ANNATARR_DEMO_POSTERS") {
+        Some(path) => match tokio::fs::read(path).await {
+            Ok(bytes) => axum::body::Bytes::from(bytes),
+            Err(_) => return StatusCode::NOT_FOUND.into_response(),
+        },
+        None => axum::body::Bytes::from_static(include_bytes!(
+            "../../../scripts/assets/demo-posters.png"
+        )),
+    };
+    (
+        [
+            (CONTENT_TYPE, "image/png"),
+            (axum::http::header::CACHE_CONTROL, "private, max-age=86400"),
+        ],
+        bytes,
+    )
+        .into_response()
 }

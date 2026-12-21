@@ -25,10 +25,11 @@ jobs:
         run: |
           mkdir state
           sudo chown 65532:65532 state
-          docker run -d --name smoke -v "$PWD/state:/data" annatarr:test
-          trap 'docker logs smoke && docker rm -f smoke' EXIT
+          docker run -d --name smoke -p 127.0.0.1:8088:8088 \
+            -e ANNATARR_WEB_PASSWORD="$(openssl rand -hex 24)" -v "$PWD/state:/data" annatarr:test
+          trap 'docker logs smoke && docker rm -fv smoke' EXIT
           for attempt in {1..30}; do
-            if test -S state/annatarr.sock; then
+            if test -S state/annatarr.sock && curl -fsS -o /dev/null http://127.0.0.1:8088/login; then
               docker exec smoke /usr/local/bin/annatarr config validate
               exit 0
             fi

@@ -9,7 +9,6 @@ description = "Reference movie parsing, matching, evaluation, and TMDB enrichmen
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-annatarr-plugin-sdk = { path = "../../crates/annatarr-plugin-sdk" }
-regex.workspace = true
+annatarr-plugin-sdk = { path = "../../crates/annatarr-plugin-sdk", features = ["release-parser"] }
 serde.workspace = true
 serde_json.workspace = true

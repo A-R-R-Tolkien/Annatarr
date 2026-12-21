@@ -1181,6 +1181,7 @@ mod tests {
             category: "2000".into(),
             enabled: true,
             interval: 900,
+            import_options: Default::default(),
             priority: 5,
         };
         let reply = api

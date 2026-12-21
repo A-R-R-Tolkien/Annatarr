@@ -245,18 +245,10 @@ pub(super) fn grid(
             html,
             r#"<div class="actions"><a href="{detail}">Details</a>"#
         );
-        for action in ["enrich", "delete"] {
-            if action == "enrich" && !plugin.enrich_enabled {
-                continue;
-            }
-            let (label, style) = if action == "delete" {
-                ("Delete", "danger")
-            } else {
-                ("Enrich", "secondary")
-            };
+        if layout == "cover_grid" && plugin.enrich_enabled {
             let _ = write!(
                 html,
-                r#"<form method="post" action="/library/{name}/{id}/{action}"><input type="hidden" name="_csrf" value="{}"><button class="{style}">{label}</button></form>"#,
+                r#"<form method="post" action="/library/{name}/{id}/enrich"><input type="hidden" name="_csrf" value="{}"><button class="secondary">Refresh metadata</button></form>"#,
                 escape_html(csrf)
             );
         }

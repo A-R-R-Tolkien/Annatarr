@@ -100,7 +100,10 @@ impl AppContext {
 
         let fetcher = Arc::new(SafeHttpFetcher::new(db.clone(), redactor));
 
-        let runtime_impl = Arc::new(WasmtimeRuntime::new()?);
+        let runtime_impl = Arc::new(WasmtimeRuntime::with_concurrency(
+            Default::default(),
+            config.wasm.max_concurrent_calls,
+        )?);
         for p in &config.plugins {
             if p.enabled {
                 let creds = plugin_secrets.get(&p.name).cloned().unwrap_or_default();
@@ -198,6 +201,7 @@ impl AppContext {
             Arc::clone(&grabber),
             config.app.max_grabs_per_cycle,
         ));
+        db.catalogs(&runtime.list_loaded()).await?;
         // Seed configured `[[library]]` folders into `libraries` table.
         for lib in &config.library {
             if runtime.get_loaded(&lib.plugin).is_none() {
@@ -212,7 +216,7 @@ impl AppContext {
             db.upsert_library(&path_str, &lib.plugin).await?;
         }
 
-        let api = Arc::new(ApiService::new(
+        let mut api = ApiService::new(
             config.clone(),
             db.clone(),
             Arc::clone(&runtime),
@@ -221,8 +225,9 @@ impl AppContext {
             Arc::clone(&pipeline),
             client_readers.clone(),
             indexer_keys,
-        ));
-
+        );
+        api.seerr = crate::api::service::seerr::Plugin::from_env()?;
+        let api = Arc::new(api);
         api.load_connections()?;
         Ok(Self {
             config,
@@ -352,6 +357,7 @@ pub async fn run_daemon(
         let db = ctx.db.clone();
         let mut sd = shutdown_rx.clone();
         let clients = &ctx.config.clients;
+        let context = ctx.clone();
         let poll_secs = match reader.client_type() {
             "qbittorrent" => clients.qbittorrent.as_ref().map(|q| q.poll_interval_secs),
             "sabnzbd" => clients.sabnzbd.as_ref().map(|s| s.poll_interval_secs),
@@ -367,7 +373,7 @@ pub async fn run_daemon(
                         if *sd.borrow() { break; }
                     }
                     _ = ticker.tick() => {
-                        if let Err(err) = poll_clients_once(&db, std::slice::from_ref(&reader)).await {
+                        if let Err(err) = poll_clients(&db, std::slice::from_ref(&reader), Some(&context)).await {
                             tracing::warn!(error = %err, "client polling cycle failed");
                         }
                     }
@@ -404,7 +410,7 @@ pub async fn run_daemon(
                     );
                     if s.kind == "sabnzbd" {
                         if let Some(reader) = ctx.grabber.managed_reader()
-                            && poll_clients_once(&ctx.db, &[reader]).await.is_err()
+                            && poll_clients(&ctx.db, &[reader], Some(&ctx)).await.is_err()
                         {
                             tracing::warn!("SABnzbd poll failed");
                         }
@@ -487,6 +493,14 @@ pub async fn run_daemon(
 
 /// Polls active [`ClientReader`] instances once, records snapshots, and updates grab states.
 pub async fn poll_clients_once(db: &Database, readers: &[Arc<dyn ClientReader>]) -> Result<()> {
+    poll_clients(db, readers, None).await
+}
+
+async fn poll_clients(
+    db: &Database,
+    readers: &[Arc<dyn ClientReader>],
+    context: Option<&AppContext>,
+) -> Result<()> {
     let grabs = db.active_grabs().await?;
     let mut failures = Vec::new();
 
@@ -526,7 +540,19 @@ pub async fn poll_clients_once(db: &Database, readers: &[Arc<dyn ClientReader>])
                     | ClientItemState::Paused => "downloading",
                 };
                 if g.state != target_state {
-                    db.reconcile_grab(g, target_state).await?;
+                    if let Some(ctx) = context.filter(|ctx| {
+                        target_state == "completed"
+                            && ctx.config.imports.enabled
+                            && !ctx.config.app.dry_run
+                            && g.dry_run == 0
+                            && g.media_id.is_some()
+                    }) {
+                        if let Err(error) = crate::importer::run(ctx, g, item).await {
+                            tracing::warn!(grab=g.id, error=?error,"Import deferred, will retry on next poll");
+                        }
+                    } else {
+                        db.reconcile_grab(g, target_state).await?;
+                    }
                 }
             }
         }
@@ -590,6 +616,104 @@ mod optional_plugin_tests {
         assert_eq!(ctx.api.dormant_plugins().await?, ["paused"]);
         assert!(db.list_grabs(10).await?.is_empty());
         assert!(db.get_release(1).await?.is_some());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod import_tests {
+    use super::*;
+    use crate::clients::{ClientItem, MockClient};
+    use std::{fs, os::unix::fs::MetadataExt};
+
+    #[tokio::test]
+    async fn completed_downloads_import_and_retry_safely() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let downloads = temp.path().join("downloads");
+        let library = temp.path().join("tv");
+        fs::create_dir(&library)?;
+        fs::create_dir(&downloads)?;
+        let mut config = Config::from_toml_str(&format!(
+            r#"
+            [app]
+            dry_run=false
+            [imports]
+            enabled=true
+            download_root="{}"
+            [[plugins]]
+            name="show-plugin"
+            path="{}/../../plugins/show-plugin/show_plugin.wasm"
+        "#,
+            downloads.display(),
+            env!("CARGO_MANIFEST_DIR")
+        ))?;
+        let db = Database::open_in_memory().await?;
+        db.upsert_library(library.to_str().unwrap(), "show-plugin")
+            .await?;
+        let media = db
+            .insert_media_item(
+                "show-plugin",
+                "show",
+                "Example",
+                true,
+                r#"{"first_air_date":"2008-01-01","status":"Ended"}"#,
+            )
+            .await?;
+        sqlx::query("INSERT INTO media_entities(media_id,parent_id,kind,value,air_date) SELECT media_id,id,'episode','99','2013-10-01' FROM media_entities WHERE media_id=? AND parent_id IS NULL").bind(media.id).execute(db.pool()).await?;
+        config.app.data_dir = temp.path().to_owned();
+        let ctx = AppContext::with_database(config, db.clone()).await?;
+        for (i, client) in ["sabnzbd", "qbittorrent"].into_iter().enumerate() {
+            let job = downloads.join(client);
+            fs::create_dir(&job)?;
+            let name = format!("Example.S01E0{}.1080p.mkv", i + 1);
+            let src = job.join(&name);
+            let sub = src.with_extension("en.srt");
+            fs::write(&src, b"video")?;
+            fs::write(&sub, b"subtitles")?;
+            let ino = src.metadata()?.ino();
+            let id = db
+                .insert_release_if_new("feed", &name, client, "now", "{}")
+                .await?
+                .unwrap();
+            db.insert_grab(id, media.id, client, Some(client), "grabbed", false)
+                .await?;
+            let reader = Arc::new(MockClient::new(client));
+            reader.set_history(vec![ClientItem {
+                content_path: Some(job.clone()),
+                client_type: client.into(),
+                client_ref: client.into(),
+                title: name.clone(),
+                state: ClientItemState::Completed,
+                progress: 1.0,
+            }]);
+            let readers: Vec<Arc<dyn ClientReader>> = vec![reader];
+            let dst = library.join("Example (2008-2013)/Season 01").join(&name);
+            if i == 0 {
+                fs::create_dir_all(dst.parent().unwrap())?;
+                fs::write(&dst, b"other")?;
+                poll_clients(&db, &readers, Some(&ctx)).await?;
+                assert_eq!(fs::read(&dst)?, b"other");
+                assert!(src.exists() && sub.exists());
+                assert_eq!(db.active_grabs().await?.len(), 1);
+                fs::remove_file(&dst)?;
+            }
+            poll_clients(&db, &readers, Some(&ctx)).await?;
+            assert_eq!(fs::read(&dst)?, b"video");
+            assert_eq!(dst.metadata()?.ino(), ino);
+            assert_eq!(fs::read(dst.with_extension("en.srt"))?, b"subtitles");
+            assert_eq!(job.exists(), i == 1);
+            assert_eq!(src.exists(), i == 1);
+            assert!(db.active_grabs().await?.is_empty());
+        }
+        assert_eq!(db.list_library_files(None).await?.len(), 2);
+        assert_eq!(
+            db.media_entities(media.id)
+                .await?
+                .iter()
+                .filter(|e| e.kind == "episode" && e.file_count == 1)
+                .count(),
+            2
+        );
         Ok(())
     }
 }

@@ -12,6 +12,47 @@ The host (`annatarr-core` / `annatarr`) handles configuration, SQLite persistenc
 - **Safe by default**: `app.dry_run = true` out of the box; no grabs are sent to qBittorrent or SABnzbd until explicitly disabled.
 - **Optional components**: `annatarr-web` is a separate binary speaking to `annatarr` solely over the Unix domain socket. Cargo features on `annatarr-core` (`fs-watch`, `qbittorrent`, `sabnzbd`, `torznab`, `api-http`) let you compile out unneeded modules.
 
+## Wasm concurrency
+
+The daemon defaults to one concurrent Wasm call per available CPU, up to four.
+To override this limit, set a positive value in the daemon configuration.
+
+```toml
+[wasm]
+max_concurrent_calls = 4
+```
+
+Library scans and feed evaluation share this limit with interactive plugin calls.
+Each call gets a fresh store and instance. A timed-out worker retains its slot
+until it stops. Lower the limit on memory-constrained hosts.
+
+The reference movie and show plugins use the SDK's optional `release-parser`
+feature for Unicode-aware release markers. A feed pass snapshots monitored items
+per plugin and catalog, evaluates releases concurrently, then records decisions
+and dispatches grabs in feed order. Library changes appear in the next snapshot.
+
+## Seerr requests
+
+The native Seerr plugin runs in the daemon. Set both environment variables on
+`annatarr` and restart it with the matching `annatarr-web` build.
+
+- `ANNATARR_SEERR_URL` is the instance base URL, for example
+  `http://127.0.0.1:5055` or `https://media.example.org/seerr`. Omit `/api/v1`.
+  Use HTTPS outside a trusted local network.
+- `ANNATARR_SEERR_API_KEY` is the Seerr API key. Supply it through your service
+  manager’s private environment. Keep it out of the web process and source control.
+
+Open **Requests** in the sidebar to review pending movies and TV shows. Choose
+**Approve** or **Deny** and confirm the decision. Approval can trigger downloads
+in Seerr even while Annatarr is in dry run. Decisions update Seerr directly.
+Local tracking requires a separate confirmation. Refresh the list after an uncertain
+response before attempting the decision again.
+
+Leave both variables unset to disable the integration. The daemon uses the
+[Seerr request API](https://github.com/seerr-team/seerr/blob/develop/server/routes/request.ts)
+and performs title lookups through the same instance. A failed title lookup
+shows the TMDB ID. The plugin does not follow redirects.
+
 ## Building & Testing
 
 Prerequisites: Rust toolchain with `wasm32-wasip2` target (`rustup target add wasm32-wasip2`). The configuration tests also require the Pkl CLI.
@@ -53,23 +94,55 @@ archive and checksum to the release, and adds the image link and pull command
 to GitHub's generated notes. Tags containing a hyphen, such as `v0.1.0-rc.1`,
 produce prereleases. Manual runs and branch pushes do not create releases.
 
-Build and run the headless daemon locally with Docker BuildKit:
+### Container with web UI
+
+The distroless image starts the daemon and web UI. Open http://127.0.0.1:8088
+and sign in as `admin` with the password you supplied. Publish only on loopback
+unless you have configured a secure reverse proxy. Pass `watch` as the container
+command to run just the daemon without a web password.
+
+| Container path | Purpose |
+| --- | --- |
+| `/config` | TOML configuration at `/config/config.toml`. Seed empty bind mounts from [the example](container/config.toml). |
+| `/data` | SQLite database, Unix socket and installed plugins |
+| `/media` | Writable library root. Use container paths such as `/media/movies` in the UI. |
+
+The default configuration enables dry-run mode and has no active plugins.
+Mount only library directories you want Annatarr to manage. Completed imports
+also require a download mount and explicit import configuration.
+
+#### Rootless Podman Quadlet
+
+Run these commands from the checkout in Bash. Edit the [Quadlet](container/annatarr.container)
+if your library is outside `~/Media`. The user namespace maps UID/GID 65532
+to your account, so your account needs write permission on the mounted paths.
+For a private image, authenticate Podman to GHCR first.
+
+```bash
+mkdir -p ~/.config/containers/systemd ~/.config/annatarr ~/.local/share/annatarr ~/Media
+cp -n container/config.toml ~/.config/annatarr/config.toml
+cp container/annatarr.container ~/.config/containers/systemd/
+read -rsp 'Web password: ' password && echo
+(umask 077 && printf 'ANNATARR_WEB_PASSWORD=%s\n' "$password" > ~/.config/annatarr.env)
+unset password
+systemctl --user daemon-reload
+systemctl --user start annatarr.service
+journalctl --user -u annatarr.service -f
+```
+
+#### Local Docker build
+
+Set `ANNATARR_WEB_PASSWORD` in your shell and ensure UID 65532 can write
+to the host media directory. Docker populates a fresh named config volume
+with the bundled TOML file.
 
 ```bash
 docker build -t annatarr:local .
-docker run -d --name annatarr -v annatarr-data:/data annatarr:local
-docker logs annatarr
+docker run -d --name annatarr -p 127.0.0.1:8088:8088 \
+  -e ANNATARR_WEB_PASSWORD -v annatarr-config:/config -v annatarr-data:/data \
+  -v "$HOME/Media:/media:rw" annatarr:local
 docker exec annatarr /usr/local/bin/annatarr plugins update movie-plugin
 ```
-
-The distroless image runs as UID/GID 65532. Keep `/data` writable by that
-user for SQLite, signed plugins and the API socket. The default configuration
-starts in dry-run mode without feeds or enabled plugins. To enable an installed
-plugin, edit a copy of [container/config.toml](container/config.toml) with its
-WASM path under `/data/plugins`, then recreate the container with the same
-volume and `-v "$PWD/config.toml:/config.toml:ro"`. Mount media paths separately.
-The image uses TOML and omits the Pkl CLI. Run the optional web binary separately
-with access to the shared socket and `--socket /data/annatarr.sock`.
 
 ## Running without plugins
 
@@ -116,6 +189,26 @@ To run against the normal configuration and persistent database, stop the demo
 and use `ANNATARR_WEB_PASSWORD='your-local-password' just webui` with the default
 socket. This runs pending migrations and starts configured polling. Back up the
 database before upgrading. Restarting a demo always starts fresh.
+
+## Named libraries
+
+Use **Library → Add library** or **Settings → Libraries** to create a named
+library. For example, select the Movies plugin and enter Kids Movies to create
+`/library/kids-movies`. Renaming it keeps the URL and ID stable. Expand a
+library in Settings to change its layout, monitoring and quality defaults or
+toggle metadata refresh. Credentials and provider selection remain per plugin.
+
+Each library owns its titles and watched folders. Choose the destination when
+adding a folder or browsing Discover. The same title can appear in multiple
+libraries, with independent monitoring and file matches. Feed processing still
+chooses one winner per release. An approved Seerr request can open the selected
+library’s add form for review. Seerr handles its own download destination.
+
+The first daemon startup after upgrading assigns existing titles and roots to
+each plugin’s default library. Movie and show URLs become `/library/movies` and
+`/library/tv-shows`. Existing plugin URLs redirect. Configured roots continue
+to use the default library. To remove a custom library, detach its folders,
+remove its tracked entries and type its name to confirm. Files stay on disk.
 
 ## Metadata providers
 
@@ -354,6 +447,55 @@ inside the daemon data directory, with file permissions 0600. Keep this file
 private and exclude it from shared backups. Dry run remains in effect until
 you explicitly set `app.dry_run` to false and restart the daemon.
 
+### Automatic imports
+
+Imports are off by default. Give the daemon access to the same absolute download
+paths as the clients. Use a dedicated download root separate from every library,
+and an existing writable library root for each plugin. Give each multi-file job
+its own directory. If using the systemd example below, move the library paths
+to `ReadWritePaths` and allow writes to downloads for cleanup.
+
+Set `app.dry_run = false` when ready to submit downloads and import them.
+Add the following to TOML, or use the equivalent block in `config.example.pkl`,
+then restart the daemon.
+
+```toml
+[imports]
+enabled = true
+download_root = "/downloads"
+method = "auto"
+fallback_to_copy = true
+```
+
+The daemon imports tracked jobs as they complete. Manual grabs without a
+media item and previously completed grabs are skipped. Original filenames are
+preserved, including matching subtitles such as `Episode.en.srt`.
+
+- A finished show uses `Show Title (2008-2013)/Season 01/`.
+- A show with no known end year uses `Show Title (2024-Present)/Season 01/`.
+- A movie uses `Movie Title (2024)/`.
+
+The show range uses the premiere and the latest known episode date for ended
+or cancelled shows. With no start year, the folder uses the title alone.
+Imports create folders as needed and leave existing folders in place.
+
+Automatic mode hardlinks qBittorrent files so seeding continues. It moves
+SABnzbd files by creating a hardlink and removing the original after verification
+and database updates. If linking is unavailable, the daemon can copy the file
+and compare its contents before cleanup. Set `fallback_to_copy = false` to
+defer imports when linking fails.
+
+Override `method` with `auto`, `move`, `hardlink` or `copy` under
+`[imports.qbittorrent]` or `[imports.sabnzbd]`. Only move removes originals
+by default. Set `cleanup` explicitly to override this. Removing torrent files
+interrupts seeding. For web-managed SABnzbd, use **Download clients → Advanced
+import settings** to override the file settings.
+
+A conflicting file, ambiguous library, or unidentified episode leaves the
+download in place for retry while the client reports the completed job.
+Check daemon logs for the reason. Cleanup removes verified originals and
+empty job directories only. Other files and the download root remain in place.
+
 ### File-based SABnzbd setup
 
 For a file-managed connection, edit the existing client section in `config.pkl`. Use the base URL of your
@@ -481,7 +623,7 @@ plugin-wide comparison until imported.
 
 ## File Ownership & Shared-Group Setup
 
-Hardlinks and read-only library observation require consistent POSIX permissions across `annatarr` and your download clients:
+Hardlinks and library observation require consistent POSIX permissions across `annatarr` and your download clients:
 
 ```bash
 # Create a shared media group and add service users

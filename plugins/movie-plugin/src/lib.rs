@@ -7,7 +7,7 @@
 #[path = "../../provider.rs"]
 mod provider;
 mod radarr;
-use std::sync::OnceLock;
+use annatarr_plugin_sdk::release;
 
 use annatarr_plugin_sdk::{
     Action, EnrichStageOutcome, EnrichState, FileInfo, HttpRequest, HttpResponse, MatchDecision,
@@ -15,69 +15,20 @@ use annatarr_plugin_sdk::{
     Step, Verdict, best_existing_quality, compare_quality, export_plugin, get_int, get_text, log,
     meets_cutoff, normalize_title,
 };
-use regex::Regex;
+
 use serde::{Deserialize, Serialize};
 
 /// Movie plugin implementation.
 pub struct MoviePlugin;
 
-fn re_year() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?:^|[.\s_(\[])(?P<year>(?:19|20)\d{2})(?:$|[.\s_)\]])")
-            .expect("valid movie year regex")
-    })
+fn resolution(title: &str) -> Option<(usize, &'static str)> {
+    release::token(title, &["2160p", "4k", "1080p", "720p"])
 }
 
-fn re_resolution() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:^|[.\s_\-\[])(?P<res>2160p|4k|1080p|720p)(?:$|[.\s_\-\]])")
-            .expect("valid movie resolution regex")
-    })
-}
-
-fn re_remux() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:^|[.\s_\-\[])remux(?:$|[.\s_\-\]])").expect("valid remux regex")
-    })
-}
-
-fn re_bluray() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:^|[.\s_\-\[])(?:blu-?ray|bdrip|brrip)(?:$|[.\s_\-\]])")
-            .expect("valid bluray regex")
-    })
-}
-
-fn re_tv_marker() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:^|[.\s_\-])(?:S\d{1,2}E\d{1,3}|\d{1,2}x\d{2,3})(?:$|[.\s_\-])")
-            .expect("valid tv marker regex")
-    })
-}
-
-fn re_release_group() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"-(?P<group>[A-Za-z0-9]{2,20})(?:\.[A-Za-z0-9]{2,4})?$")
-            .expect("valid movie release group regex")
-    })
-}
-
-fn detect_quality(title: &str) -> Option<String> {
-    let res = re_resolution()
-        .captures(title)
-        .and_then(|c| c.name("res"))
-        .map(|m| m.as_str().to_ascii_lowercase())?;
-
-    let is_remux = re_remux().is_match(title);
-    let is_bluray = re_bluray().is_match(title);
-
-    let label = match res.as_str() {
+fn detect_quality(title: &str, res: &str) -> Option<String> {
+    let is_bluray = release::token(title, &["bluray", "blu-ray", "bdrip", "brrip"]).is_some();
+    let is_remux = release::token(title, &["remux"]).is_some();
+    let label = match res {
         "2160p" | "4k" => {
             if is_remux {
                 "2160p-remux"
@@ -105,16 +56,6 @@ fn detect_quality(title: &str) -> Option<String> {
     };
 
     Some(label.to_owned())
-}
-
-fn detect_release_group(title: &str) -> Option<String> {
-    let caps = re_release_group().captures(title)?;
-    let group = caps.name("group")?.as_str();
-    let lower = group.to_ascii_lowercase();
-    if matches!(lower.as_str(), "dl" | "x264" | "x265" | "h264" | "h265") {
-        return None;
-    }
-    Some(group.to_owned())
 }
 
 fn clean_title(raw: &str) -> String {
@@ -245,18 +186,9 @@ impl MediaPlugin for MoviePlugin {
 
     fn parse_release(title: &str) -> ParsedRelease {
         let mut props = PropertyBuilder::new();
-        let mut year_match: Option<(usize, i64)> = None;
-
-        // Pick the last valid year match (e.g. "2001 A Space Odyssey 1968 1080p" -> 1968).
-        for caps in re_year().captures_iter(title) {
-            if let (Some(full), Some(y)) = (caps.get(0), caps.name("year"))
-                && let Ok(parsed_year) = y.as_str().parse::<i64>()
-            {
-                year_match = Some((full.start(), parsed_year));
-            }
-        }
-
-        let res_start = re_resolution().find(title).map(|m| m.start());
+        let year_match = release::movie_year(title);
+        let resolution = resolution(title);
+        let res_start = resolution.map(|(offset, _)| offset);
         let cut_idx = match (year_match, res_start) {
             (Some((y_idx, y)), Some(r_idx)) => {
                 props = props.int("year", y);
@@ -277,8 +209,8 @@ impl MediaPlugin for MoviePlugin {
 
         ParsedRelease {
             media_title,
-            quality: detect_quality(title),
-            release_group: detect_release_group(title),
+            quality: resolution.and_then(|(_, res)| detect_quality(title, res)),
+            release_group: release::release_group(title),
             properties: props.build(),
             raw: title.to_owned(),
         }
@@ -286,7 +218,10 @@ impl MediaPlugin for MoviePlugin {
 
     fn match_release(release: &ReleaseEntry, library: &[MediaItem]) -> MatchResult {
         let parsed = Self::parse_release(&release.title);
-        if re_tv_marker().is_match(&release.title) {
+        if release::find(&release.title, release::episode)
+            .or_else(|| release::find(&release.title, release::cross_episode))
+            .is_some()
+        {
             return MatchResult {
                 decision: MatchDecision::NoMatch,
                 matched_item: None,
@@ -559,7 +494,54 @@ mod tests {
     use super::*;
 
     #[test]
-    fn movie_regex_patterns_positive_and_negative() {
+    fn unicode_release_markers() {
+        for (raw, title, year, quality) in [
+            (
+                "千と千尋の神隠し.2001.1080p.BluRay",
+                "千と千尋の神隠し",
+                Some(2001),
+                "1080p-bluray",
+            ),
+            (
+                "Amélie\u{a0}2001\u{a0}1080p\u{a0}BluRay",
+                "Amélie",
+                Some(2001),
+                "1080p-bluray",
+            ),
+            (
+                "Москва　2020　2160p　REMUX",
+                "Москва",
+                Some(2020),
+                "2160p-remux",
+            ),
+            ("فيلم.٢٠٢٤.720p", "فيلم ٢٠٢٤", None, "720p-webdl"),
+            (
+                "🦊.2024.1080p.Blu-Ray-GRP",
+                "🦊",
+                Some(2024),
+                "1080p-bluray",
+            ),
+            (
+                "Cafe\u{301}.2024.720p.WEB-DL",
+                "Cafe\u{301}",
+                Some(2024),
+                "720p-webdl",
+            ),
+        ] {
+            let p = MoviePlugin::parse_release(raw);
+            assert_eq!(p.media_title, title);
+            assert_eq!(get_int(&p.properties, "year"), year);
+            assert_eq!(p.quality.as_deref(), Some(quality));
+        }
+        assert!(
+            MoviePlugin::parse_release("Café.2020.4K.BluRay")
+                .quality
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn movie_release_patterns_positive_and_negative() {
         let cases = [
             (
                 "Dune.2021.2160p.UHD.BluRay.REMUX.HEVC-FraMeSToR",
@@ -601,8 +583,10 @@ mod tests {
         }
 
         // Negative cases: TV marker rejected by match_release; non-year numbers ignored
-        assert!(!re_year().is_match("Movie.1080p.WEB-DL"));
-        assert!(re_tv_marker().is_match("Dune.Prophecy.S01E01.2024.1080p.WEB-DL"));
+        assert!(release::movie_year("Movie.1080p.WEB-DL").is_none());
+        assert!(
+            release::find("Dune.Prophecy.S01E01.2024.1080p.WEB-DL", release::episode).is_some()
+        );
     }
 
     #[test]

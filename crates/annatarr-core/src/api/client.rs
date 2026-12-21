@@ -127,6 +127,18 @@ impl UnixApiClient {
         self.call_json("POST", "/api/v1/connections", Some(request))
             .await
     }
+    pub async fn change_catalog(&self, change: &crate::catalog::Change) -> Result<bool> {
+        self.call_json("POST", "/api/v1/catalogs", Some(change))
+            .await
+    }
+
+    pub async fn seerr(
+        &self,
+        request: &super::service::seerr::Request,
+    ) -> Result<super::service::seerr::Reply> {
+        self.call_json("POST", "/api/v1/seerr", Some(request)).await
+    }
+
     pub async fn search(
         &self,
         request: &super::service::search::Request,

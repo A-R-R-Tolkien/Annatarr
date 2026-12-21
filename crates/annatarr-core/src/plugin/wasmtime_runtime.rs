@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
-use wasmtime::component::{Component, HasSelf, Linker, ResourceTable};
+use wasmtime::component::{Component, HasSelf, InstancePre, Linker, ResourceTable};
 use wasmtime::{Config as WasmConfig, Engine, Store, StoreLimits, StoreLimitsBuilder};
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
@@ -101,12 +101,11 @@ impl wit_host::Host for HostState {
 
 struct RegisteredPlugin {
     feeds: Vec<wire::Feed>,
-    loaded: LoadedPlugin,
+    loaded: Arc<LoadedPlugin>,
     policy: EffectivePolicy,
     tmdb_allowed: bool,
     external_tmdb: Option<super::EffectiveCredential>,
-    component: Component,
-    linker: Arc<Linker<HostState>>,
+    pre: InstancePre<HostState>,
     consecutive_failures: u32,
     disabled_due_to_errors: bool,
     last_error: Option<String>,
@@ -115,6 +114,8 @@ struct RegisteredPlugin {
 /// Wasmtime-backed [`PluginRuntime`].
 pub struct WasmtimeRuntime {
     engine: Engine,
+    slots: Arc<tokio::sync::Semaphore>,
+    concurrency: usize,
     limits: SandboxLimits,
     plugins: RwLock<BTreeMap<String, RegisteredPlugin>>,
     order: RwLock<Vec<String>>,
@@ -139,6 +140,18 @@ impl WasmtimeRuntime {
 
     /// Creates a new Wasmtime runtime with explicit sandbox limits.
     pub fn with_limits(limits: SandboxLimits) -> Result<Self> {
+        Self::with_concurrency(
+            limits,
+            crate::config::WasmConfig::default().max_concurrent_calls,
+        )
+    }
+
+    /// Creates a runtime with a single admission limit across all plugins.
+    pub fn with_concurrency(limits: SandboxLimits, concurrency: usize) -> Result<Self> {
+        anyhow::ensure!(
+            (1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&concurrency),
+            "invalid Wasm concurrency"
+        );
         let mut config = WasmConfig::new();
         config.wasm_component_model(true);
         config.consume_fuel(true);
@@ -162,6 +175,8 @@ impl WasmtimeRuntime {
 
         Ok(Self {
             engine,
+            slots: Arc::new(tokio::sync::Semaphore::new(concurrency)),
+            concurrency,
             limits,
             plugins: RwLock::new(BTreeMap::new()),
             order: RwLock::new(Vec::new()),
@@ -236,7 +251,7 @@ impl WasmtimeRuntime {
     fn snapshot_for_call(
         &self,
         plugin_name: &str,
-    ) -> Result<(Component, Arc<Linker<HostState>>, MediaSchema)> {
+    ) -> Result<(InstancePre<HostState>, Arc<LoadedPlugin>)> {
         let map = self
             .plugins
             .read()
@@ -250,47 +265,65 @@ impl WasmtimeRuntime {
                 entry.last_error.as_deref().unwrap_or("unknown error")
             );
         }
-        Ok((
-            entry.component.clone(),
-            Arc::clone(&entry.linker),
-            entry.loaded.schema.clone(),
-        ))
+        Ok((entry.pre.clone(), Arc::clone(&entry.loaded)))
     }
 
-    async fn run_sandboxed<T, F>(&self, plugin_name: &str, op_name: &str, f: F) -> Result<T>
+    async fn run_sandboxed<T, F>(
+        &self,
+        plugin_name: &str,
+        op_name: &str,
+        f: F,
+        validate: impl FnOnce(&MediaSchema, &mut T) -> Result<()> + Send,
+    ) -> Result<T>
     where
         T: Send + 'static,
         F: FnOnce(&mut Store<HostState>, &bindings::MediaPlugin) -> Result<T> + Send + 'static,
     {
-        self.run_component(plugin_name, op_name, move |store, raw| {
-            let instance = bindings::MediaPlugin::new(&mut *store, raw)
-                .map_err(|e| wt("instantiate media plugin", e))?;
-            f(store, &instance)
-        })
+        self.run_component(
+            plugin_name,
+            op_name,
+            move |store, raw| {
+                let instance = bindings::MediaPlugin::new(&mut *store, raw)
+                    .map_err(|e| wt("instantiate media plugin", e))?;
+                f(store, &instance)
+            },
+            validate,
+        )
         .await
     }
 
-    async fn run_component<T, F>(&self, plugin_name: &str, op_name: &str, f: F) -> Result<T>
+    async fn run_component<T, F>(
+        &self,
+        plugin_name: &str,
+        op_name: &str,
+        f: F,
+        validate: impl FnOnce(&MediaSchema, &mut T) -> Result<()> + Send,
+    ) -> Result<T>
     where
         T: Send + 'static,
         F: FnOnce(&mut Store<HostState>, &wasmtime::component::Instance) -> Result<T>
             + Send
             + 'static,
     {
-        let (component, linker, schema) = self.snapshot_for_call(plugin_name)?;
+        // Wait outside the guest deadline. The worker owns the permit so timeout
+        // or cancellation cannot free capacity while Wasm is still running.
+        let permit = self.slots.clone().acquire_owned().await?;
+        let (pre, loaded) = self.snapshot_for_call(plugin_name)?;
+        let values = loaded.schema.values.clone();
         let mut store = self.build_store(plugin_name)?;
         let timeout = self.limits.call_timeout;
 
         let join_handle = tokio::task::spawn_blocking(move || -> Result<T> {
-            let raw = linker
-                .instantiate(&mut store, &component)
+            let _permit = permit;
+            let raw = pre
+                .instantiate(&mut store)
                 .map_err(|e| wt("instantiate component", e))?;
-            if !schema.values.is_empty() {
+            if !values.is_empty() {
                 let configure = raw
                     .get_typed_func::<(Vec<(String, String)>,), ()>(&mut store, "configure")
                     .map_err(|e| wt("invalid configure export", e))?;
                 configure
-                    .call(&mut store, (schema.values.into_iter().collect(),))
+                    .call(&mut store, (values.into_iter().collect(),))
                     .map_err(|e| wt("configure failed", e))?;
             }
             f(&mut store, &raw)
@@ -307,6 +340,11 @@ impl WasmtimeRuntime {
             )),
         };
 
+        // Count a call as successful only after output validation.
+        let result = result.and_then(|mut output| {
+            validate(&loaded.schema, &mut output)?;
+            Ok(output)
+        });
         match &result {
             Ok(_) => self.record_success(plugin_name),
             Err(err) => self.record_failure(plugin_name, &err.to_string()),
@@ -318,6 +356,10 @@ impl WasmtimeRuntime {
 
 #[async_trait]
 impl PluginRuntime for WasmtimeRuntime {
+    fn concurrency(&self) -> usize {
+        self.concurrency
+    }
+
     fn discovery_sources(&self) -> Vec<discovery::Source> {
         let Ok(map) = self.plugins.read() else {
             return vec![];
@@ -363,27 +405,32 @@ impl PluginRuntime for WasmtimeRuntime {
             "feed has no active media plugin"
         );
         let feed = feed.to_owned();
-        self.run_component(name, "discover", move |store, raw| {
-            let provider = wire::DiscoveryPlugin::new(&mut *store, raw)
-                .map_err(|e| wt("discovery exports", e))?;
-            let responses = responses
-                .into_iter()
-                .map(|r| d::HttpResponse {
-                    id: r.id,
-                    status: r.status,
-                    body: r.body,
-                    error: r.error.map(|e| match e {
-                        FetchError::Timeout => d::FetchError::Timeout,
-                        FetchError::Blocked => d::FetchError::Blocked,
-                        FetchError::Network => d::FetchError::Network,
-                        FetchError::TooLarge => d::FetchError::TooLarge,
-                    }),
-                })
-                .collect::<Vec<_>>();
-            provider
-                .call_discover(store, &feed, number, &responses, &state)
-                .map_err(|e| wt("discover", e))
-        })
+        self.run_component(
+            name,
+            "discover",
+            move |store, raw| {
+                let provider = wire::DiscoveryPlugin::new(&mut *store, raw)
+                    .map_err(|e| wt("discovery exports", e))?;
+                let responses = responses
+                    .into_iter()
+                    .map(|r| d::HttpResponse {
+                        id: r.id,
+                        status: r.status,
+                        body: r.body,
+                        error: r.error.map(|e| match e {
+                            FetchError::Timeout => d::FetchError::Timeout,
+                            FetchError::Blocked => d::FetchError::Blocked,
+                            FetchError::Network => d::FetchError::Network,
+                            FetchError::TooLarge => d::FetchError::TooLarge,
+                        }),
+                    })
+                    .collect::<Vec<_>>();
+                provider
+                    .call_discover(store, &feed, number, &responses, &state)
+                    .map_err(|e| wt("discover", e))
+            },
+            |_, _| Ok(()),
+        )
         .await
     }
     async fn load_plugin(
@@ -421,18 +468,22 @@ impl PluginRuntime for WasmtimeRuntime {
         .await
         .context("component load task panicked")??;
 
-        let linker = Arc::new(self.build_plugin_linker()?);
+        let pre = self
+            .build_plugin_linker()?
+            .instantiate_pre(&component)
+            .map_err(|e| wt("link component", e))?;
+        let permit = self.slots.clone().acquire_owned().await?;
         let mut store = self.build_store(&cfg.name)?;
-        let comp_clone = component.clone();
-        let linker_clone = Arc::clone(&linker);
+        let prepared = pre.clone();
         let plugin_name = cfg.name.clone();
 
         let discovery_role = manifest.capabilities.discover.is_some();
         let (mut schema, feeds) = tokio::time::timeout(
             self.limits.call_timeout,
             tokio::task::spawn_blocking(move || -> Result<(MediaSchema, Vec<wire::Feed>)> {
-                let component_instance = linker_clone
-                    .instantiate(&mut store, &comp_clone)
+                let _permit = permit;
+                let component_instance = prepared
+                    .instantiate(&mut store)
                     .map_err(|e| wt("component instantiation failed", e))?;
                 if discovery_role {
                     let provider = wire::DiscoveryPlugin::new(&mut store, &component_instance)
@@ -525,12 +576,11 @@ impl PluginRuntime for WasmtimeRuntime {
                 cfg.name.clone(),
                 RegisteredPlugin {
                     feeds,
-                    loaded: loaded.clone(),
+                    loaded: Arc::new(loaded.clone()),
                     tmdb_allowed,
                     external_tmdb: policy.credentials.get("tmdb").cloned(),
                     policy,
-                    component,
-                    linker,
+                    pre,
                     consecutive_failures: 0,
                     disabled_due_to_errors: false,
                     last_error: None,
@@ -570,24 +620,21 @@ impl PluginRuntime for WasmtimeRuntime {
     }
 
     async fn parse_release(&self, plugin: &str, title: &str) -> Result<ParsedRelease> {
-        let (_, _, schema) = self.snapshot_for_call(plugin)?;
         let title_owned = title.to_owned();
         let pname = plugin.to_owned();
 
-        let mut parsed = self
-            .run_sandboxed(plugin, "parse_release", move |store, instance| {
+        self.run_sandboxed(
+            plugin,
+            "parse_release",
+            move |store, instance| {
                 let raw = instance
                     .call_parse_release(store, &title_owned)
                     .map_err(|e| wt(format!("plugin '{pname}' parse_release trapped"), e))?;
                 Ok(from_wit_parsed(raw))
-            })
-            .await?;
-
-        if let Err(err) = validate_parsed_release(plugin, &schema, &mut parsed) {
-            self.record_failure(plugin, &err.to_string());
-            return Err(err);
-        }
-        Ok(parsed)
+            },
+            |schema, parsed| validate_parsed_release(plugin, schema, parsed),
+        )
+        .await
     }
 
     async fn match_release(
@@ -596,28 +643,22 @@ impl PluginRuntime for WasmtimeRuntime {
         release: &ReleaseEntry,
         library: &[MediaItem],
     ) -> Result<MatchResult> {
-        let (_, _, schema) = self.snapshot_for_call(plugin)?;
-        let release_owned = release.clone();
-        let library_owned = library.to_vec();
+        let wit_rel = to_wit_release(release);
+        let wit_lib: Vec<_> = library.iter().map(to_wit_item).collect();
         let pname = plugin.to_owned();
 
-        let mut matched = self
-            .run_sandboxed(plugin, "match_release", move |store, instance| {
-                let wit_rel = to_wit_release(&release_owned);
-                let wit_lib: Vec<wit_types::MediaItem> =
-                    library_owned.iter().map(to_wit_item).collect();
+        self.run_sandboxed(
+            plugin,
+            "match_release",
+            move |store, instance| {
                 let raw = instance
                     .call_match_release(store, &wit_rel, &wit_lib)
                     .map_err(|e| wt(format!("plugin '{pname}' match_release trapped"), e))?;
                 Ok(from_wit_match(raw))
-            })
-            .await?;
-
-        if let Err(err) = validate_match_result(plugin, &schema, library, &mut matched) {
-            self.record_failure(plugin, &err.to_string());
-            return Err(err);
-        }
-        Ok(matched)
+            },
+            |schema, matched| validate_match_result(plugin, schema, library, matched),
+        )
+        .await
     }
 
     async fn evaluate(
@@ -628,31 +669,24 @@ impl PluginRuntime for WasmtimeRuntime {
         item: &MediaItem,
         existing: &[FileInfo],
     ) -> Result<Verdict> {
-        let release_owned = release.clone();
-        let parsed_owned = parsed.clone();
-        let item_owned = item.clone();
-        let existing_owned = existing.to_vec();
+        let wit_rel = to_wit_release(release);
+        let wit_parsed = to_wit_parsed(parsed);
+        let wit_item = to_wit_item(item);
+        let wit_files: Vec<_> = existing.iter().map(to_wit_file).collect();
         let pname = plugin.to_owned();
 
-        let verdict = self
-            .run_sandboxed(plugin, "evaluate", move |store, instance| {
-                let wit_rel = to_wit_release(&release_owned);
-                let wit_parsed = to_wit_parsed(&parsed_owned);
-                let wit_item = to_wit_item(&item_owned);
-                let wit_files: Vec<wit_types::FileInfo> =
-                    existing_owned.iter().map(to_wit_file).collect();
+        self.run_sandboxed(
+            plugin,
+            "evaluate",
+            move |store, instance| {
                 let raw = instance
                     .call_evaluate(store, &wit_rel, &wit_parsed, &wit_item, &wit_files)
                     .map_err(|e| wt(format!("plugin '{pname}' evaluate trapped"), e))?;
                 Ok(from_wit_verdict(raw))
-            })
-            .await?;
-
-        if let Err(err) = validate_verdict(&verdict) {
-            self.record_failure(plugin, &err.to_string());
-            return Err(err);
-        }
-        Ok(verdict)
+            },
+            |_, verdict| validate_verdict(verdict),
+        )
+        .await
     }
 
     async fn enrich_step(
@@ -662,30 +696,24 @@ impl PluginRuntime for WasmtimeRuntime {
         state: Option<&[u8]>,
         responses: &[HttpResponse],
     ) -> Result<EnrichStep> {
-        let (_, _, schema) = self.snapshot_for_call(plugin)?;
-        let item_owned = item.clone();
+        let wit_item = to_wit_item(item);
         let state_owned = state.map(|s| s.to_vec());
-        let responses_owned = responses.to_vec();
+        let wit_resps: Vec<_> = responses.iter().map(to_wit_response).collect();
         let pname = plugin.to_owned();
 
-        let mut step = self
-            .run_sandboxed(plugin, "enrich_step", move |store, instance| {
-                let wit_item = to_wit_item(&item_owned);
-                let wit_resps: Vec<wit_enrich::HttpResponse> =
-                    responses_owned.iter().map(to_wit_response).collect();
+        self.run_sandboxed(
+            plugin,
+            "enrich_step",
+            move |store, instance| {
                 let raw = instance
                     .annatarr_plugin_enrich()
                     .call_enrich_step(store, &wit_item, state_owned.as_deref(), &wit_resps)
                     .map_err(|e| wt(format!("plugin '{pname}' enrich_step trapped"), e))?;
                 Ok(from_wit_step(raw))
-            })
-            .await?;
-
-        if let Err(err) = validate_enrich_step(plugin, &schema, &mut step) {
-            self.record_failure(plugin, &err.to_string());
-            return Err(err);
-        }
-        Ok(step)
+            },
+            |schema, step| validate_enrich_step(plugin, schema, step),
+        )
+        .await
     }
 
     fn tmdb_consumers(&self) -> Vec<(String, String, bool)> {
@@ -715,7 +743,8 @@ impl PluginRuntime for WasmtimeRuntime {
             } else {
                 p.policy.credentials.remove("tmdb");
             }
-            p.loaded.effective_credentials = p.policy.credentials.keys().cloned().collect();
+            Arc::make_mut(&mut p.loaded).effective_credentials =
+                p.policy.credentials.keys().cloned().collect();
         }
         Ok(())
     }
@@ -725,7 +754,8 @@ impl PluginRuntime for WasmtimeRuntime {
             .plugins
             .write()
             .map_err(|_| anyhow::anyhow!("plugin registry lock poisoned"))?;
-        let schema = &mut map.get_mut(name).context("unknown plugin")?.loaded.schema;
+        let entry = map.get_mut(name).context("unknown plugin")?;
+        let schema = &mut Arc::make_mut(&mut entry.loaded).schema;
         schema.values = schema.preferences(values)?;
         Ok(())
     }
@@ -760,7 +790,7 @@ impl PluginRuntime for WasmtimeRuntime {
         if entry.disabled_due_to_errors || !entry.feeds.is_empty() {
             return None;
         }
-        Some((entry.loaded.clone(), entry.policy.clone()))
+        Some(((*entry.loaded).clone(), entry.policy.clone()))
     }
 
     fn list_loaded(&self) -> Vec<LoadedPlugin> {
@@ -774,7 +804,7 @@ impl PluginRuntime for WasmtimeRuntime {
             .iter()
             .filter_map(|name| map.get(name))
             .filter(|entry| !entry.disabled_due_to_errors && entry.feeds.is_empty())
-            .map(|entry| entry.loaded.clone())
+            .map(|entry| (*entry.loaded).clone())
             .collect()
     }
 }
@@ -947,5 +977,46 @@ fn from_wit_step(raw: wit_enrich::Step) -> EnrichStep {
             EnrichStep::Done(props.into_iter().map(from_wit_prop).collect())
         }
         wit_enrich::Step::Failed(msg) => EnrichStep::Failed(msg),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancelled_call_holds_slot_until_worker_exits() -> Result<()> {
+        let runtime = WasmtimeRuntime::with_concurrency(Default::default(), 1)?;
+        let cfg = PluginConfig {
+            name: "sandbox-test-plugin".into(),
+            path: std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../plugins/sandbox-test-plugin/sandbox_test_plugin.wasm"),
+            enabled: true,
+            settings: Default::default(),
+            grants: Default::default(),
+        };
+        runtime.load_plugin(&cfg, &BTreeMap::new()).await?;
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (finish, wait) = std::sync::mpsc::channel();
+        let call = runtime.run_component(
+            &cfg.name,
+            "test",
+            move |_, _| {
+                let _ = started.send(());
+                wait.recv_timeout(Duration::from_secs(5))?;
+                Ok(())
+            },
+            |_, _| Ok(()),
+        );
+        tokio::select! {
+            result = call => panic!("worker stopped early: {result:?}"),
+            result = ready => result?,
+        }
+        // select! has dropped the caller, but spawn_blocking is still active.
+        assert_eq!(runtime.slots.available_permits(), 0);
+        finish.send(())?;
+        runtime.parse_release(&cfg.name, "Clean.Release").await?;
+        assert_eq!(runtime.slots.available_permits(), 1);
+        Ok(())
     }
 }

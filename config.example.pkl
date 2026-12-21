@@ -1,6 +1,9 @@
 amends "config/annatarr.pkl"
 
 // Keep dry_run enabled until you are ready to submit downloads.
+// Optional override. Defaults to available CPUs, capped at four.
+// wasm = new Wasm { max_concurrent_calls = 4 }
+
 app {
   data_dir = "./data"
   dry_run = true
@@ -78,4 +81,14 @@ clients {
 definitions {
   dir = "./data/indexers"
   pinned_key_env = "ANNATARR_DEFINITIONS_KEY"
+}
+
+// Only import tracked downloads with app.dry_run = false.
+imports {
+  enabled = false
+  download_root = "/downloads"
+  method = "auto"
+  fallback_to_copy = true
+  // qbittorrent { method = "hardlink"; cleanup = false }
+  // sabnzbd { method = "move"; cleanup = true }
 }

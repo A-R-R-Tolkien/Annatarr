@@ -35,6 +35,12 @@ impl std::error::Error for ConfigValidationError {}
 /// Top-level `annatarr` configuration parsed from Pkl or TOML.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Config {
+    /// Runtime limits shared across plugins.
+    #[serde(default)]
+    pub wasm: WasmConfig,
+    /// Completed download policy.
+    #[serde(default, alias = "import")]
+    pub imports: crate::importer::Imports,
     /// General application settings.
     #[serde(default)]
     pub app: AppConfig,
@@ -59,6 +65,23 @@ pub struct Config {
     /// Indexer definition storage and update settings.
     #[serde(default)]
     pub definitions: DefinitionsConfig,
+}
+
+/// Limits on simultaneous sandbox invocations.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WasmConfig {
+    /// Number of calls allowed across all plugins, including timed-out workers.
+    pub max_concurrent_calls: usize,
+}
+
+impl Default for WasmConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrent_calls: std::thread::available_parallelism()
+                .map_or(1, |n| n.get().min(4)),
+        }
+    }
 }
 
 /// General daemon and policy settings.
@@ -400,7 +423,19 @@ impl Config {
     /// Validates all configuration sections and returns every problem in one error.
     pub fn validate(&self) -> std::result::Result<(), ConfigValidationError> {
         let mut errors = Vec::new();
+        if self.imports.enabled
+            && !self
+                .imports
+                .download_root
+                .as_ref()
+                .is_some_and(|p| p.is_absolute() && p.parent().is_some())
+        {
+            errors.push("imports.download_root must be an absolute directory below /".into());
+        }
 
+        if !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&self.wasm.max_concurrent_calls) {
+            errors.push("wasm.max_concurrent_calls must be a positive semaphore capacity".into());
+        }
         self.validate_app(&mut errors);
         self.validate_api(&mut errors);
         self.validate_plugins(&mut errors);

@@ -12,6 +12,8 @@ pub struct Spec {
     pub enabled: bool,
     pub priority: u8,
     pub interval: u32,
+    #[serde(default)]
+    pub import_options: crate::importer::ClientOptions,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -408,6 +410,7 @@ async fn connection_sab_lifecycle() -> Result<()> {
         category: "movies".into(),
         priority: 10,
         interval: 30,
+        import_options: Default::default(),
         enabled: true,
     };
     let save = |spec: &Spec, key: &str, editing| Request::Save {

@@ -3,6 +3,10 @@
 # Secrets must ALWAYS be supplied via environment variables (*_env) or files (*_file),
 # never as literal strings in this file.
 
+# Optional override. Defaults to available CPUs, capped at four.
+# [wasm]
+# max_concurrent_calls = 4
+
 [app]
 # Directory where SQLite database, unix socket, and runtime state are stored.
 data_dir = "./data"
@@ -41,7 +45,7 @@ kind = "torznab"
 api_key_env = "EXAMPLE_INDEXER_KEY"
 poll_interval_secs = 900
 
-# Library folders observed read-only by the filesystem watcher (v1 never moves or renames files).
+# The watcher observes these folders. Optional completed imports write into them.
 # Libraries bind to plugins by name, keeping the host completely media-type agnostic.
 [[library]]
 path = "./data/library/shows"
@@ -101,3 +105,18 @@ dir = "./data/indexers"
 # source = "https://example.com/annatarr-indexers/index.json"
 pinned_key_env = "ANNATARR_DEFINITIONS_KEY"
 auto_update = false
+
+# Only import tracked downloads with app.dry_run = false.
+[imports]
+enabled = false
+download_root = "/downloads"
+method = "auto"
+fallback_to_copy = true
+
+[imports.qbittorrent]
+# method = "hardlink"
+# cleanup = false
+
+[imports.sabnzbd]
+# method = "move"
+# cleanup = true

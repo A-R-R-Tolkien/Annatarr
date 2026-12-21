@@ -197,3 +197,33 @@ async fn discovery_is_independent_and_replays_tmdb() -> anyhow::Result<()> {
     assert_eq!(page.items[0].year, Some(2000));
     Ok(())
 }
+
+#[tokio::test]
+async fn concurrent_invalid_outputs_count_as_failures() -> anyhow::Result<()> {
+    let runtime = WasmtimeRuntime::with_concurrency(
+        SandboxLimits {
+            max_consecutive_failures: 2,
+            ..Default::default()
+        },
+        2,
+    )?;
+    let cfg = sandbox_config();
+    runtime.load_plugin(&cfg, &BTreeMap::new()).await?;
+    let (a, b) = tokio::join!(
+        runtime.parse_release(&cfg.name, "__UNDECLARED_QUALITY__"),
+        runtime.parse_release(&cfg.name, "__UNDECLARED_QUALITY__"),
+    );
+    assert!(a.is_err() && b.is_err());
+    assert!(runtime.plugin_statuses()[0].disabled_due_to_errors);
+    Ok(())
+}
+
+#[test]
+fn wasm_concurrency_has_a_bounded_default_and_rejects_zero() {
+    use annatarr_core::config::Config;
+    assert!((1..=4).contains(&Config::default().wasm.max_concurrent_calls));
+    assert!(Config::from_toml_str("[wasm]\nmax_concurrent_calls = 0").is_err());
+    assert!(WasmtimeRuntime::with_concurrency(Default::default(), 0).is_err());
+    let cfg = Config::from_toml_str("[wasm]\nmax_concurrent_calls = 2").unwrap();
+    assert_eq!(cfg.wasm.max_concurrent_calls, 2);
+}

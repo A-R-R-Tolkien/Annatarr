@@ -2,6 +2,8 @@
 
 pub mod connections;
 pub mod search;
+#[path = "../../../../plugins/seerr/service.rs"]
+pub mod seerr;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -126,6 +128,10 @@ pub struct QueueSnapshotResponse {
 pub struct LibrarySummary {
     #[serde(default)]
     pub has_discovery: bool,
+    #[serde(default)]
+    pub has_seerr: bool,
+    #[serde(default)]
+    pub catalogs: Vec<crate::catalog::Catalog>,
     pub counts: BTreeMap<String, i64>,
     pub bytes: i64,
     pub downloads: i64,
@@ -199,6 +205,7 @@ pub struct ApiService {
     pipeline: Arc<Pipeline>,
     client_readers: Vec<Arc<dyn ClientReader>>,
     indexer_keys: BTreeMap<String, SecretString>,
+    pub(crate) seerr: Option<seerr::Plugin>,
     connections: Mutex<Vec<connections::Saved>>,
     search_cache: Mutex<search::Cache>,
     settings_lock: tokio::sync::Mutex<()>,
@@ -227,6 +234,7 @@ impl ApiService {
             pipeline,
             client_readers,
             indexer_keys,
+            seerr: None,
             connections: Mutex::default(),
             search_cache: Mutex::default(),
             settings_lock: tokio::sync::Mutex::new(()),
@@ -390,6 +398,16 @@ impl ApiService {
                 Ok(request) => ApiResponse::json(200, &self.connections(request).await),
                 Err(_) => ApiResponse::err(400, "Invalid connection request"),
             },
+            ("POST", "/api/v1/seerr") => match serde_json::from_slice(body) {
+                Ok(request) => {
+                    let reply = match &self.seerr {
+                        Some(plugin) => plugin.run(request).await,
+                        None => seerr::Reply::Disabled,
+                    };
+                    ApiResponse::json(200, &reply)
+                }
+                Err(_) => ApiResponse::err(400, "Invalid Seerr request"),
+            },
             ("POST", "/api/v1/search") => self.search_response(body).await,
             ("GET", "/api/v1/health") => ApiResponse::json(
                 200,
@@ -438,6 +456,19 @@ impl ApiService {
                 {
                     Ok(page) => ApiResponse::json(200, &page),
                     Err(_) => ApiResponse::err(502, "Discovery provider unavailable"),
+                }
+            }
+            ("POST", "/api/v1/catalogs") => {
+                let Ok(change) = serde_json::from_slice(body) else {
+                    return ApiResponse::err(400, "Invalid library settings");
+                };
+                match self
+                    .db
+                    .change_catalog(&self.runtime.list_loaded(), change)
+                    .await
+                {
+                    Ok(()) => ApiResponse::json(200, &true),
+                    Err(err) => ApiResponse::err(400, err.to_string()),
                 }
             }
             ("GET", "/api/v1/schemas") => ApiResponse::json(200, &self.runtime.list_loaded()),
@@ -697,20 +728,31 @@ impl ApiService {
         }
     }
 
+    async fn resolve_catalog(&self, key: &str) -> Result<crate::catalog::Catalog> {
+        let plugins = self.runtime.list_loaded();
+        self.db
+            .catalogs(&plugins)
+            .await?
+            .into_iter()
+            .find(|c| c.slug == key || (c.is_default && c.plugin_name == key))
+            .context("Unknown library or disabled plugin")
+    }
+
     /// Creates a media item validated against its plugin's schema.
     pub async fn create_media(&self, req: CreateMediaRequest) -> Result<MediaItemRow> {
         if req.title.trim().is_empty() {
             anyhow::bail!("media title must not be empty");
         }
+        let catalog = self.resolve_catalog(&req.plugin_name).await?;
         let (loaded, _pol) = self
             .runtime
-            .get_loaded(&req.plugin_name)
+            .get_loaded(&catalog.plugin_name)
             .ok_or_else(|| anyhow::anyhow!("unknown or disabled plugin '{}'", req.plugin_name))?;
 
         let validated_props = validate_item_properties_json(&loaded.schema, &req.properties, true)?;
         let props_json = serde_json::to_string(&validated_props)?;
         let title = if loaded.schema.media_type == "movie" {
-            let existing = self.db.list_media_items(Some(&loaded.name)).await?;
+            let existing = self.db.list_media_items(Some(&catalog.slug)).await?;
             crate::library_scan::library_title(
                 &existing,
                 &loaded.schema,
@@ -722,8 +764,8 @@ impl ApiService {
         };
         let row = self
             .db
-            .insert_media_item(
-                &loaded.name,
+            .insert_in_catalog(
+                &catalog,
                 &loaded.schema.media_type,
                 &title,
                 req.monitored,
@@ -731,7 +773,7 @@ impl ApiService {
             )
             .await?;
 
-        if req.enrich {
+        if req.enrich && catalog.metadata_enabled {
             match run_enrichment(&self.db, self.runtime.as_ref(), &self.fetcher, row.id).await {
                 Ok(enriched) => return Ok(enriched),
                 Err(err) => {
@@ -890,6 +932,7 @@ impl ApiService {
             "DELETE FROM media_items WHERE plugin_name = ?",
             "DELETE FROM library_files WHERE plugin_name = ?",
             "DELETE FROM libraries WHERE plugin_name = ?",
+            "DELETE FROM catalogs WHERE plugin_name = ?",
             "DELETE FROM plugin_settings WHERE plugin_name = ?",
         ] {
             sqlx::query(statement).bind(name).execute(&mut *tx).await?;
@@ -1004,7 +1047,7 @@ impl ApiService {
 
     pub async fn library_summary(&self) -> Result<LibrarySummary> {
         let counts = sqlx::query_as::<_, (String, i64)>(
-            "SELECT plugin_name,COUNT(*) FROM media_items GROUP BY plugin_name",
+            "SELECT library_slug,COUNT(*) FROM catalog_media GROUP BY library_slug",
         )
         .fetch_all(self.db.pool())
         .await?
@@ -1017,6 +1060,8 @@ impl ApiService {
         .fetch_one(self.db.pool())
         .await?;
         Ok(LibrarySummary {
+            catalogs: self.db.catalogs(&self.runtime.list_loaded()).await?,
+            has_seerr: self.seerr.is_some(),
             has_discovery: !self.runtime.discovery_sources().is_empty(),
             counts,
             bytes,
@@ -1027,12 +1072,12 @@ impl ApiService {
     /// Bound the response to the five newest titles in each enabled library.
     pub async fn recent_items(&self) -> Result<Vec<MediaItemRow>> {
         let mut rows = Vec::new();
-        for plugin in self.runtime.list_loaded() {
+        for catalog in self.db.catalogs(&self.runtime.list_loaded()).await? {
             rows.extend(
                 sqlx::query_as::<_, MediaItemRow>(
-                    "SELECT * FROM media_items WHERE plugin_name=? ORDER BY id DESC LIMIT 5",
+                    "SELECT * FROM catalog_media WHERE catalog_id=? ORDER BY id DESC LIMIT 5",
                 )
-                .bind(plugin.name)
+                .bind(catalog.id)
                 .fetch_all(self.db.pool())
                 .await?,
             );
@@ -1074,9 +1119,10 @@ impl ApiService {
         if raw_path.is_empty() {
             bail!("library path must not be empty");
         }
+        let catalog = self.resolve_catalog(&req.plugin_name).await?;
         let (loaded, _) = self
             .runtime
-            .get_loaded(&req.plugin_name)
+            .get_loaded(&catalog.plugin_name)
             .ok_or_else(|| anyhow::anyhow!("unknown or disabled plugin '{}'", req.plugin_name))?;
 
         let path_buf = PathBuf::from(raw_path);
@@ -1094,7 +1140,7 @@ impl ApiService {
         })?;
         let canonical_str = canonical.to_string_lossy().into_owned();
 
-        let row = self.db.upsert_library(&canonical_str, &loaded.name).await?;
+        let row = self.db.attach_root(&canonical_str, &catalog).await?;
 
         if let Ok(guard) = self.watcher_tx.lock()
             && let Some(tx) = guard.as_ref()

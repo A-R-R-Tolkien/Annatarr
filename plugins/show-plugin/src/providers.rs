@@ -78,7 +78,7 @@ fn details(resps: &[HttpResponse], id: u64, maze: bool) -> Result<Outcome<Stage>
             props = props.text("tvdb_id", tvdb.to_string());
         }
         let summary = show.summary.map(|s| {
-            Regex::new("<[^>]*>")
+            regex_lite::Regex::new("<[^>]*>")
                 .unwrap()
                 .replace_all(&s, "")
                 .into_owned()

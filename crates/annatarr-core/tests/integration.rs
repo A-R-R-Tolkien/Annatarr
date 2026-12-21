@@ -330,3 +330,81 @@ async fn embedded_settings_change_wasm_policy_and_survive_restart() -> anyhow::R
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn scan_batches_preserve_quality_and_import_only_once() -> anyhow::Result<()> {
+    use annatarr_core::library_scan::import_discovered_for_library;
+    let db = Database::open_in_memory().await?;
+    let runtime = WasmtimeRuntime::with_concurrency(Default::default(), 3)?;
+    let cfg = show_plugin_config();
+    runtime.load_plugin(&cfg, &BTreeMap::new()).await?;
+    let root = tempfile::tempdir()?;
+    let library = db
+        .upsert_library(root.path().to_str().unwrap(), &cfg.name)
+        .await?;
+    for episode in 1..=65 {
+        std::fs::write(
+            root.path()
+                .join(format!("東京.S01E{episode:02}.720p.HDTV.mkv")),
+            b"video",
+        )?;
+    }
+    std::fs::write(root.path().join("東京.S01E01.720p.HDTV.nfo"), b"sidecar")?;
+    assert_eq!(
+        import_discovered_for_library(&db, &runtime, library.id).await?,
+        (66, 1)
+    );
+    assert_eq!(
+        import_discovered_for_library(&db, &runtime, library.id).await?,
+        (66, 0)
+    );
+    let files = db.list_library_files_for_plugin(&cfg.name).await?;
+    assert_eq!(files.len(), 66);
+    for file in files {
+        let expected = file.file_path.ends_with(".mkv").then_some("720p-hdtv");
+        assert_eq!(file.quality.as_deref(), expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn concurrent_matching_keeps_feed_order_and_grab_cap() -> anyhow::Result<()> {
+    let db = Database::open_in_memory().await?;
+    let runtime = Arc::new(WasmtimeRuntime::with_concurrency(Default::default(), 2)?);
+    let show = show_plugin_config();
+    let mut movie = show.clone();
+    movie.name = "movie-plugin".into();
+    movie.path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../plugins/movie-plugin/movie_plugin.wasm");
+    runtime.load_plugin(&show, &BTreeMap::new()).await?;
+    runtime.load_plugin(&movie, &BTreeMap::new()).await?;
+    db.insert_media_item(&show.name, "show", "Magnet Show", true, "{}")
+        .await?;
+    let feed = parse_feed_bytes(
+        "sample",
+        include_bytes!("../../../tests/fixtures/rss_sample.xml"),
+    )?;
+    let mut releases = store_parsed_items(&db, "sample", feed).await?;
+    // Both candidates qualify and use the mock client's local magnet path.
+    let magnet = releases
+        .iter()
+        .find(|r| r.link.starts_with("magnet:"))
+        .unwrap()
+        .link
+        .clone();
+    for (i, row) in releases.iter_mut().enumerate() {
+        row.link = magnet.clone();
+        row.title = format!("Magnet.Show.S01E0{}.720p.WEB-DL", i + 1);
+    }
+    let fetcher = Arc::new(SafeHttpFetcher::new(db.clone(), Redactor::new()));
+    let mock = Arc::new(MockClient::new("mock"));
+    let grabber = Arc::new(Grabber::new(db.clone(), fetcher, vec![mock.clone()], false));
+    let pipeline = Pipeline::new(db.clone(), runtime, grabber, 1);
+    let summary = pipeline.process_releases(&releases, None, &[]).await?;
+    assert_eq!(summary.candidates_recorded, 4);
+    assert_eq!(db.list_candidates(10).await?.len(), 4);
+    assert_eq!(summary.grabs_dispatched, 1);
+    assert_eq!(mock.submitted_payloads().len(), 1);
+    assert_eq!(db.list_grabs(10).await?[0].release_id, releases[0].id);
+    Ok(())
+}

@@ -1,99 +1,34 @@
 //! Reference TV show plugin for `annatarr`.
 //!
 //! Pure WASM component with zero IO: declares the `show` schema, parses TV
-//! episode release titles with compiled regular expressions, matches against
+//! episode release titles with shared release markers, matches against
 //! monitored shows, and evaluates quality upgrades.
 
 #[path = "../../provider.rs"]
 mod provider;
 mod providers;
 mod tmdb;
-use std::sync::OnceLock;
+use annatarr_plugin_sdk::release;
 
 use annatarr_plugin_sdk::{
     Action, FileInfo, MatchDecision, MatchResult, MediaItem, MediaPlugin, MediaSchema,
     ParsedRelease, PropertyBuilder, ReleaseEntry, Verdict, best_existing_quality, compare_quality,
     export_plugin, get_int, get_text, log, meets_cutoff, normalize_title,
 };
-use regex::Regex;
 
 /// TV show plugin implementation.
 pub struct ShowPlugin;
 
-fn re_sxxeyy() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:^|[.\s_\-])S(?P<season>\d{1,2})E(?P<episode>\d{1,3})(?:[-+]?E\d{1,3})*(?:$|[.\s_\-])")
-            .expect("valid SxxEyy regex")
-    })
+fn resolution(title: &str) -> Option<(usize, &'static str)> {
+    release::token(title, &["2160p", "4k", "1080p", "720p", "480p"])
 }
 
-fn re_nxnn() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:^|[.\s_\-])(?P<season>\d{1,2})x(?P<episode>\d{2,3})(?:$|[.\s_\-])")
-            .expect("valid NxNN regex")
-    })
-}
-
-fn re_daily() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?:^|[.\s_\-])(?P<year>(?:19|20)\d{2})[.\-](?P<month>\d{2})[.\-](?P<day>\d{2})(?:$|[.\s_\-])")
-            .expect("valid daily date regex")
-    })
-}
-
-fn re_resolution() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:^|[.\s_\-\[])(?P<res>2160p|4k|1080p|720p|480p)(?:$|[.\s_\-\]])")
-            .expect("valid resolution regex")
-    })
-}
-
-fn re_source_bluray() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:^|[.\s_\-\[])(?:blu-?ray|bdrip|brrip|bdremux)(?:$|[.\s_\-\]])")
-            .expect("valid bluray regex")
-    })
-}
-
-fn re_source_web() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:^|[.\s_\-\[])(?:web-?dl|webrip|web)(?:$|[.\s_\-\]])")
-            .expect("valid web source regex")
-    })
-}
-
-fn re_source_hdtv() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:^|[.\s_\-\[])(?:hdtv|pdtv)(?:$|[.\s_\-\]])").expect("valid hdtv regex")
-    })
-}
-
-fn re_release_group() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"-(?P<group>[A-Za-z0-9]{2,20})(?:\.[A-Za-z0-9]{2,4})?$")
-            .expect("valid release group regex")
-    })
-}
-
-fn detect_quality(title: &str) -> Option<String> {
-    let res = re_resolution()
-        .captures(title)
-        .and_then(|c| c.name("res"))
-        .map(|m| m.as_str().to_ascii_lowercase())?;
-
-    let is_bluray = re_source_bluray().is_match(title);
-    let is_web = re_source_web().is_match(title);
-    let is_hdtv = re_source_hdtv().is_match(title);
-
-    let label = match res.as_str() {
+fn detect_quality(title: &str, res: &str) -> Option<String> {
+    let is_bluray =
+        release::token(title, &["bluray", "blu-ray", "bdrip", "brrip", "bdremux"]).is_some();
+    let is_web = release::token(title, &["web", "webdl", "webrip"]).is_some();
+    let is_hdtv = release::token(title, &["hdtv", "pdtv"]).is_some();
+    let label = match res {
         "2160p" | "4k" => {
             if is_bluray {
                 "2160p-bluray"
@@ -122,16 +57,6 @@ fn detect_quality(title: &str) -> Option<String> {
     };
 
     Some(label.to_owned())
-}
-
-fn detect_release_group(title: &str) -> Option<String> {
-    let caps = re_release_group().captures(title)?;
-    let group = caps.name("group")?.as_str();
-    let lower = group.to_ascii_lowercase();
-    if matches!(lower.as_str(), "dl" | "x264" | "x265" | "h264" | "h265") {
-        return None;
-    }
-    Some(group.to_owned())
 }
 
 fn clean_extracted_title(prefix: &str) -> String {
@@ -176,56 +101,30 @@ impl MediaPlugin for ShowPlugin {
 
     fn parse_release(title: &str) -> ParsedRelease {
         let mut props = PropertyBuilder::new();
-        let mut cut_idx: Option<usize> = None;
-
-        if let Some(caps) = re_sxxeyy().captures(title) {
-            if let (Some(m), Some(s), Some(e)) =
-                (caps.get(0), caps.name("season"), caps.name("episode"))
-            {
-                if let (Ok(season), Ok(episode)) =
-                    (s.as_str().parse::<i64>(), e.as_str().parse::<i64>())
-                {
-                    props = props.int("season", season).int("episode", episode);
-                    cut_idx = Some(m.start());
-                }
-            }
-        } else if let Some(caps) = re_nxnn().captures(title) {
-            if let (Some(m), Some(s), Some(e)) =
-                (caps.get(0), caps.name("season"), caps.name("episode"))
-            {
-                if let (Ok(season), Ok(episode)) =
-                    (s.as_str().parse::<i64>(), e.as_str().parse::<i64>())
-                {
-                    props = props.int("season", season).int("episode", episode);
-                    cut_idx = Some(m.start());
-                }
-            }
-        } else if let Some(caps) = re_daily().captures(title) {
-            if let (Some(m), Some(y), Some(mo), Some(d)) = (
-                caps.get(0),
-                caps.name("year"),
-                caps.name("month"),
-                caps.name("day"),
-            ) {
-                let date = format!("{}-{}-{}", y.as_str(), mo.as_str(), d.as_str());
-                props = props.text("air_date", date);
-                cut_idx = Some(m.start());
-            }
-        }
-
-        if cut_idx.is_none()
-            && let Some(m) = re_resolution().find(title)
+        let resolution = resolution(title);
+        let cut_idx = if let Some((i, (season, episode))) = release::find(title, release::episodes)
+            .or_else(|| release::find(title, release::cross_episode))
         {
-            cut_idx = Some(m.start());
+            if let (Ok(season), Ok(episode)) = (season.parse(), episode.parse()) {
+                props = props.int("season", season).int("episode", episode);
+                Some(i)
+            } else {
+                None
+            }
+        } else if let Some((i, (y, m, d))) = release::find(title, release::date) {
+            props = props.text("air_date", format!("{y}-{m}-{d}"));
+            Some(i)
+        } else {
+            None
         }
-
+        .or_else(|| resolution.map(|(offset, _)| offset));
         let media_title = match cut_idx {
             Some(idx) if idx > 0 => clean_extracted_title(&title[..idx]),
             _ => clean_extracted_title(title),
         };
 
-        let quality = detect_quality(title);
-        let release_group = detect_release_group(title);
+        let quality = resolution.and_then(|(_, res)| detect_quality(title, res));
+        let release_group = release::release_group(title);
 
         ParsedRelease {
             media_title,
@@ -376,6 +275,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unicode_release_markers() {
+        for (raw, title, season, episode, quality) in [
+            (
+                "進撃の巨人.S01E02.1080p.WEB-DL",
+                "進撃の巨人",
+                1,
+                2,
+                "1080p-webdl",
+            ),
+            (
+                "L’été\u{a0}S02E03\u{a0}720p\u{a0}HDTV",
+                "L’été",
+                2,
+                3,
+                "720p-hdtv",
+            ),
+            ("서울　2x14　1080p　Blu-Ray", "서울", 2, 14, "1080p-bluray"),
+            ("Straße.ſ01E04.720p", "Straße", 1, 4, "720p-webdl"),
+            (
+                "Cafe\u{301}.S01E02E03.2160p.BluRay-GRP",
+                "Cafe\u{301}",
+                1,
+                2,
+                "2160p-bluray",
+            ),
+            ("हिंदी.S01E02.720p.WEB-DL", "हिंदी", 1, 2, "720p-webdl"),
+        ] {
+            let p = ShowPlugin::parse_release(raw);
+            assert_eq!(p.media_title, title);
+            assert_eq!(get_int(&p.properties, "season"), Some(season));
+            assert_eq!(get_int(&p.properties, "episode"), Some(episode));
+            assert_eq!(p.quality.as_deref(), Some(quality));
+        }
+        let daily = ShowPlugin::parse_release("東京.2024.１２.０３.720p");
+        assert_eq!(
+            get_text(&daily.properties, "air_date"),
+            Some("2024-１２-０３")
+        );
+        let full_width = ShowPlugin::parse_release("Café.S０１E０２.1080p");
+        assert_eq!(full_width.media_title, "Café S０１E０２");
+        assert!(full_width.properties.is_empty());
+    }
+
+    #[test]
     fn spec_section_15_parse_table() {
         let cases = [
             (
@@ -419,48 +362,59 @@ mod tests {
     }
 
     #[test]
-    fn regex_patterns_positive_and_negative_cases() {
+    fn release_patterns_positive_and_negative_cases() {
         // SxxEyy positive & negative
-        assert!(re_sxxeyy().is_match("Andor.S01E05.1080p.WEB-DL"));
-        assert!(!re_sxxeyy().is_match("Movie.Title.2024.1080p.BluRay"));
+        assert!(release::find("Andor.S01E05.1080p.WEB-DL", release::episodes).is_some());
+        assert!(release::find("Movie.Title.2024.1080p.BluRay", release::episodes).is_none());
 
         // NxNN positive & negative
-        assert!(re_nxnn().is_match("Show Name 2x14 720p HDTV"));
-        assert!(!re_nxnn().is_match("Movie.1920x1080.BluRay"));
+        assert!(release::find("Show Name 2x14 720p HDTV", release::cross_episode).is_some());
+        assert!(release::find("Movie.1920x1080.BluRay", release::cross_episode).is_none());
 
         // Daily date positive & negative
         let daily = ShowPlugin::parse_release("Daily.Show.2026.11.25.720p.WEB-DL-GRP");
         assert_eq!(daily.media_title, "Daily Show");
         assert_eq!(get_text(&daily.properties, "air_date"), Some("2026-11-25"));
         assert_eq!(daily.release_group.as_deref(), Some("GRP"));
-        assert!(!re_daily().is_match("Show.S01E02.1080p.WEB-DL"));
+        assert!(release::find("Show.S01E02.1080p.WEB-DL", release::date).is_none());
 
         // Quality sources positive & negative
         assert_eq!(
-            detect_quality("Show.S01E01.480p.HDTV").as_deref(),
+            ShowPlugin::parse_release("Show.S01E01.480p.HDTV")
+                .quality
+                .as_deref(),
             Some("480p-hdtv")
         );
         assert_eq!(
-            detect_quality("Show.S01E01.1080p.BluRay").as_deref(),
+            ShowPlugin::parse_release("Show.S01E01.1080p.BluRay")
+                .quality
+                .as_deref(),
             Some("1080p-bluray")
         );
         assert_eq!(
-            detect_quality("Show.S01E01.1080p.HDTV").as_deref(),
+            ShowPlugin::parse_release("Show.S01E01.1080p.HDTV")
+                .quality
+                .as_deref(),
             Some("1080p-hdtv")
         );
-        assert_eq!(detect_quality("Show.S01E01.Unknown").as_deref(), None);
+        assert_eq!(
+            ShowPlugin::parse_release("Show.S01E01.Unknown")
+                .quality
+                .as_deref(),
+            None
+        );
 
         // Release group positive & negative
         assert_eq!(
-            detect_release_group("Show.S01E01.1080p.WEB-DL-NTb").as_deref(),
+            release::release_group("Show.S01E01.1080p.WEB-DL-NTb").as_deref(),
             Some("NTb")
         );
         assert_eq!(
-            detect_release_group("Show.S01E01.1080p.WEB-DL").as_deref(),
+            release::release_group("Show.S01E01.1080p.WEB-DL").as_deref(),
             None
         );
         assert_eq!(
-            detect_release_group("Show.S01E01.1080p.WEB-DL.x264").as_deref(),
+            release::release_group("Show.S01E01.1080p.WEB-DL.x264").as_deref(),
             None
         );
     }

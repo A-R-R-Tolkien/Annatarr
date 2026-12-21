@@ -34,6 +34,7 @@ async fn older_active_job_survives_two_hundred_newer_completed_jobs() -> anyhow:
     }
     let client = Arc::new(MockClient::new("mock"));
     client.set_history(vec![ClientItem {
+        content_path: None,
         client_type: "mock".into(),
         client_ref: "0".into(),
         title: "Test".into(),
@@ -83,7 +84,7 @@ async fn sab_upload_queue_processing_completion_and_missing_id() -> anyhow::Resu
                     json!({"queue":{"slots":[{"nzo_id":"job1","filename":"demo","percentage":"45","status":"Downloading"}]}})
                 }
                 (2..=3, "history") => {
-                    json!({"history":{"slots":[{"nzo_id":"job1","name":"demo","status":if n==2{"Extracting"}else{"Completed"}}]}})
+                    json!({"history":{"slots":[{"nzo_id":"job1","name":"demo","storage":"/downloads/demo","status":if n==2{"Extracting"}else{"Completed"}}]}})
                 }
                 (4, "addfile") => json!({"status":true,"nzo_ids":[]}),
                 (5, "queue") => json!({"status":false,"error":"unavailable"}),
@@ -112,7 +113,12 @@ async fn sab_upload_queue_processing_completion_and_missing_id() -> anyhow::Resu
         client.history().await?[0].state,
         ClientItemState::Downloading
     );
-    assert_eq!(client.history().await?[0].state, ClientItemState::Completed);
+    let history = client.history().await?;
+    assert_eq!(
+        history[0].content_path.as_deref(),
+        Some(std::path::Path::new("/downloads/demo"))
+    );
+    assert_eq!(history[0].state, ClientItemState::Completed);
     assert!(
         client
             .add(payload())
@@ -146,7 +152,7 @@ async fn torrent_upload_matches_client_history() -> anyhow::Result<()> {
             "Ok."
         }))
         .route("/api/v2/torrents/info",get(|| async {
-            Json(serde_json::json!([{"name":"foo","hash":"4e42b255e374e4071aa55ab6e08c6418055827fb","state":"uploading","progress":1.0}]))
+            Json(serde_json::json!([{"name":"foo","content_path":"/downloads/foo","hash":"4e42b255e374e4071aa55ab6e08c6418055827fb","state":"uploading","progress":1.0}]))
         }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let client = QbittorrentClient::new(
@@ -163,6 +169,10 @@ async fn torrent_upload_matches_client_history() -> anyhow::Result<()> {
         .await?;
     let history = client.history().await?;
     assert_eq!(history[0].client_ref, job.reference);
+    assert_eq!(
+        history[0].content_path.as_deref(),
+        Some(std::path::Path::new("/downloads/foo"))
+    );
     assert_eq!(history[0].state, ClientItemState::Completed);
     server.abort();
     Ok(())

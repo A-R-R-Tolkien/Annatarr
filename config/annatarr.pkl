@@ -1,5 +1,9 @@
 open module annatarr
 
+class Wasm {
+  max_concurrent_calls: Int(isPositive) = 4
+}
+
 class App {
   data_dir: String = "./data"
   log_level: String = "info"
@@ -55,6 +59,22 @@ class Plugin {
   grants: Grants
 }
 
+class ImportClient {
+  method: String?
+  cleanup: Boolean?
+}
+
+class Imports {
+  enabled: Boolean = false
+  download_root: String?
+  method: String = "auto"
+  fallback_to_copy: Boolean = true
+  qbittorrent: ImportClient
+  sabnzbd: ImportClient
+}
+
+imports: Imports
+
 open class Client {
   enabled: Boolean = false
   url: String
@@ -86,6 +106,7 @@ class Definitions {
   auto_update: Boolean = false
 }
 
+wasm: Wasm?
 app: App
 api: Api
 feeds: Listing<Feed>

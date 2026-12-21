@@ -9,6 +9,20 @@ use serde::{Deserialize, Serialize};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{FromRow, SqlitePool};
 
+pub(crate) struct CandidateWrite<'a> {
+    pub media_id: Option<i64>,
+    pub plugin_name: &'a str,
+    pub action: &'a str,
+    pub reason: Option<String>,
+    pub parsed_json: String,
+}
+
+pub(crate) struct FileObservation {
+    pub path: String,
+    pub size: i64,
+    pub quality: Option<String>,
+}
+
 /// Embedded SQL migrations from the workspace `migrations/` directory.
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
 
@@ -17,7 +31,7 @@ fn media_write_error(error: sqlx::Error) -> anyhow::Error {
         .as_database_error()
         .is_some_and(|e| e.is_unique_violation())
     {
-        anyhow::anyhow!("This title already exists in this plugin.")
+        anyhow::anyhow!("This title already exists in this library.")
     } else {
         anyhow::Error::new(error).context("failed to save media item")
     }
@@ -51,6 +65,8 @@ pub struct ReleaseRow {
 /// Stored media item row from `media_items`.
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct MediaItemRow {
+    pub catalog_id: i64,
+    pub library_slug: String,
     /// Primary key.
     pub id: i64,
     /// Name of the owning plugin.
@@ -235,6 +251,8 @@ pub struct IndexerCapsRow {
 /// Stored watched library directory from `libraries`.
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct LibraryRow {
+    pub catalog_id: i64,
+    pub library_slug: String,
     /// Primary key.
     pub id: i64,
     /// Filesystem directory path.
@@ -248,6 +266,8 @@ pub struct LibraryRow {
 /// Library directory with observed file count for API/Web UI display.
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct LibraryView {
+    pub catalog_id: i64,
+    pub library_slug: String,
     /// Primary key.
     pub id: i64,
     /// Filesystem directory path.
@@ -393,11 +413,30 @@ impl Database {
         monitored: bool,
         properties_json: &str,
     ) -> Result<MediaItemRow> {
+        let catalog = self.default_catalog(plugin_name, plugin_name).await?;
+        self.insert_in_catalog(&catalog, media_type, title, monitored, properties_json)
+            .await
+    }
+
+    pub async fn insert_in_catalog(
+        &self,
+        catalog: &crate::catalog::Catalog,
+        media_type: &str,
+        title: &str,
+        monitored: bool,
+        properties_json: &str,
+    ) -> Result<MediaItemRow> {
+        let plugin_name = &catalog.plugin_name;
+        let mut props: serde_json::Value = serde_json::from_str(properties_json)?;
+        if !catalog.quality.is_empty() && props.get("quality_cutoff").is_none() {
+            props["quality_cutoff"] = serde_json::Value::String(catalog.quality.clone());
+        }
+        let properties_json = serde_json::to_string(&props)?;
         let now = now_iso8601();
         let monitored_int: i64 = if monitored { 1 } else { 0 };
         let res = sqlx::query(
-            "INSERT INTO media_items (plugin_name, media_type, title, monitored, properties_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO media_items (plugin_name, media_type, title, monitored, properties_json, created_at,catalog_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6,?7)",
         )
         .bind(plugin_name)
         .bind(media_type)
@@ -405,6 +444,7 @@ impl Database {
         .bind(monitored_int)
         .bind(properties_json)
         .bind(&now)
+        .bind(catalog.id)
         .execute(&self.pool)
         .await
         .map_err(media_write_error)?;
@@ -487,14 +527,11 @@ impl Database {
 
     /// Fetches a media item by ID.
     pub async fn get_media_item(&self, id: i64) -> Result<Option<MediaItemRow>> {
-        sqlx::query_as::<_, MediaItemRow>(
-            "SELECT id, plugin_name, media_type, title, monitored, properties_json, enrich_status, enriched_at, created_at
-             FROM media_items WHERE id = ?1",
-        )
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await
-        .context("failed to get media item")
+        sqlx::query_as::<_, MediaItemRow>("SELECT * FROM catalog_media WHERE id = ?1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .context("failed to get media item")
     }
 
     /// Lists all media items, optionally filtered by `plugin_name`.
@@ -502,8 +539,7 @@ impl Database {
         match plugin_name {
             Some(plugin) => {
                 sqlx::query_as::<_, MediaItemRow>(
-                    "SELECT id, plugin_name, media_type, title, monitored, properties_json, enrich_status, enriched_at, created_at
-                     FROM media_items WHERE plugin_name = ?1 ORDER BY id ASC",
+                    "SELECT * FROM catalog_media WHERE plugin_name = ?1 OR library_slug = ?1 ORDER BY id ASC",
                 )
                 .bind(plugin)
                 .fetch_all(&self.pool)
@@ -512,8 +548,7 @@ impl Database {
             }
             None => {
                 sqlx::query_as::<_, MediaItemRow>(
-                    "SELECT id, plugin_name, media_type, title, monitored, properties_json, enrich_status, enriched_at, created_at
-                     FROM media_items ORDER BY id ASC",
+                    "SELECT * FROM catalog_media ORDER BY id ASC",
                 )
                 .fetch_all(&self.pool)
                 .await
@@ -528,8 +563,7 @@ impl Database {
         media_type: &str,
     ) -> Result<Vec<MediaItemRow>> {
         sqlx::query_as::<_, MediaItemRow>(
-            "SELECT id, plugin_name, media_type, title, monitored, properties_json, enrich_status, enriched_at, created_at
-             FROM media_items WHERE media_type = ?1 AND monitored != 0 ORDER BY id ASC",
+            "SELECT * FROM catalog_media WHERE media_type = ?1 AND monitored != 0 ORDER BY id ASC",
         )
         .bind(media_type)
         .fetch_all(&self.pool)
@@ -547,35 +581,48 @@ impl Database {
         reason: Option<&str>,
         parsed_json: &str,
     ) -> Result<i64> {
+        let row = CandidateWrite {
+            media_id,
+            plugin_name,
+            action,
+            reason: reason.map(str::to_owned),
+            parsed_json: parsed_json.to_owned(),
+        };
+        self.upsert_candidates(release_id, &[row]).await
+    }
+
+    // The single-row API needs the ID. Bulk callers only need the write.
+    pub(crate) async fn upsert_candidates(
+        &self,
+        release_id: i64,
+        rows: &[CandidateWrite<'_>],
+    ) -> Result<i64> {
         let now = now_iso8601();
-        sqlx::query(
-            "INSERT INTO candidates (release_id, media_id, plugin_name, action, reason, parsed_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(release_id, plugin_name) DO UPDATE SET
+        let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "INSERT INTO candidates (release_id, media_id, plugin_name, action, reason, parsed_json, created_at) ",
+        );
+        query.push_values(rows, |mut b, row| {
+            b.push_bind(release_id)
+                .push_bind(row.media_id)
+                .push_bind(row.plugin_name)
+                .push_bind(row.action)
+                .push_bind(row.reason.as_deref())
+                .push_bind(&row.parsed_json)
+                .push_bind(&now);
+        });
+        query.push(
+            " ON CONFLICT(release_id, plugin_name) DO UPDATE SET
                media_id = excluded.media_id,
                action = excluded.action,
                reason = excluded.reason,
-               parsed_json = excluded.parsed_json",
-        )
-        .bind(release_id)
-        .bind(media_id)
-        .bind(plugin_name)
-        .bind(action)
-        .bind(reason)
-        .bind(parsed_json)
-        .bind(&now)
-        .execute(&self.pool)
-        .await
-        .context("failed to upsert candidate")?;
-
-        let row: (i64,) =
-            sqlx::query_as("SELECT id FROM candidates WHERE release_id = ?1 AND plugin_name = ?2")
-                .bind(release_id)
-                .bind(plugin_name)
-                .fetch_one(&self.pool)
-                .await
-                .context("failed to fetch candidate id")?;
-        Ok(row.0)
+               parsed_json = excluded.parsed_json RETURNING id",
+        );
+        let (id,): (i64,) = query
+            .build_query_as()
+            .fetch_one(&self.pool)
+            .await
+            .context("failed to upsert candidates")?;
+        Ok(id)
     }
 
     /// Lists candidates ordered newest first.
@@ -656,8 +703,8 @@ impl Database {
     }
 
     /// Ignore stale poll results if a job has already ended or been resubmitted.
-    pub async fn reconcile_grab(&self, grab: &GrabRow, state: &str) -> Result<()> {
-        sqlx::query(
+    pub async fn reconcile_grab(&self, grab: &GrabRow, state: &str) -> Result<bool> {
+        let result = sqlx::query(
             "UPDATE grabs SET state = ?, updated_at = ? WHERE id = ? AND client_ref = ?
                      AND state IN ('grabbed','downloading') AND updated_at = ?",
         )
@@ -668,7 +715,7 @@ impl Database {
         .bind(&grab.updated_at)
         .execute(&self.pool)
         .await?;
-        Ok(())
+        Ok(result.rows_affected() == 1)
     }
 
     /// Atomically claim a new submission or reclaim a cooled-down failure.
@@ -786,26 +833,52 @@ impl Database {
         size_bytes: i64,
         quality: Option<&str>,
     ) -> Result<()> {
+        self.upsert_library_files(
+            library_path,
+            plugin_name,
+            &[FileObservation {
+                path: file_path.to_owned(),
+                size: size_bytes,
+                quality: quality.map(str::to_owned),
+            }],
+        )
+        .await
+    }
+
+    pub(crate) async fn upsert_library_files(
+        &self,
+        library_path: &str,
+        plugin_name: &str,
+        rows: &[FileObservation],
+    ) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
         let now = now_iso8601();
-        sqlx::query(
-            "INSERT INTO library_files (library_path, plugin_name, file_path, size_bytes, quality, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(file_path) DO UPDATE SET
+        let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "INSERT INTO library_files (library_path, plugin_name, file_path, size_bytes, quality, updated_at) ",
+        );
+        query.push_values(rows, |mut b, row| {
+            b.push_bind(library_path)
+                .push_bind(plugin_name)
+                .push_bind(&row.path)
+                .push_bind(row.size)
+                .push_bind(row.quality.as_deref())
+                .push_bind(&now);
+        });
+        query.push(
+            " ON CONFLICT(file_path) DO UPDATE SET
                library_path = excluded.library_path,
                plugin_name = excluded.plugin_name,
                size_bytes = excluded.size_bytes,
                quality = excluded.quality,
                updated_at = excluded.updated_at",
-        )
-        .bind(library_path)
-        .bind(plugin_name)
-        .bind(file_path)
-        .bind(size_bytes)
-        .bind(quality)
-        .bind(&now)
-        .execute(&self.pool)
-        .await
-        .context("failed to upsert library file")?;
+        );
+        query
+            .build()
+            .execute(&self.pool)
+            .await
+            .context("failed to upsert library files")?;
         Ok(())
     }
 
@@ -1064,22 +1137,33 @@ impl Database {
 
     /// Inserts or updates a library directory bound to a plugin by name.
     pub async fn upsert_library(&self, path: &str, plugin_name: &str) -> Result<LibraryRow> {
-        let now = now_iso8601();
-        sqlx::query(
-            "INSERT INTO libraries (path, plugin_name, created_at)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(path) DO UPDATE SET
-               plugin_name = excluded.plugin_name",
+        let catalog = self.default_catalog(plugin_name, plugin_name).await?;
+        self.attach_root(path, &catalog).await
+    }
+
+    pub async fn attach_root(
+        &self,
+        path: &str,
+        catalog: &crate::catalog::Catalog,
+    ) -> Result<LibraryRow> {
+        let result=sqlx::query(
+            "INSERT INTO libraries(path,plugin_name,created_at,catalog_id) VALUES(?,?,?,?)
+             ON CONFLICT(path) DO UPDATE SET path=excluded.path WHERE libraries.catalog_id=excluded.catalog_id",
         )
         .bind(path)
-        .bind(plugin_name)
-        .bind(&now)
+        .bind(&catalog.plugin_name)
+        .bind(now_iso8601())
+        .bind(catalog.id)
         .execute(&self.pool)
         .await
         .context("failed to upsert library")?;
+        anyhow::ensure!(
+            result.rows_affected() == 1,
+            "Folder already belongs to a different library"
+        );
 
         sqlx::query_as::<_, LibraryRow>(
-            "SELECT id, path, plugin_name, created_at FROM libraries WHERE path = ?1",
+            "SELECT *, (SELECT slug FROM catalogs WHERE id=libraries.catalog_id) AS library_slug FROM libraries WHERE path = ?1",
         )
         .bind(path)
         .fetch_one(&self.pool)
@@ -1090,7 +1174,7 @@ impl Database {
     /// Fetches a single library by ID.
     pub async fn get_library(&self, id: i64) -> Result<Option<LibraryRow>> {
         sqlx::query_as::<_, LibraryRow>(
-            "SELECT id, path, plugin_name, created_at FROM libraries WHERE id = ?1",
+            "SELECT *, (SELECT slug FROM catalogs WHERE id=libraries.catalog_id) AS library_slug FROM libraries WHERE id = ?1",
         )
         .bind(id)
         .fetch_optional(&self.pool)
@@ -1101,7 +1185,7 @@ impl Database {
     /// Lists all configured/registered libraries.
     pub async fn list_libraries(&self) -> Result<Vec<LibraryRow>> {
         sqlx::query_as::<_, LibraryRow>(
-            "SELECT id, path, plugin_name, created_at FROM libraries ORDER BY id ASC",
+            "SELECT *, (SELECT slug FROM catalogs WHERE id=libraries.catalog_id) AS library_slug FROM libraries ORDER BY id ASC",
         )
         .fetch_all(&self.pool)
         .await
@@ -1111,7 +1195,7 @@ impl Database {
     /// Lists all libraries along with their observed file counts.
     pub async fn list_libraries_with_counts(&self) -> Result<Vec<LibraryView>> {
         sqlx::query_as::<_, LibraryView>(
-            "SELECT l.id, l.path, l.plugin_name, l.created_at, COUNT(lf.id) AS file_count
+            "SELECT l.*, (SELECT slug FROM catalogs WHERE id=l.catalog_id) AS library_slug, COUNT(lf.id) AS file_count
              FROM libraries l
              LEFT JOIN library_files lf ON lf.library_path = l.path
              GROUP BY l.id

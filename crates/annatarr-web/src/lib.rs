@@ -9,7 +9,12 @@
 #[path = "../../../plugins/search/web.rs"]
 mod search;
 use annatarr_core::api::service::search::{Reply as SearchReply, Request as SearchRequest};
+#[path = "../../../plugins/seerr/web.rs"]
+mod seerr;
+use annatarr_core::api::service::seerr::{Reply as SeerrReply, Request as SeerrRequest};
 mod calendar;
+mod catalog;
+use annatarr_core::catalog::Change;
 mod connections;
 use annatarr_core::api::service::connections::{
     Reply as ConnectionReply, Request as ConnectionRequest,
@@ -59,6 +64,8 @@ const SESSION_TTL: Duration = Duration::from_secs(12 * 3600);
 /// production and an in-memory [`ApiService`] adapter in unit tests.
 #[async_trait]
 pub trait CoreApiClient: Send + Sync {
+    async fn change_catalog(&self, change: &Change) -> Result<bool>;
+    async fn seerr(&self, req: &SeerrRequest) -> Result<SeerrReply>;
     async fn connections(&self, req: &ConnectionRequest) -> Result<ConnectionReply>;
     async fn search(&self, request: &SearchRequest) -> Result<SearchReply>;
     async fn discovery_sources(&self) -> Result<Vec<Source>>;
@@ -130,6 +137,12 @@ pub trait CoreApiClient: Send + Sync {
 
 #[async_trait]
 impl CoreApiClient for UnixApiClient {
+    async fn change_catalog(&self, change: &Change) -> Result<bool> {
+        UnixApiClient::change_catalog(self, change).await
+    }
+    async fn seerr(&self, req: &SeerrRequest) -> Result<SeerrReply> {
+        UnixApiClient::seerr(self, req).await
+    }
     async fn connections(&self, req: &ConnectionRequest) -> Result<ConnectionReply> {
         UnixApiClient::connections(self, req).await
     }
@@ -332,13 +345,19 @@ pub fn build_router(state: WebState) -> Router {
     let router = router.merge(search::routes());
     router
         .route("/static/style.css", get(serve_css))
+        .route("/static/annatarr.png", get(serve_logo))
         .route("/login", get(login_page).post(login_submit))
         .route("/logout", post(logout_submit))
         .route("/", get(dashboard::page))
+        .route("/requests", get(seerr::page))
+        .route("/requests/{id}/{decision}", post(seerr::decide))
+        .route("/system/status", get(dashboard::status))
         .route("/static/demo.png", get(dashboard::posters))
         .route("/feeds/poll", post(poll_feeds_action))
         .route("/movies/match", post(matching::action))
         .route("/{plugin}/{title}", get(media_edit_page))
+        .route("/libraries/manage", post(catalog::manage))
+        .route("/library/{plugin}/title/{title}", get(media_edit_page))
         .route("/library/{plugin}", get(library_page))
         .route(
             "/library/{plugin}/add",
@@ -419,6 +438,13 @@ fn security_headers_html(status: StatusCode, body: String) -> Response {
     h.insert("X-Frame-Options", HeaderValue::from_static("DENY"));
     h.insert("Referrer-Policy", HeaderValue::from_static("no-referrer"));
     resp
+}
+
+async fn serve_logo() -> impl IntoResponse {
+    (
+        [(CONTENT_TYPE, "image/png")],
+        include_bytes!("annatarr.png").as_slice(),
+    )
 }
 
 async fn serve_css() -> Response {
@@ -566,6 +592,7 @@ struct LibraryQuery {
 }
 
 async fn library_page(
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
     State(state): State<WebState>,
     headers: HeaderMap,
     Path(plugin_name): Path<String>,
@@ -575,7 +602,11 @@ async fn library_page(
         return Redirect::to("/login").into_response();
     };
 
-    let schemas = state.api.schemas().await.unwrap_or_default();
+    if let Some(slug) = catalog::legacy(&state, &plugin_name).await {
+        let query = uri.query().map(|q| format!("?{q}")).unwrap_or_default();
+        return Redirect::to(&format!("/library/{slug}{query}")).into_response();
+    }
+    let schemas = catalog::schemas(&state).await.unwrap_or_default();
     let Some(loaded) = schemas.into_iter().find(|s| s.name == plugin_name) else {
         let html = render_layout(
             &state,
@@ -647,7 +678,7 @@ async fn library_page(
 
             let enrich_btn = if loaded.enrich_enabled {
                 format!(
-                    r#"<form class="inline" method="post" action="/library/{}/{}/enrich"><input type="hidden" name="_csrf" value="{}"><button type="submit">Enrich</button></form>"#,
+                    r#"<form class="inline" method="post" action="/library/{}/{}/enrich"><input type="hidden" name="_csrf" value="{}"><button type="submit">Refresh metadata</button></form>"#,
                     escape_html(&loaded.name),
                     item.id,
                     escape_html(&sess.csrf_token)
@@ -661,24 +692,17 @@ async fn library_page(
                 r#"<tr><td>{}</td><td>{}</td>{}<td>{}</td><td>
   <a href="{}">Details</a>
   {enrich_btn}
-  <form class="inline" method="post" action="/library/{}/{}/delete">
-    <input type="hidden" name="_csrf" value="{}">
-    <button class="danger" type="submit">Delete</button>
-  </form>
 </td></tr>"#,
                 escape_html(&item.title),
                 if item.monitored != 0 { "yes" } else { "no" },
                 cells,
                 escape_html(item.enrich_status.as_deref().unwrap_or("-")),
                 paths[&item.id],
-                escape_html(&loaded.name),
-                item.id,
-                escape_html(&sess.csrf_token),
             );
         }
 
         format!(
-            "<table><thead><tr><th>Title</th><th>Monitored</th>{field_headers}<th>Enrich</th><th>Actions</th></tr></thead><tbody>{rows_html}</tbody></table>"
+            "<table><thead><tr><th>Title</th><th>Monitored</th>{field_headers}<th>Metadata status</th><th>Actions</th></tr></thead><tbody>{rows_html}</tbody></table>"
         )
     };
     let body = format!(
@@ -710,6 +734,7 @@ async fn library_page(
 
 #[derive(serde::Deserialize)]
 struct AddQuery {
+    title: Option<String>,
     mode: Option<String>,
 }
 
@@ -722,9 +747,15 @@ async fn media_add_page(
     let Some((_, sess)) = state.validate_session(&headers) else {
         return Redirect::to("/login").into_response();
     };
-    let Some(loaded) = state
-        .api
-        .schemas()
+    if let Some(slug) = catalog::legacy(&state, &plugin).await {
+        let suffix = if query.mode.as_deref() == Some("import") {
+            "?mode=import"
+        } else {
+            ""
+        };
+        return Redirect::to(&format!("/library/{slug}/add{suffix}")).into_response();
+    }
+    let Some(loaded) = catalog::schemas(&state)
         .await
         .unwrap_or_default()
         .into_iter()
@@ -732,6 +763,14 @@ async fn media_add_page(
     else {
         return security_headers_html(StatusCode::NOT_FOUND, "<h1>Plugin not found</h1>".into());
     };
+    let catalog = state
+        .api
+        .summary()
+        .await
+        .ok()
+        .and_then(|s| s.catalogs.into_iter().find(|c| c.slug == plugin));
+    let monitored = catalog.as_ref().is_none_or(|c| c.monitored);
+    let default_no = if monitored { "" } else { " selected" };
     let pname = escape_html(&plugin);
     let display = escape_html(&loaded.schema.display_name);
     let csrf = escape_html(&sess.csrf_token);
@@ -762,18 +801,24 @@ async fn media_add_page(
         <a href="/libraries">Manage folders and scan for files</a>{files}"#
         )
     } else {
-        let search = if loaded.schema.media_type == "movie" {
-            matching::form(&plugin, &csrf, "", None, None)
+        let suggested = query.title.as_deref().unwrap_or_default();
+        let title = escape_html(suggested);
+        let search = if loaded.schema.media_type == "movie" && loaded.enrich_enabled {
+            matching::form(&plugin, &csrf, suggested, None, None)
         } else {
             String::new()
         };
-        let form_fields_html = render_schema_form_fields(&loaded.schema, None);
+        let form_fields_html = render_schema_form_fields(
+            &loaded.schema,
+            None,
+            catalog.as_ref().map(|c| c.quality.as_str()),
+        );
         format!(
             r#"{search}<p>Track a title without a file on disk.</p>
 <form method="post" action="/library/{pname}/add">
   <input type="hidden" name="_csrf" value="{csrf}">
-  <div class="field-row"><label>Title *</label><input type="text" name="title" required></div>
-  <div class="field-row"><label>Monitored</label><select name="monitored"><option value="true" selected>Yes</option><option value="false">No</option></select></div>
+  <div class="field-row"><label>Title *</label><input type="text" name="title" value="{title}" required></div>
+  <div class="field-row"><label>Monitored</label><select name="monitored"><option value="true">Yes</option><option value="false"{default_no}>No</option></select></div>
   {form_fields_html}
   <button type="submit">Add to {display}</button>
 </form>
@@ -898,6 +943,18 @@ async fn discovered_file_add_action(
             "<h1>403 Invalid CSRF token</h1>".to_owned(),
         );
     }
+    if !state
+        .api
+        .list_discovered_files(Some(&plugin_name))
+        .await
+        .is_ok_and(|files| {
+            files
+                .iter()
+                .any(|f| f.file_id == file_id && f.library_slug == plugin_name)
+        })
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     if let Err(err) = state.api.add_discovered_file(file_id).await {
         let html = render_layout(
             &state,
@@ -931,7 +988,7 @@ async fn media_create_action(
         );
     }
 
-    let schemas = state.api.schemas().await.unwrap_or_default();
+    let schemas = catalog::schemas(&state).await.unwrap_or_default();
     let Some(loaded) = schemas.into_iter().find(|s| s.name == plugin_name) else {
         return security_headers_html(
             StatusCode::NOT_FOUND,
@@ -1128,7 +1185,7 @@ async fn entity_action(
     let Ok(item) = state.api.get_media(id).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    if item.plugin_name != plugin {
+    if item.library_slug != plugin {
         return StatusCode::NOT_FOUND.into_response();
     }
     if state.api.monitor_entity(id, child, enabled).await.is_err() {
@@ -1166,8 +1223,8 @@ fn detail_path(item: &MediaItemRow) -> String {
     const SAFE: &percent_encoding::AsciiSet =
         &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'~');
     format!(
-        "/{}/{}",
-        utf8_percent_encode(&item.plugin_name, SAFE),
+        "/library/{}/title/{}",
+        utf8_percent_encode(&item.library_slug, SAFE),
         utf8_percent_encode(&title_slug(&item.title), SAFE)
     )
 }
@@ -1191,7 +1248,7 @@ fn detail_paths(items: &[MediaItemRow]) -> HashMap<i64, String> {
 
 async fn redirect_path(state: &WebState, item: &MediaItemRow) -> String {
     let path = detail_path(item);
-    if let Ok(items) = state.api.list_media(Some(&item.plugin_name)).await
+    if let Ok(items) = state.api.list_media(Some(&item.library_slug)).await
         && !items
             .iter()
             .any(|other| other.id != item.id && detail_path(other) == path)
@@ -1210,7 +1267,7 @@ async fn legacy_detail(
         return Redirect::to("/login").into_response();
     }
     match state.api.get_media(id).await {
-        Ok(item) if item.plugin_name == plugin => {
+        Ok(item) if item.library_slug == plugin || item.plugin_name == plugin => {
             Redirect::to(&redirect_path(&state, &item).await).into_response()
         }
         _ => StatusCode::NOT_FOUND.into_response(),
@@ -1226,7 +1283,13 @@ async fn media_edit_page(
     let Some((_, sess)) = state.validate_session(&headers) else {
         return Redirect::to("/login").into_response();
     };
-    let schemas = state.api.schemas().await.unwrap_or_default();
+    if let Some(slug) = catalog::legacy(&state, &plugin_name).await {
+        let path =
+            percent_encoding::utf8_percent_encode(&title, percent_encoding::NON_ALPHANUMERIC);
+        let suffix = query.id.map(|id| format!("?id={id}")).unwrap_or_default();
+        return Redirect::to(&format!("/library/{slug}/title/{path}{suffix}")).into_response();
+    }
+    let schemas = catalog::schemas(&state).await.unwrap_or_default();
     let Some(loaded) = schemas.into_iter().find(|s| s.name == plugin_name) else {
         return security_headers_html(
             StatusCode::NOT_FOUND,
@@ -1238,7 +1301,7 @@ async fn media_edit_page(
     };
     let candidates = items
         .iter()
-        .filter(|item| item.plugin_name == plugin_name && query.id.is_none_or(|id| item.id == id));
+        .filter(|item| item.library_slug == plugin_name && query.id.is_none_or(|id| item.id == id));
     // Preserve exact legacy title links and never guess between duplicate slugs.
     let Some(item) = candidates
         .clone()
@@ -1279,7 +1342,7 @@ async fn media_edit_page(
     };
     let props: serde_json::Value =
         serde_json::from_str(&item.properties_json).unwrap_or_else(|_| serde_json::json!({}));
-    let fields_html = render_schema_form_fields(&loaded.schema, Some(&props));
+    let fields_html = render_schema_form_fields(&loaded.schema, Some(&props), None);
     let mut dialogs = String::new();
     let mut file_summary = String::new();
     let mut paths = String::new();
@@ -1396,7 +1459,6 @@ async fn media_edit_page(
   {refresh}
   {monitoring}
   <button commandfor="editor" command="show-modal">{edit}Edit</button>
-  <button commandfor="remove" command="show-modal">{trash}Delete</button>
 </div>
 <section class="media-hero">
   <div class="backdrop">{artwork}</div>
@@ -1421,7 +1483,7 @@ async fn media_edit_page(
       {fields_html}
     </div>
     <div class="dialog-buttons">
-      <button type="button" class="danger" commandfor="remove" command="show-modal">Delete</button>
+      <button type="button" class="danger" commandfor="remove" command="show-modal">Remove from library</button>
       <button type="button" class="secondary" commandfor="editor" command="close">Cancel</button>
       <button type="submit">Save</button>
     </div>
@@ -1433,13 +1495,12 @@ async fn media_edit_page(
   <form class="dialog-buttons" method="post" action="{base}/delete">
     <input type="hidden" name="_csrf" value="{csrf}">
     <button type="button" class="secondary" commandfor="remove" command="close">Cancel</button>
-    <button class="danger" type="submit">Delete</button>
+    <button class="danger" type="submit">Remove from library</button>
   </form>
 </dialog>"##,
         library = escape_html(&loaded.schema.display_name),
         library_icon = dashboard::icon(&loaded.schema.ui.icon),
         edit = dashboard::icon("edit"),
-        trash = dashboard::icon("trash"),
         bookmark = dashboard::icon("bookmark")
     );
     let page = render_layout(&state, &sess, &item.title, &body).await;
@@ -1461,7 +1522,15 @@ async fn media_edit_action(
             "<h1>403 Invalid CSRF token</h1>".to_owned(),
         );
     }
-    let schemas = state.api.schemas().await.unwrap_or_default();
+    if !state
+        .api
+        .get_media(id)
+        .await
+        .is_ok_and(|m| m.library_slug == plugin_name)
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let schemas = catalog::schemas(&state).await.unwrap_or_default();
     let Some(loaded) = schemas.into_iter().find(|s| s.name == plugin_name) else {
         return security_headers_html(
             StatusCode::NOT_FOUND,
@@ -1512,6 +1581,14 @@ async fn media_delete_action(
             "<h1>403 Invalid CSRF token</h1>".to_owned(),
         );
     }
+    if !state
+        .api
+        .get_media(id)
+        .await
+        .is_ok_and(|m| m.library_slug == plugin_name)
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     if state.api.delete_media(id).await.is_err() {
         return action_failed();
     }
@@ -1532,6 +1609,14 @@ async fn media_enrich_action(
             StatusCode::FORBIDDEN,
             "<h1>403 Invalid CSRF token</h1>".to_owned(),
         );
+    }
+    if !state
+        .api
+        .get_media(id)
+        .await
+        .is_ok_and(|m| m.library_slug == plugin_name)
+    {
+        return StatusCode::NOT_FOUND.into_response();
     }
     if let Ok(item) = state.api.get_media(id).await
         && item.media_type == "movie"
@@ -1604,14 +1689,14 @@ async fn missing_page(State(state): State<WebState>, headers: HeaderMap) -> Resp
             r#"<tr><td><a href="{}">{}</a></td><td>{}</td></tr>"#,
             escape_html(&paths[&item.id]),
             escape_html(&item.title),
-            escape_html(&item.plugin_name)
+            escape_html(&item.library_slug)
         );
     }
     if rows.is_empty() {
         rows.push_str(r#"<tr><td colspan="2">No missing titles.</td></tr>"#);
     }
     let body = format!(
-        r#"<section class="card"><h1>Missing</h1><p>Monitored titles with no matching files in scanned libraries. Partially collected titles are excluded.</p><table><thead><tr><th>Title</th><th>Plugin</th></tr></thead><tbody>{rows}</tbody></table></section>"#
+        r#"<section class="card"><h1>Missing</h1><p>Monitored titles with no matching files in scanned libraries. Partially collected titles are excluded.</p><table><thead><tr><th>Title</th><th>Library</th></tr></thead><tbody>{rows}</tbody></table></section>"#
     );
     security_headers_html(
         StatusCode::OK,
@@ -1854,6 +1939,12 @@ async fn render_libraries_view(
     if schemas.is_empty() {
         return render_layout(state, sess, "Libraries", r#"<h1>Libraries</h1><p>Enable a plugin and restart Annatarr to add or scan folders. <a href="/settings">Review retained data</a></p>"#).await;
     }
+    let summary = state.api.summary().await.ok();
+    let catalogs = summary
+        .as_ref()
+        .map(|s| s.catalogs.as_slice())
+        .unwrap_or_default();
+    let settings = catalog::settings(catalogs, &schemas, &escape_html(&sess.csrf_token));
     let mut rows = String::new();
     for lib in &libs {
         let scan_label = if schemas
@@ -1869,10 +1960,16 @@ async fn render_libraries_view(
             r#"<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td><td>
   <form class="inline" method="post" action="/libraries/{}/scan"><input type="hidden" name="_csrf" value="{}"><button type="submit">Scan Now</button></form>
   <form class="inline" method="post" action="/libraries/{}/import"><input type="hidden" name="_csrf" value="{}"><button type="submit">{scan_label}</button></form>
-  <form class="inline" method="post" action="/libraries/{}/delete"><input type="hidden" name="_csrf" value="{}"><button class="danger" type="submit">Delete</button></form>
+  <details><summary>Detach folder</summary><form method="post" action="/libraries/{}/delete"><input type="hidden" name="_csrf" value="{}"><p>Stop watching this folder and clear its file associations? Files stay on disk.</p><button class="danger" type="submit">Confirm detach</button></form></details>
 </td></tr>"#,
             escape_html(&lib.path),
-            escape_html(&lib.plugin_name),
+            escape_html(
+                catalogs
+                    .iter()
+                    .find(|c| c.id == lib.catalog_id)
+                    .map(|c| c.name.as_str())
+                    .unwrap_or(&lib.library_slug)
+            ),
             lib.file_count,
             escape_html(&lib.created_at),
             lib.id,
@@ -1885,13 +1982,12 @@ async fn render_libraries_view(
     }
 
     let mut plugin_options = String::new();
-    for s in &schemas {
+    for c in catalogs {
         let _ = write!(
             plugin_options,
-            r#"<option value="{}">{} ({})</option>"#,
-            escape_html(&s.name),
-            escape_html(&s.schema.display_name),
-            escape_html(&s.name)
+            r#"<option value="{}">{}</option>"#,
+            escape_html(&c.slug),
+            escape_html(&c.name)
         );
     }
 
@@ -1900,23 +1996,22 @@ async fn render_libraries_view(
         .unwrap_or_default();
 
     let body = format!(
-        r#"<div class="card">
-<h1>Libraries</h1>
+        r#"{err_html}{settings}<div class="card">
+<h2>Library folders</h2>
 <p>Configured directories are observed read-only for existing quality information and live filesystem events.</p>
 <table>
-  <thead><tr><th>Directory Path</th><th>Plugin</th><th>Observed Files</th><th>Added</th><th>Actions</th></tr></thead>
+  <thead><tr><th>Directory Path</th><th>Library</th><th>Observed Files</th><th>Added</th><th>Actions</th></tr></thead>
   <tbody>{rows}</tbody>
 </table>
 </div>
 <div class="card">
 <h2>Add Library Folder</h2>
-{err_html}
 <form method="post" action="/libraries/add">
   <input type="hidden" name="_csrf" value="{csrf}">
   <div class="field-row"><label>Directory Path *</label><input type="text" name="path" placeholder="/media/shows" required></div>
-  <div class="field-row"><label>Plugin *</label><select name="plugin_name" required>{plugin_options}</select></div>
+  <div class="field-row"><label>Library *</label><select name="plugin_name" required>{plugin_options}</select></div>
   <div class="field-row"><label>On adding a folder</label><select name="scan"><option value="import" selected>Scan and import (movies require review)</option><option value="true">Scan only for manual review</option><option value="false">Skip initial scan</option></select></div>
-  <button type="submit">Add Library</button>
+  <button type="submit">Add folder</button>
 </form>
 </div>"#,
         csrf = escape_html(&sess.csrf_token),
@@ -1976,8 +2071,11 @@ async fn library_create_action(
     }
 
     if mode.as_deref() != Some("false") && is_movie(&state, &library.plugin_name).await {
-        return Redirect::to(&format!("/library/{}/add?mode=import", library.plugin_name))
-            .into_response();
+        return Redirect::to(&format!(
+            "/library/{}/add?mode=import",
+            library.library_slug
+        ))
+        .into_response();
     }
     Redirect::to("/libraries").into_response()
 }
@@ -2040,7 +2138,7 @@ async fn library_import_action(
         .find(|l| l.id == id)
         && is_movie(&state, &lib.plugin_name).await
     {
-        return Redirect::to(&format!("/library/{}/add?mode=import", lib.plugin_name))
+        return Redirect::to(&format!("/library/{}/add?mode=import", lib.library_slug))
             .into_response();
     }
     Redirect::to("/libraries").into_response()
@@ -2067,7 +2165,11 @@ async fn library_delete_action(
     Redirect::to("/libraries").into_response()
 }
 
-fn render_schema_form_fields(schema: &MediaSchema, existing: Option<&serde_json::Value>) -> String {
+fn render_schema_form_fields(
+    schema: &MediaSchema,
+    existing: Option<&serde_json::Value>,
+    quality: Option<&str>,
+) -> String {
     let mut ranked_qualities: Vec<&QualityDef> = schema.qualities.iter().collect();
     ranked_qualities.sort_by_key(|q| q.rank);
 
@@ -2109,6 +2211,11 @@ fn render_schema_form_fields(schema: &MediaSchema, existing: Option<&serde_json:
             let current_val = existing
                 .and_then(|obj| obj.get(&f.name))
                 .map(|v| format_prop_for_display(Some(v)))
+                .or_else(|| {
+                    quality
+                        .filter(|_| f.name == "quality_cutoff")
+                        .map(str::to_owned)
+                })
                 .unwrap_or_default();
             let req_attr = if f.required { " required" } else { "" };
             let req_mark = if f.required { " *" } else { "" };
@@ -2367,6 +2474,20 @@ mod tests {
 
     #[async_trait]
     impl CoreApiClient for InMemoryCoreClient {
+        async fn change_catalog(&self, change: &Change) -> Result<bool> {
+            let response = self
+                .api
+                .dispatch("POST", "/api/v1/catalogs", &serde_json::to_vec(change)?)
+                .await;
+            Ok(serde_json::from_slice(&response.body)?)
+        }
+        async fn seerr(&self, req: &SeerrRequest) -> Result<SeerrReply> {
+            let response = self
+                .api
+                .dispatch("POST", "/api/v1/seerr", &serde_json::to_vec(req)?)
+                .await;
+            Ok(serde_json::from_slice(&response.body)?)
+        }
         async fn connections(&self, req: &ConnectionRequest) -> Result<ConnectionReply> {
             let response = self
                 .api
@@ -2740,10 +2861,12 @@ mod tests {
             ("bad", StatusCode::FORBIDDEN),
             (&csrf[..], StatusCode::SEE_OTHER),
         ] {
-            let req=Request::builder().uri("/download-clients").method("POST").header(COOKIE,&cookie).header(CONTENT_TYPE,"application/x-www-form-urlencoded").body(axum::body::Body::from(format!("_csrf={token}&name=SABnzbd&kind=sabnzbd&action=save&url=http%3A%2F%2Flocalhost%3A8080&key=secret-value&category=movies&interval=30")))?;
+            let req=Request::builder().uri("/download-clients").method("POST").header(COOKIE,&cookie).header(CONTENT_TYPE,"application/x-www-form-urlencoded").body(axum::body::Body::from(format!("_csrf={token}&name=SABnzbd&kind=sabnzbd&action=save&url=http%3A%2F%2Flocalhost%3A8080&key=secret-value&category=movies&interval=30&import_method=copy&import_cleanup=false")))?;
             assert_eq!(app.clone().oneshot(req).await?.status(), expected);
         }
         let saved = get("/download-clients").await?;
+        assert!(saved.contains(r#"value="copy" selected"#));
+        assert!(saved.contains(r#"value="false" selected"#));
         assert!(!saved.contains("secret-value"));
         assert!(saved.contains("movies") && saved.contains("Disabled"));
         Ok(())
@@ -2806,6 +2929,7 @@ mod tests {
         let (cookie, csrf) = login_and_get_cookie_and_csrf(&app, "/settings").await;
         for (path, expected) in [
             ("/", "No plugins are active"),
+            ("/system/status", "Poll feeds now"),
             ("/settings", "This cannot be undone"),
             ("/libraries", "Enable a plugin"),
         ] {
@@ -2845,6 +2969,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn seerr_requires_session_csrf_and_configuration() -> Result<()> {
+        let app = setup_web_app().await;
+        let req = Request::builder()
+            .uri("/requests")
+            .body(axum::body::Body::empty())?;
+        assert_eq!(
+            app.clone().oneshot(req).await?.status(),
+            StatusCode::SEE_OTHER
+        );
+        let (cookie, csrf) = login_and_get_cookie_and_csrf(&app, "/").await;
+        for (action, token, expected) in [
+            ("approve", "wrong", StatusCode::FORBIDDEN),
+            ("approve", csrf.as_str(), StatusCode::NOT_FOUND),
+            ("decline", csrf.as_str(), StatusCode::NOT_FOUND),
+            ("remove", csrf.as_str(), StatusCode::BAD_REQUEST),
+        ] {
+            let req = Request::builder()
+                .method("POST")
+                .uri(format!("/requests/1/{action}"))
+                .header(COOKIE, &cookie)
+                .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(axum::body::Body::from(format!("_csrf={token}")))?;
+            assert_eq!(app.clone().oneshot(req).await?.status(), expected);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn discovery_requires_auth_and_shows_movie_preview() -> anyhow::Result<()> {
         let app = setup_web_app().await;
         let request = || Request::builder().uri("/discover");
@@ -2864,6 +3016,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let html = String::from_utf8(response.into_body().collect().await?.to_bytes().to_vec())?;
         for expected in [
+            "discover-banner",
             "Trending &lt;today&gt;",
             "&lt;Arrakis&gt;",
             "/movies/match",
@@ -2914,7 +3067,7 @@ mod tests {
         assert_eq!(bad_login.status(), StatusCode::UNAUTHORIZED);
 
         // 3. Valid login sets HttpOnly SameSite=Strict cookie and renders both reference plugins from schemas
-        let (cookie, csrf) = login_and_get_cookie_and_csrf(&app, "/library/movie-plugin").await;
+        let (cookie, csrf) = login_and_get_cookie_and_csrf(&app, "/library/movies").await;
 
         let missing = app
             .clone()
@@ -2938,8 +3091,8 @@ mod tests {
                 .to_vec(),
         )
         .unwrap();
-        assert_eq!(html.matches("<details open>").count(), 1);
-        for group in ["Activity", "Wanted", "Settings", "System"] {
+        assert_eq!(html.matches("<details open>").count(), 2);
+        for group in ["Library", "Activity", "Wanted", "Settings", "System"] {
             assert!(html.contains(&format!("{group}</summary>")));
         }
         assert!(html.contains(r#"<a href="/missing" aria-current="page">Missing</a>"#));
@@ -3031,7 +3184,8 @@ mod tests {
         )
         .unwrap();
         assert!(dashboard.contains("Welcome to Annatarr"));
-        assert!(dashboard.contains("/library/movie-plugin/add"));
+        assert!(!dashboard.contains("Poll feeds now"));
+        assert!(!dashboard.contains("Quick Actions"));
         assert!(dashboard.contains("import a library"));
         // 4. POST without CSRF token is rejected with 403 Forbidden
         let no_csrf = app
@@ -3039,7 +3193,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/library/movie-plugin/add")
+                    .uri("/library/movies/add")
                     .header(COOKIE, &cookie)
                     .header("Content-Type", "application/x-www-form-urlencoded")
                     .body(axum::body::Body::from("title=Dune&prop_year=2021"))
@@ -3056,7 +3210,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/library/movie-plugin/add")
+                    .uri("/library/movies/add")
                     .header(COOKIE, &cookie)
                     .header("Content-Type", "application/x-www-form-urlencoded")
                     .body(axum::body::Body::from(format!("{xss_payload}{csrf}")))
@@ -3101,8 +3255,8 @@ mod tests {
 
         // Fetch movie-plugin and show-plugin pages and inspect rendered HTML + CSP
         for (path, expected_heading) in [
-            ("/library/movie-plugin", "Movies"),
-            ("/library/show-plugin", "TV Shows"),
+            ("/library/movies", "Movies"),
+            ("/library/tv-shows", "TV Shows"),
         ] {
             let page_resp = app
                 .clone()
@@ -3141,11 +3295,70 @@ mod tests {
             assert!(html.contains("TV Shows"));
             assert!(html.contains("Movies"));
             assert!(!html.contains("<script>alert"));
-            if path == "/library/movie-plugin" {
+            if path == "/library/movies" {
                 assert!(html.contains("&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;"));
                 assert!(html.contains("collection posters"));
+                assert!(!html.contains("/delete\""));
+                assert!(!html.contains("/enrich\""));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn named_libraries_are_independent() -> Result<()> {
+        let app = setup_web_app().await;
+        let (cookie, csrf) = login_and_get_cookie_and_csrf(&app, "/libraries").await;
+        let get = |path: &str| {
+            Request::builder()
+                .uri(path)
+                .header(COOKIE, &cookie)
+                .body(axum::body::Body::empty())
+                .unwrap()
+        };
+        let post = |path: &str, fields: &str| {
+            Request::builder()
+                .method("POST")
+                .uri(path)
+                .header(COOKIE, &cookie)
+                .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(axum::body::Body::from(format!("_csrf={csrf}&{fields}")))
+                .unwrap()
+        };
+        let old = app
+            .clone()
+            .oneshot(get("/library/movie-plugin?view=data_table"))
+            .await?;
+        assert_eq!(old.headers()["location"], "/library/movies?view=data_table");
+        let create = || {
+            post(
+                "/libraries/manage",
+                "plugin=movie-plugin&name=Kids+Movies&layout=data_table",
+            )
+        };
+        assert_eq!(
+            app.clone().oneshot(create()).await?.status(),
+            StatusCode::SEE_OTHER
+        );
+        assert_eq!(
+            app.clone().oneshot(create()).await?.status(),
+            StatusCode::BAD_REQUEST
+        );
+        for slug in ["movies", "kids-movies"] {
+            let path = format!("/library/{slug}");
+            let res = app
+                .clone()
+                .oneshot(post(&format!("{path}/add"), "title=Example&prop_year=2020"))
+                .await?;
+            assert_eq!(res.headers()["location"], path);
+            let page = app.clone().oneshot(get(&path)).await?;
+            let html = String::from_utf8(page.into_body().collect().await?.to_bytes().to_vec())?;
+            assert!(html.contains(&format!("{path}/title/example")));
+        }
+        let wrong = app
+            .oneshot(post("/library/kids-movies/1/delete", ""))
+            .await?;
+        assert_eq!(wrong.status(), StatusCode::NOT_FOUND);
+        Ok(())
     }
 
     #[tokio::test]
@@ -3235,7 +3448,7 @@ mod tests {
         };
         let edit = || {
             Request::builder()
-                .uri("/show-plugin/Show%20Name")
+                .uri("/library/tv-shows/title/Show%20Name")
                 .header(COOKIE, &cookie)
                 .body(axum::body::Body::empty())
                 .unwrap()
@@ -3259,7 +3472,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/library/show-plugin/1/edit")
+                    .uri("/library/tv-shows/1/edit")
                     .header(COOKIE, &cookie)
                     .body(axum::body::Body::empty())
                     .unwrap(),
@@ -3267,7 +3480,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(legacy.status(), StatusCode::SEE_OTHER);
-        assert_eq!(legacy.headers()["location"], "/show-plugin/show-name");
+        assert_eq!(
+            legacy.headers()["location"],
+            "/library/tv-shows/title/show-name"
+        );
         let page = app.clone().oneshot(edit()).await.unwrap();
         let html = String::from_utf8(
             page.into_body()
@@ -3287,7 +3503,7 @@ mod tests {
         assert!(html.contains(r#"commandfor="editor""#));
         assert!(html.contains(r#"name="prop_tags""#));
         assert!(!html.contains(r#"id="prop_episode""#));
-        let uri = "/library/show-plugin/1/entities/2";
+        let uri = "/library/tv-shows/1/entities/2";
         assert_eq!(
             app.clone()
                 .oneshot(post(uri, "monitored=false".into()))
@@ -3329,7 +3545,7 @@ mod tests {
                     .header(COOKIE, &cookie)
                     .header("Content-Type", "application/x-www-form-urlencoded")
                     .body(axum::body::Body::from(format!(
-                        "_csrf={csrf}&plugin=movie-plugin&query=Dune&{body}"
+                        "_csrf={csrf}&plugin=movies&query=Dune&{body}"
                     )))
                     .unwrap(),
             )
@@ -3364,7 +3580,7 @@ mod tests {
         let get = || {
             app.clone().oneshot(
                 Request::builder()
-                    .uri("/movie-plugin/dune")
+                    .uri("/library/movies/title/dune")
                     .header(COOKIE, &cookie)
                     .body(axum::body::Body::empty())
                     .unwrap(),
@@ -3422,7 +3638,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/library/movie-plugin/add?mode=import")
+                    .uri("/library/movies/add?mode=import")
                     .header(COOKIE, &cookie)
                     .body(axum::body::Body::empty())
                     .expect("req"),
@@ -3443,7 +3659,7 @@ mod tests {
         assert!(html.contains("Import and match"));
         assert!(html.contains("12 Angry Men"));
         assert!(html.contains("year=1957"));
-        assert!(html.contains("/library/movie-plugin/discovered/1/add"));
+        assert!(html.contains("/library/movies/discovered/1/add"));
 
         // Import both years and repeat one import to check link idempotence.
         let remake_id = (1..=3)
@@ -3462,7 +3678,7 @@ mod tests {
                 .oneshot(
                     Request::builder()
                         .method("POST")
-                        .uri(format!("/library/movie-plugin/discovered/{id}/add"))
+                        .uri(format!("/library/movies/discovered/{id}/add"))
                         .header(COOKIE, &cookie)
                         .header("Content-Type", "application/x-www-form-urlencoded")
                         .body(axum::body::Body::from(format!("_csrf={csrf}")))
@@ -3478,7 +3694,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/library/movie-plugin?view=data_table")
+                    .uri("/library/movies?view=data_table")
                     .header(COOKIE, &cookie)
                     .body(axum::body::Body::empty())
                     .expect("req"),
@@ -3496,8 +3712,10 @@ mod tests {
         )
         .expect("utf8");
         assert!(after_html.contains(r#"value="data_table" aria-pressed="true""#));
-        assert!(after_html.contains("Enrich"));
-        assert!(after_html.contains("/movie-plugin/12-angry-men"));
+        assert!(after_html.contains("Refresh metadata"));
+        assert!(after_html.contains("<details open><summary>"));
+        assert!(after_html.contains("Library</summary>"));
+        assert!(after_html.contains("/library/movies/title/12-angry-men"));
         assert_eq!(after_html.matches("<td>12 Angry Men</td>").count(), 1);
         assert!(after_html.contains("<td>1957</td>"));
         assert!(after_html.contains("<td>1997</td>"));
@@ -3505,15 +3723,15 @@ mod tests {
             after_html.matches("<td>12 Angry Men (1997)</td>").count(),
             1
         );
-        assert!(after_html.contains("/movie-plugin/12-angry-men-1997"));
+        assert!(after_html.contains("/library/movies/title/12-angry-men-1997"));
         assert!(!after_html.contains("Discovered Files on Disk"));
         assert!(!after_html.contains("CiNEFiLE"));
-        assert!(after_html.contains("/library/movie-plugin/add"));
+        assert!(after_html.contains("/library/movies/add"));
         let response = app
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/movie-plugin/12-angry-men")
+                    .uri("/library/movies/title/12-angry-men")
                     .header(COOKIE, &cookie)
                     .body(axum::body::Body::empty())
                     .unwrap(),
@@ -3540,7 +3758,7 @@ mod tests {
         let page = app
             .oneshot(
                 Request::builder()
-                    .uri("/library/movie-plugin/add?mode=import")
+                    .uri("/library/movies/add?mode=import")
                     .header(COOKIE, &cookie)
                     .body(axum::body::Body::empty())
                     .unwrap(),

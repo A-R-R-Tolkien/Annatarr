@@ -26,9 +26,10 @@ a:hover {color:white}
 :focus-visible {outline:2px solid #65c3ff;outline-offset:3px}
 .app main {margin-left:var(--rail);padding:var(--space);max-width:1850px}
 aside {background:var(--side);width:var(--rail);position:fixed;inset:0 auto 0 0;display:flex;flex-direction:column;padding:0 12px 18px;z-index:2}
-.brand,.brand a,nav a,footer,.section-head,.welcome,.quick a,.metric strong,.section-head a,.actions {display:flex;align-items:center}
-.brand {padding:18px 6px 29px;justify-content:space-between}
-.brand a {color:var(--ink);font-weight:760;letter-spacing:-.04em;font-size:23px;gap:9px}
+.brand,.brand a,nav a,footer,.section-head,.welcome,.metric strong,.section-head a,.actions {display:flex;align-items:center}
+.brand {padding:10px 0;justify-content:space-between}
+.brand a {width:100%;min-width:0}
+.brand img {width:100%;height:auto;filter:drop-shadow(0 0 2px #ffffff80)}
 .brand svg,.metric svg,.login svg {color:var(--blue)}
 .brand label,#menu {display:none}
 nav {overflow-y:auto;scrollbar-width:thin;padding:2px 0}
@@ -51,21 +52,14 @@ footer svg {width:18px;height:18px}
 .welcome {margin-bottom:calc(-.45 * var(--space))}
 .welcome p {font-size:clamp(14px,1.1vw,18px);margin:6px 0 0;color:#d0d6de}
 .badge {display:inline-block;background:#3a4652;color:#dce7f0;padding:3px 9px;white-space:nowrap}
-.welcome .badge {background:#1e3946;color:#92dafa}
-.metrics,.quick {display:grid;gap:var(--gap)}
+.metrics {display:grid;gap:var(--gap)}
 .metrics {grid-template-columns:repeat(auto-fit,minmax(min(100%,max(160px,22%)),1fr))}
-.metric,.quick a,.poster,.card,.collection article {border-radius:8px;background:var(--panel);color:var(--ink)}
-.metric,.quick a,.poster,.tile {transition:background-color .15s,box-shadow .15s}
-.metric:hover,.quick a:hover,.poster:hover,.tile:hover {background:#222b34;box-shadow:0 0 0 2px #52728a}
+.metric,.poster,.card,.collection article {border-radius:8px;background:var(--panel);color:var(--ink)}
+.metric,.poster,.tile {transition:background-color .15s,box-shadow .15s}
+.metric:hover,.poster:hover,.tile:hover {background:#222b34;box-shadow:0 0 0 2px #52728a}
 .metric {padding:clamp(17px,1.65vw,29px);display:grid;gap:7px}
 .metric strong {gap:9px;font-size:clamp(15px,1.16vw,20px);letter-spacing:-.02em}
 .metric b {font-size:clamp(25px,2vw,34px);letter-spacing:-.035em;line-height:1.25}
-.quick {margin-top:15px;grid-template-columns:repeat(auto-fit,minmax(min(100%,max(214px,30%)),1fr))}
-.quick a {gap:14px;padding:clamp(16px,1.55vw,25px)}
-.quick small,.quick strong {display:block}
-.quick i {display:grid;place-items:center;border-radius:50%;width:46px;height:46px;font-size:19px;flex:none;background:#192d44;color:#249aff}
-.quick a:nth-child(2) i {background:#302c42;color:#ac8af2}
-.quick a:last-child i {background:#15363c;color:#11c0c2}
 .section-head {margin-bottom:15px}
 .section-head a {font-weight:600;font-size:13px;color:var(--ink);gap:8px;white-space:nowrap}
 .section-head a:hover {color:#72bdff}
@@ -133,9 +127,6 @@ summary {cursor:pointer}
 .login button {width:100%}
 @media(max-width:940px){
  .metrics {grid-template-columns:repeat(2,minmax(0,1fr))}
- .quick {grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr))}
- .quick a {padding:14px;gap:8px}
- .quick i {height:32px;width:32px}
  .shelf {display:flex;overflow-x:auto;padding-bottom:6px;scroll-snap-type:x proximity}
  .poster {flex:0 0 clamp(145px,28%,190px);scroll-snap-align:start}
 }
@@ -144,18 +135,15 @@ summary {cursor:pointer}
  .app main {margin:0}
  aside {position:sticky;top:0;display:block;width:auto;padding:0 12px;max-height:95dvh;overflow:auto}
  .brand {padding:10px 4px}
- .brand a {font-size:20px}
+ .brand a {width:min(156px,calc(100% - 80px))}
  .brand label {display:flex;align-items:center;gap:6px;cursor:pointer;padding:6px}
  #menu {display:block;position:absolute;opacity:0;right:16px;top:8px;width:80px;height:38px;cursor:pointer}
  .brand:has(+ #menu:focus-visible) label {outline:2px solid var(--blue)}
  #menu:not(:checked)~nav,#menu:not(:checked)~footer {display:none}
  footer {padding-bottom:16px}
  .welcome {align-items:start}
- .welcome .badge {font-size:11px}
  .metric {gap:5px;padding:14px}
  .metric strong {font-size:14px;gap:6px}
- .quick {grid-template-columns:1fr;gap:8px}
- .quick a {gap:12px;padding:11px 14px}
  .collection {grid-template-columns:repeat(2,minmax(0,1fr))}
  .card {scroll-margin:75px}
  h2 {font-size:18px}
@@ -251,6 +239,8 @@ td:first-child .file-button {background:transparent;color:#edf5ff;padding-left:0
 nav details {margin:2px 0;border-left:3px solid transparent}
 nav summary {display:flex;align-items:center;gap:9px;color:var(--ink);padding:11px 6px;font-weight:500;list-style:none}
 nav summary::-webkit-details-marker {display:none}
+nav summary::after {content:"";margin-left:auto;width:6px;height:6px;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:rotate(-45deg)}
+nav details[open] summary::after {transform:rotate(45deg)}
 nav details[open] {background:#29323b;border-color:#26b8dc}
 nav details[open] summary,nav summary:hover {color:#51d6ff;background:#323c47}
 nav details a,nav details span {padding:9px 6px 9px 33px;margin:0}
@@ -308,3 +298,28 @@ nav details span::after {content:"–";float:right}
 .connection-actions {grid-column:1/-1;margin:8px 0 20px}
 .connection input:not([type=checkbox]) {width:100%;min-width:0}
 .connection-actions a {border:1px solid var(--line);background:var(--panel);border-radius:6px;padding:9px 14px}
+
+/* Discovery feed artwork shares the validated poster URLs used by the cards. */
+.discover-banner {position:relative;isolation:isolate;overflow:hidden;border-radius:14px;background:linear-gradient(115deg,#173c57,#22283b);padding:clamp(18px,3vw,44px);min-height:clamp(216px,20vw,322px);display:flex;flex-direction:column;justify-content:end}
+.banner-posters,.discover-banner::before {position:absolute;inset:0;z-index:-1;pointer-events:none}
+.banner-posters {display:flex;justify-content:end;gap:5px;z-index:-2}
+.banner-posters:empty {background:url(/static/demo.png) center top / auto 200% repeat-x}
+.banner-posters img {flex:0 0 14%;min-width:0;height:100%;object-fit:cover}
+.discover-banner::before {content:"";background:linear-gradient(0deg,#08131ff7,transparent 90%),linear-gradient(95deg,#0c1c2ebd,transparent 80%)}
+.discover-banner h1 {font-size:clamp(32px,3.3vw,52px);color:white;text-shadow:0 2px 12px #0008}
+.discover-banner .discover-tabs {overflow:visible;padding:0;margin:18px 0 0}
+.discover-banner .discover-tabs a {background:#101b28ec;color:white;border-color:#ffffff50;font-weight:600}
+.discover-banner .discover-tabs a:hover {background:#254b69}
+.discover-banner .discover-tabs a[aria-current] {background:#edf6ff;color:#102137;border-color:white}
+.request {display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;overflow-wrap:anywhere;margin-top:16px}
+.request .actions {padding:0}
+.request p {margin-bottom:0}
+@media(max-width:650px) {
+ .banner-posters img {flex-basis:33%}
+ .discover-banner {min-height:265px}
+ .discover-banner .discover-tabs {display:grid;grid-template-columns:1fr 1fr}
+ .discover-banner .discover-tabs a {justify-content:center;text-align:center;font-size:13px;padding:9px 4px}
+}
+.library-editor {border-top:1px solid var(--line);padding:14px 0}
+.library-editor form,form.library-editor {display:grid;gap:12px;max-width:540px;margin:12px 0}
+.library-editor button {justify-self:start}

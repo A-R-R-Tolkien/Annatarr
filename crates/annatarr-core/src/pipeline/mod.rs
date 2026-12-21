@@ -3,7 +3,8 @@
 //! Coordinates matching, file comparison, multi-plugin precedence, host-owned
 //! deduplication/cap policy, candidate recording, and dispatch to [`Grabber`].
 
-use std::collections::BTreeSet;
+use futures_util::{StreamExt, stream};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -14,8 +15,8 @@ use crate::db::{Database, ReleaseRow};
 use crate::feeds::release_row_to_entry;
 use crate::grab::{GrabOutcome, Grabber};
 use crate::plugin::{
-    FileInfo, MatchDecision, MediaItem, ParsedRelease, PluginRuntime, Verdict, VerdictAction,
-    json_value_to_properties,
+    FileInfo, LoadedPlugin, MatchDecision, MediaItem, ParsedRelease, PluginRuntime, Verdict,
+    VerdictAction, json_value_to_properties,
 };
 
 /// Summary statistics from running one pipeline pass.
@@ -31,6 +32,11 @@ pub struct PipelineSummary {
     pub would_grabs: usize,
     /// Releases skipped by policy or plugin verdict.
     pub skipped: usize,
+}
+
+struct PluginLibrary {
+    plugin: LoadedPlugin,
+    catalogs: BTreeMap<i64, Vec<MediaItem>>,
 }
 
 struct PluginEval {
@@ -104,120 +110,50 @@ impl Pipeline {
             }
         }
 
-        let mut grabs_this_cycle = 0usize;
+        // One immutable snapshot per pass. Keep catalogs separate even when
+        // they use the same plugin and contain identically named items.
+        let mut libraries = Vec::with_capacity(active_plugins.len());
+        for plugin in active_plugins {
+            let monitored_rows = self
+                .db
+                .list_monitored_by_media_type(&plugin.schema.media_type)
+                .await?;
 
-        for release_row in releases {
-            summary.releases_processed += 1;
-            let entry = release_row_to_entry(release_row);
-            let mut evals: Vec<PluginEval> = Vec::new();
-
-            for plugin in &active_plugins {
-                let monitored_rows = self
-                    .db
-                    .list_monitored_by_media_type(&plugin.schema.media_type)
-                    .await?;
-
-                let mut library = Vec::with_capacity(monitored_rows.len());
-                for row in monitored_rows
-                    .iter()
-                    .filter(|row| row.plugin_name == plugin.name)
-                {
-                    let props_val: serde_json::Value = serde_json::from_str(&row.properties_json)
-                        .unwrap_or_else(|_| serde_json::json!({}));
-                    let properties = json_value_to_properties(&plugin.schema, &props_val)?;
-                    library.push(MediaItem {
-                        id: row.id as u64,
-                        title: row.title.clone(),
-                        monitored: row.monitored != 0,
-                        properties,
-                    });
-                }
-
-                let match_res = match self
-                    .runtime
-                    .match_release(&plugin.name, &entry, &library)
-                    .await
-                {
-                    Ok(m) => m,
-                    Err(err) => {
-                        tracing::warn!(
-                            plugin = %plugin.name,
-                            release_id = release_row.id,
-                            error = %err,
-                            "plugin match_release failed"
-                        );
-                        continue;
-                    }
-                };
-
-                if match_res.decision == MatchDecision::Matched
-                    && let Some(item_id) = match_res.matched_item
-                {
-                    let Some(item) = library.iter().find(|m| m.id == item_id) else {
-                        continue;
-                    };
-                    let properties =
-                        crate::plugin::properties_to_json_value(&match_res.parsed.properties);
-                    let path = plugin.schema.entity_path(&properties);
-                    let (entity, monitored) = self.db.resolve_entity(item_id as i64, &path).await?;
-                    if !monitored {
-                        evals.push(PluginEval {
-                            plugin_name: plugin.name.clone(),
-                            media_id: Some(item_id as i64),
-                            verdict: Verdict {
-                                action: VerdictAction::Skip,
-                                reason: "Entity or ancestor is unmonitored".into(),
-                            },
-                            parsed: match_res.parsed,
-                        });
-                        continue;
-                    }
-                    let existing_rows = self.db.evaluation_files(&plugin.name, entity).await?;
-                    let existing: Vec<FileInfo> = existing_rows
-                        .into_iter()
-                        .map(|f| FileInfo {
-                            path: f.file_path,
-                            size_bytes: f.size_bytes as u64,
-                            quality: f.quality,
-                        })
-                        .collect();
-
-                    let verdict = match self
-                        .runtime
-                        .evaluate(&plugin.name, &entry, &match_res.parsed, item, &existing)
-                        .await
-                    {
-                        Ok(v) => v,
-                        Err(err) => {
-                            tracing::warn!(
-                                plugin = %plugin.name,
-                                release_id = release_row.id,
-                                error = %err,
-                                "plugin evaluate failed"
-                            );
-                            continue;
-                        }
-                    };
-
-                    evals.push(PluginEval {
-                        plugin_name: plugin.name.clone(),
-                        media_id: Some(item_id as i64),
-                        verdict,
-                        parsed: match_res.parsed,
-                    });
-                } else {
-                    evals.push(PluginEval {
-                        plugin_name: plugin.name.clone(),
-                        media_id: None,
-                        verdict: Verdict {
-                            action: VerdictAction::Skip,
-                            reason: match_res.reason,
-                        },
-                        parsed: match_res.parsed,
-                    });
-                }
+            let mut groups = BTreeMap::<i64, Vec<MediaItem>>::new();
+            for row in monitored_rows
+                .into_iter()
+                .filter(|row| row.plugin_name == plugin.name)
+            {
+                let props_val: serde_json::Value = serde_json::from_str(&row.properties_json)
+                    .unwrap_or_else(|_| serde_json::json!({}));
+                let properties = json_value_to_properties(&plugin.schema, &props_val)?;
+                groups.entry(row.catalog_id).or_default().push(MediaItem {
+                    id: row.id as u64,
+                    title: row.title,
+                    monitored: row.monitored != 0,
+                    properties,
+                });
             }
 
+            if groups.is_empty() {
+                groups.insert(0, Vec::new());
+            }
+            libraries.push(PluginLibrary {
+                plugin,
+                catalogs: groups,
+            });
+        }
+
+        // buffered yields in feed order, including when a later match finishes
+        // first. Only this consumer writes candidates and dispatches grabs.
+        let mut pending = stream::iter(0..releases.len())
+            .map(|i| self.evaluate_release(&releases[i], &libraries))
+            .buffered(self.runtime.concurrency());
+        let mut grabs_this_cycle = 0usize;
+        while let Some(result) = pending.next().await {
+            let release_row = &releases[summary.releases_processed];
+            summary.releases_processed += 1;
+            let evals = result?;
             if evals.is_empty() {
                 continue;
             }
@@ -231,6 +167,7 @@ impl Pipeline {
             }
 
             let winner_name = evals[winner_idx].plugin_name.clone();
+            let mut candidates = Vec::with_capacity(evals.len());
             for (idx, eval) in evals.iter().enumerate() {
                 let parsed_json =
                     serde_json::to_string(&eval.parsed).unwrap_or_else(|_| "{}".to_owned());
@@ -245,18 +182,18 @@ impl Pipeline {
                         (eval.verdict.action, eval.verdict.reason.clone())
                     };
 
-                self.db
-                    .upsert_candidate(
-                        release_row.id,
-                        eval.media_id,
-                        &eval.plugin_name,
-                        recorded_action.as_str(),
-                        Some(&recorded_reason),
-                        &parsed_json,
-                    )
-                    .await?;
-                summary.candidates_recorded += 1;
+                candidates.push(crate::db::CandidateWrite {
+                    media_id: eval.media_id,
+                    plugin_name: &eval.plugin_name,
+                    action: recorded_action.as_str(),
+                    reason: Some(recorded_reason),
+                    parsed_json,
+                });
             }
+            self.db
+                .upsert_candidates(release_row.id, &candidates)
+                .await?;
+            summary.candidates_recorded += candidates.len();
 
             let winner = &evals[winner_idx];
             if !matches!(
@@ -324,6 +261,119 @@ impl Pipeline {
         }
 
         Ok(summary)
+    }
+
+    async fn evaluate_release(
+        &self,
+        release_row: &ReleaseRow,
+        libraries: &[PluginLibrary],
+    ) -> Result<Vec<PluginEval>> {
+        let entry = release_row_to_entry(release_row);
+        let mut evals = Vec::new();
+        for PluginLibrary { plugin, catalogs } in libraries {
+            let start = evals.len();
+            for (&catalog_id, library) in catalogs {
+                let match_res = match self
+                    .runtime
+                    .match_release(&plugin.name, &entry, library)
+                    .await
+                {
+                    Ok(m) => m,
+                    Err(err) => {
+                        tracing::warn!(
+                            plugin = %plugin.name,
+                            release_id = release_row.id,
+                            error = %err,
+                            "plugin match_release failed"
+                        );
+                        continue;
+                    }
+                };
+
+                if match_res.decision == MatchDecision::Matched
+                    && let Some(item_id) = match_res.matched_item
+                {
+                    let Some(item) = library.iter().find(|m| m.id == item_id) else {
+                        continue;
+                    };
+                    let properties =
+                        crate::plugin::properties_to_json_value(&match_res.parsed.properties);
+                    let path = plugin.schema.entity_path(&properties);
+                    let (entity, monitored) = self.db.resolve_entity(item_id as i64, &path).await?;
+                    if !monitored {
+                        evals.push(PluginEval {
+                            plugin_name: plugin.name.clone(),
+                            media_id: Some(item_id as i64),
+                            verdict: Verdict {
+                                action: VerdictAction::Skip,
+                                reason: "Entity or ancestor is unmonitored".into(),
+                            },
+                            parsed: match_res.parsed,
+                        });
+                        continue;
+                    }
+                    let existing_rows = self
+                        .db
+                        .catalog_evaluation_files(&plugin.name, entity, Some(catalog_id))
+                        .await?;
+                    let existing: Vec<FileInfo> = existing_rows
+                        .into_iter()
+                        .map(|f| FileInfo {
+                            path: f.file_path,
+                            size_bytes: f.size_bytes as u64,
+                            quality: f.quality,
+                        })
+                        .collect();
+
+                    let verdict = match self
+                        .runtime
+                        .evaluate(&plugin.name, &entry, &match_res.parsed, item, &existing)
+                        .await
+                    {
+                        Ok(v) => v,
+                        Err(err) => {
+                            tracing::warn!(
+                                plugin = %plugin.name,
+                                release_id = release_row.id,
+                                error = %err,
+                                "plugin evaluate failed"
+                            );
+                            continue;
+                        }
+                    };
+
+                    evals.push(PluginEval {
+                        plugin_name: plugin.name.clone(),
+                        media_id: Some(item_id as i64),
+                        verdict,
+                        parsed: match_res.parsed,
+                    });
+                } else {
+                    evals.push(PluginEval {
+                        plugin_name: plugin.name.clone(),
+                        media_id: None,
+                        verdict: Verdict {
+                            action: VerdictAction::Skip,
+                            reason: match_res.reason,
+                        },
+                        parsed: match_res.parsed,
+                    });
+                }
+            }
+            // The existing release policy records one winning verdict per plugin.
+            if evals.len() > start + 1 {
+                let mut best = start;
+                for i in start + 1..evals.len() {
+                    if evals[i].verdict.action.priority() > evals[best].verdict.action.priority() {
+                        best = i;
+                    }
+                }
+                evals.swap(start, best);
+                evals.truncate(start + 1);
+            }
+        }
+
+        Ok(evals)
     }
 }
 

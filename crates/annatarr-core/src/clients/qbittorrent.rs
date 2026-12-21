@@ -21,6 +21,7 @@ pub struct QbittorrentClient {
 
 #[derive(Debug, Deserialize)]
 struct QbitTorrentInfo {
+    content_path: Option<std::path::PathBuf>,
     hash: String,
     name: String,
     state: String,
@@ -101,6 +102,7 @@ impl ClientReader for QbittorrentClient {
                 let state = map_qbit_state(&t.state, t.progress);
                 if state != ClientItemState::Completed {
                     Some(ClientItem {
+                        content_path: t.content_path,
                         client_type: "qbittorrent".to_owned(),
                         client_ref: t.hash.to_ascii_lowercase(),
                         title: t.name,
@@ -122,6 +124,7 @@ impl ClientReader for QbittorrentClient {
                 let state = map_qbit_state(&t.state, t.progress);
                 if matches!(state, ClientItemState::Completed | ClientItemState::Failed) {
                     Some(ClientItem {
+                        content_path: t.content_path,
                         client_type: "qbittorrent".to_owned(),
                         client_ref: t.hash.to_ascii_lowercase(),
                         title: t.name,

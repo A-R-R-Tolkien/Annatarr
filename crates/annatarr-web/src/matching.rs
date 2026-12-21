@@ -132,16 +132,14 @@ async fn review(
     let file = get("file").map(|v| v.parse::<i64>()).transpose()?;
     let media = get("media").map(|v| v.parse::<i64>()).transpose()?;
     ensure!(
-        state
-            .api
-            .schemas()
+        catalog::schemas(state)
             .await?
             .iter()
             .any(|p| p.name == plugin && p.schema.media_type == "movie"),
         "Unknown movie plugin"
     );
     let mut items = state.api.list_media(Some(&plugin)).await?;
-    items.retain(|m| m.plugin_name == plugin && m.media_type == "movie");
+    items.retain(|m| m.library_slug == plugin && m.media_type == "movie");
     let item = media
         .map(|id| {
             items
@@ -162,7 +160,7 @@ async fn review(
     }
     if file.is_some() || media.is_some() {
         for f in state.api.list_discovered_files(Some(&plugin)).await? {
-            if f.plugin_name != plugin
+            if f.library_slug != plugin
                 || !match file {
                     Some(id) => f.file_id == id && f.linked_media_ids.is_empty() && media.is_none(),
                     None => media.is_some_and(|id| f.linked_media_ids.contains(&id)),
@@ -409,12 +407,21 @@ async fn apply(state: &WebState, p: Pending) -> Result<Response> {
                 )
                 .await?
         } else {
+            let monitored = state
+                .api
+                .summary()
+                .await?
+                .catalogs
+                .into_iter()
+                .find(|c| c.slug == p.plugin)
+                .context("Library unavailable")?
+                .monitored;
             state
                 .api
                 .create_media(&CreateMediaRequest {
                     plugin_name: p.plugin,
                     title: hit.title,
-                    monitored: true,
+                    monitored,
                     properties,
                     enrich: false,
                 })

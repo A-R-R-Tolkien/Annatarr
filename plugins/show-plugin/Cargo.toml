@@ -9,7 +9,7 @@ description = "Reference TV show parsing, matching, and evaluation plugin for an
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-annatarr-plugin-sdk = { path = "../../crates/annatarr-plugin-sdk" }
-regex.workspace = true
+annatarr-plugin-sdk = { path = "../../crates/annatarr-plugin-sdk", features = ["release-parser"] }
+regex-lite.workspace = true
 serde.workspace = true
 serde_json.workspace = true

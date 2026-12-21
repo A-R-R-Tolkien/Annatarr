@@ -7,11 +7,12 @@
 !config/plugin-source.toml
 !container/config.toml
 !scripts/build-ffmpeg.sh
+!scripts/assets/demo-posters.png
 !migrations/*.sql
 !crates/**
-!plugins/**/Cargo.toml
-!plugins/**/*.rs
+!plugins/**
 !wit/**
 **/target/**
+**/*.wasm
 **/*.secret
 **/*.ed25519-seed

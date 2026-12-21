@@ -81,3 +81,54 @@ webui bind="127.0.0.1:8088": build-plugins
 # Explore the UI offline with disposable sample media and a temporary password
 demo: build
     python3 scripts/demo.py
+
+# Build the container image locally and push it to GitHub Container Registry (GHCR)
+push-container tag="latest" image="ghcr.io/a-r-r-tolkien/annatarr":
+    #!/usr/bin/env bash
+    set -euo pipefail
+
+    cli="${CONTAINER_CLI:-}"
+    if [ -z "$cli" ]; then
+        if command -v docker >/dev/null 2>&1; then
+            cli=docker
+        elif command -v podman >/dev/null 2>&1; then
+            cli=podman
+        else
+            echo "No container CLI found (expected docker or podman on PATH, or set CONTAINER_CLI)." >&2
+            exit 1
+        fi
+    fi
+
+    token="${GHCR_TOKEN:-${GITHUB_TOKEN:-}}"
+    if [ -z "$token" ] && command -v gh >/dev/null 2>&1; then
+        token="$(gh auth token 2>/dev/null || true)"
+    fi
+
+    user="${GHCR_USER:-}"
+    if [ -z "$user" ] && command -v gh >/dev/null 2>&1; then
+        user="$(gh api user -q .login 2>/dev/null || true)"
+    fi
+
+    if [ -z "$token" ] || [ -z "$user" ]; then
+        echo "Missing GHCR credentials. Set GHCR_USER and GHCR_TOKEN (with write:packages scope), or run 'gh auth login -s write:packages'." >&2
+        exit 1
+    fi
+
+    sha_tag="sha-$(git rev-parse HEAD)"
+    if [ -n "$(git status --porcelain)" ]; then
+        echo "Warning: working tree has uncommitted changes; tagging image as ${sha_tag}-dirty." >&2
+        sha_tag="${sha_tag}-dirty"
+    fi
+
+    "$cli" build \
+        --label "org.opencontainers.image.source=https://github.com/A-R-R-Tolkien/Annatarr" \
+        -t "{{image}}:{{tag}}" \
+        -t "{{image}}:${sha_tag}" \
+        .
+
+    printf '%s\n' "$token" | "$cli" login ghcr.io -u "$user" --password-stdin
+
+    "$cli" push "{{image}}:{{tag}}"
+    "$cli" push "{{image}}:${sha_tag}"
+
+    echo "Pushed {{image}}:{{tag}} and {{image}}:${sha_tag}"

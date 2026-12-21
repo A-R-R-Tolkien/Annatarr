@@ -3,14 +3,15 @@
 //! Used both by the `fs-watch` subsystem on startup/events and by the local API
 //! when a library directory is added, rescanned, or imported into `media_items`.
 
-use std::collections::HashSet;
+use futures_util::{StreamExt, stream};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::config::LibraryConfig;
-use crate::db::{Database, LibraryFileRow, MediaItemRow};
+use crate::db::{Database, FileObservation, LibraryFileRow, MediaItemRow};
 use crate::plugin::{
     MediaSchema, PluginRuntime, properties_to_json_value, validate_item_properties_json,
 };
@@ -27,6 +28,7 @@ pub enum WatcherCommand {
 /// Discovered file on disk enriched with plugin-parsed title and properties.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiscoveredFileView {
+    pub library_slug: String,
     /// Primary key in `library_files`.
     pub file_id: i64,
     /// Owning library root path.
@@ -64,27 +66,86 @@ pub async fn scan_library_dir(
     lib_root: &Path,
     plugin_name: &str,
 ) -> Result<usize> {
-    if !lib_root.exists() {
-        tracing::debug!(path = %lib_root.display(), "library folder does not exist yet; skipping scan");
-        return Ok(0);
-    }
+    scan_files(db, runtime, lib_root, plugin_name, None).await
+}
 
-    let mut count = 0usize;
-    let mut stack = vec![lib_root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if path.is_file() {
-                observe_library_file(db, runtime, lib_root, plugin_name, &path, None).await?;
-                count += 1;
+type ParsedFile = (String, serde_json::Value, Vec<(String, String)>);
+type ImportCache = HashMap<String, ParsedFile>;
+
+async fn scan_files(
+    db: &Database,
+    runtime: &dyn PluginRuntime,
+    lib_root: &Path,
+    plugin_name: &str,
+    mut import: Option<(&MediaSchema, &mut ImportCache)>,
+) -> Result<usize> {
+    // Backpressure keeps traversal bounded even on very large network mounts.
+    const BATCH: usize = 64;
+    let root = lib_root.to_owned();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(BATCH);
+    let walk = tokio::task::spawn_blocking(move || {
+        let mut stack = vec![root];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(meta) = std::fs::metadata(&path) else {
+                    continue;
+                };
+                if meta.is_dir() {
+                    stack.push(path);
+                } else if meta.is_file() && tx.blocking_send((path, meta.len() as i64)).is_err() {
+                    return;
+                }
             }
         }
+    });
+    let mut count = 0;
+    let schema = import.as_ref().map(|(schema, _)| *schema);
+    let mut paths = Vec::with_capacity(BATCH);
+    while let Some(file) = rx.recv().await {
+        paths.push(file);
+        while paths.len() < BATCH {
+            let Some(file) = rx.recv().await else { break };
+            paths.push(file);
+        }
+        let mut pending = stream::iter(paths.drain(..))
+            .map(|(path, size)| async move {
+                let mut observation = FileObservation {
+                    path: path.to_string_lossy().into_owned(),
+                    size,
+                    quality: None,
+                };
+                let mut parsed = None;
+                let stem = fallback_stem(&path);
+                if !stem.is_empty()
+                    && !is_ignored_sidecar(&path)
+                    && let Ok(mut release) = runtime.parse_release(plugin_name, &stem).await
+                {
+                    observation.quality = release.quality.take();
+                    if let Some(schema) = schema {
+                        parsed = Some(
+                            file_properties(runtime, schema, plugin_name, &path, release).await,
+                        );
+                    }
+                }
+                (observation, parsed)
+            })
+            .buffered(runtime.concurrency());
+        let mut rows = Vec::with_capacity(BATCH);
+        while let Some((row, parsed)) = pending.next().await {
+            if let (Some((_, cache)), Some(parsed)) = (&mut import, parsed) {
+                cache.insert(row.path.clone(), parsed);
+            }
+            rows.push(row);
+        }
+        db.upsert_library_files(&lib_root.to_string_lossy(), plugin_name, &rows)
+            .await?;
+        count += rows.len();
     }
+    walk.await?;
     Ok(count)
 }
 
@@ -141,16 +202,18 @@ pub async fn list_discovered_files(
     runtime: &dyn PluginRuntime,
     plugin_filter: Option<&str>,
 ) -> Result<Vec<DiscoveredFileView>> {
-    let rows = db.list_library_files(plugin_filter).await?;
+    let plugins = runtime.list_loaded();
+    let catalogs = db.catalogs(&plugins).await?;
+    let roots = db.list_libraries().await?;
+    let rows = db.list_library_files(None).await?;
     let mut links = std::collections::HashMap::<i64, Vec<i64>>::new();
     let mut entities = std::collections::HashMap::<i64, Vec<i64>>::new();
     for (file, media, entity) in sqlx::query_as::<_, (i64, i64, i64)>(
         "SELECT x.file_id,e.media_id,e.id FROM media_file_entities x
          JOIN media_entities e ON e.id=x.entity_id
          JOIN library_files f ON f.id=x.file_id
-         WHERE ?1 IS NULL OR f.plugin_name=?1",
+         ",
     )
-    .bind(plugin_filter)
     .fetch_all(db.pool())
     .await?
     {
@@ -161,53 +224,62 @@ pub async fn list_discovered_files(
         entities.entry(file).or_default().push(entity);
     }
     let mut views = Vec::new();
-    let mut cached_media: std::collections::HashMap<String, Vec<MediaItemRow>> =
-        std::collections::HashMap::new();
-
+    let mut cached_media = HashMap::new();
+    let mut selected = Vec::new();
     for row in rows {
-        let file_path = Path::new(&row.file_path);
-        if is_ignored_sidecar(file_path) {
+        if is_ignored_sidecar(Path::new(&row.file_path)) {
             continue;
         }
-        let Some((loaded, _)) = runtime.get_loaded(&row.plugin_name) else {
+        let Some((plugin_index, loaded)) = plugins
+            .iter()
+            .enumerate()
+            .find(|(_, p)| p.name == row.plugin_name)
+        else {
             continue;
         };
-
-        let existing_items = if let Some(items) = cached_media.get(&row.plugin_name) {
-            items
-        } else {
-            let loaded_items = db.list_media_items(Some(&row.plugin_name)).await?;
-            cached_media.insert(row.plugin_name.clone(), loaded_items);
-            cached_media
-                .get(&row.plugin_name)
-                .expect("just inserted plugin media items")
+        let root = roots
+            .iter()
+            .find(|l| l.path == row.library_path && l.plugin_name == row.plugin_name);
+        let Some(catalog) = catalogs.iter().find(|c| {
+            c.plugin_name == row.plugin_name && root.map_or(c.is_default, |r| r.catalog_id == c.id)
+        }) else {
+            continue;
         };
-
-        let (suggested_title, suggested_properties, _) =
-            parse_file_for_plugin(runtime, &loaded.schema, &row.plugin_name, file_path)
+        if plugin_filter.is_some_and(|filter| filter != row.plugin_name && filter != catalog.slug) {
+            continue;
+        }
+        if !cached_media.contains_key(&catalog.slug) {
+            let items = db.list_media_items(Some(&catalog.slug)).await?;
+            cached_media.insert(catalog.slug.clone(), MediaIndex::new(items, &loaded.schema));
+        }
+        selected.push((row, plugin_index, catalog.slug.clone()));
+    }
+    let plugins = &plugins;
+    let mut pending = stream::iter(selected)
+        .map(|(row, plugin_index, slug)| async move {
+            let schema = &plugins[plugin_index].schema;
+            let path = Path::new(&row.file_path);
+            let parsed = parse_file_for_plugin(runtime, schema, &row.plugin_name, path)
                 .await
-                .unwrap_or_else(|_| (fallback_stem(file_path), serde_json::json!({}), Vec::new()));
-
-        let suggested_title = library_title(
-            existing_items,
-            &loaded.schema,
-            &suggested_title,
-            &suggested_properties,
-        );
+                .unwrap_or_else(|_| (fallback_stem(path), serde_json::json!({}), Vec::new()));
+            (row, schema, slug, parsed)
+        })
+        .buffered(runtime.concurrency());
+    while let Some((row, schema, slug, (title, suggested_properties, _))) = pending.next().await {
+        let index = &cached_media[&slug];
+        let suggested_title =
+            resolve_title(schema, &title, &suggested_properties, |t| index.exact(t));
         let linked_media_ids = links.remove(&row.id).unwrap_or_default();
         let suggested_media_id = if linked_media_ids.is_empty() {
-            find_tracked_item(
-                existing_items,
-                &loaded.schema,
-                &suggested_title,
-                &suggested_properties,
-            )
-            .map(|item| item.id)
+            index
+                .find(schema, &suggested_title, &suggested_properties)
+                .map(|item| item.id)
         } else {
             None
         };
 
         views.push(DiscoveredFileView {
+            library_slug: slug,
             file_id: row.id,
             library_path: row.library_path,
             plugin_name: row.plugin_name,
@@ -257,9 +329,13 @@ pub async fn add_discovered_file_to_media(
         );
     }
 
-    let existing = db.list_media_items(Some(&file_row.plugin_name)).await?;
-    let title = library_title(&existing, &loaded.schema, &title, &props_val);
-    if let Some(found) = find_tracked_item(&existing, &loaded.schema, &title, &props_val) {
+    let catalog = db.file_catalog(&file_row).await?;
+    let existing = MediaIndex::new(
+        db.list_media_items(Some(&catalog.slug)).await?,
+        &loaded.schema,
+    );
+    let title = resolve_title(&loaded.schema, &title, &props_val, |t| existing.exact(t));
+    if let Some(found) = existing.find(&loaded.schema, &title, &props_val) {
         db.link_entity_file(found.id, file_id, &path).await?;
         return Ok(found.clone());
     }
@@ -267,11 +343,11 @@ pub async fn add_discovered_file_to_media(
     let validated = validate_item_properties_json(&loaded.schema, &props_val, true)?;
     let props_json = serde_json::to_string(&validated)?;
     let item = db
-        .insert_media_item(
-            &loaded.name,
+        .insert_in_catalog(
+            &catalog,
             &loaded.schema.media_type,
             title.trim(),
-            true,
+            catalog.monitored,
             &props_json,
         )
         .await?;
@@ -304,13 +380,22 @@ pub async fn import_discovered_for_library(
         .get_loaded(&lib.plugin_name)
         .with_context(|| format!("plugin '{}' is not loaded", lib.plugin_name))?;
 
-    let files_observed = scan_library_dir(db, runtime, lib_path, &lib.plugin_name).await?;
+    let mut cache = ImportCache::new();
+    let import = (loaded.schema.media_type != "movie").then_some((&loaded.schema, &mut cache));
+    let files_observed = scan_files(db, runtime, lib_path, &lib.plugin_name, import).await?;
     // Movie matches require individual confirmation, even when the guess is unique.
     if loaded.schema.media_type == "movie" {
         return Ok((files_observed, 0));
     }
     let files: Vec<LibraryFileRow> = db.list_library_files_for_library_path(&lib.path).await?;
-    let mut existing = db.list_media_items(Some(&lib.plugin_name)).await?;
+    let catalog = db
+        .catalog(&lib.library_slug)
+        .await?
+        .context("Missing library")?;
+    let mut existing = MediaIndex::new(
+        db.list_media_items(Some(&catalog.slug)).await?,
+        &loaded.schema,
+    );
     let mut items_added = 0usize;
 
     for row in files {
@@ -318,24 +403,25 @@ pub async fn import_discovered_for_library(
         if is_ignored_sidecar(p) {
             continue;
         }
-        let Ok((title, props_val, path)) =
-            parse_file_for_plugin(runtime, &loaded.schema, &lib.plugin_name, p).await
-        else {
-            continue;
+        // Older observations may not have been seen during this walk.
+        let (title, props_val, path) = match cache.remove(&row.file_path) {
+            Some(parsed) => parsed,
+            None => match parse_file_for_plugin(runtime, &loaded.schema, &lib.plugin_name, p).await
+            {
+                Ok(parsed) => parsed,
+                Err(_) => continue,
+            },
         };
         if title.trim().is_empty() {
             continue;
         }
-        if let Some(item) = find_tracked_item(&existing, &loaded.schema, &title, &props_val) {
+        if let Some(item) = existing.find(&loaded.schema, &title, &props_val) {
             db.link_entity_file(item.id, row.id, &path).await?;
             continue;
         }
         // A title with conflicting required properties cannot be linked safely.
         // Leave the file unlinked and continue importing the rest of the library.
-        if existing
-            .iter()
-            .any(|item| item.title.trim().eq_ignore_ascii_case(title.trim()))
-        {
+        if existing.exact(&title).is_some() {
             continue;
         }
         let Ok(validated) = validate_item_properties_json(&loaded.schema, &props_val, true) else {
@@ -343,16 +429,16 @@ pub async fn import_discovered_for_library(
         };
         let props_json = serde_json::to_string(&validated)?;
         let inserted = db
-            .insert_media_item(
-                &loaded.name,
+            .insert_in_catalog(
+                &catalog,
                 &loaded.schema.media_type,
                 title.trim(),
-                true,
+                catalog.monitored,
                 &props_json,
             )
             .await?;
         db.link_entity_file(inserted.id, row.id, &path).await?;
-        existing.push(inserted);
+        existing.push(inserted, &loaded.schema);
         items_added += 1;
     }
 
@@ -364,9 +450,19 @@ async fn parse_file_for_plugin(
     schema: &MediaSchema,
     plugin_name: &str,
     file_path: &Path,
-) -> Result<(String, serde_json::Value, Vec<(String, String)>)> {
+) -> Result<ParsedFile> {
     let stem = fallback_stem(file_path);
     let parsed_file = runtime.parse_release(plugin_name, &stem).await?;
+    Ok(file_properties(runtime, schema, plugin_name, file_path, parsed_file).await)
+}
+
+async fn file_properties(
+    runtime: &dyn PluginRuntime,
+    schema: &MediaSchema,
+    plugin_name: &str,
+    file_path: &Path,
+    parsed_file: crate::plugin::ParsedRelease,
+) -> ParsedFile {
     let mut title = parsed_file.media_title.trim().to_owned();
     let properties = properties_to_json_value(&parsed_file.properties);
     let path = schema.entity_path(&properties);
@@ -394,7 +490,7 @@ async fn parse_file_for_plugin(
         }
     }
 
-    Ok((title, serde_json::Value::Object(props_map), path))
+    (title, serde_json::Value::Object(props_map), path)
 }
 
 /// Retains only schema fields marked `required` or `searchable` when creating
@@ -427,6 +523,19 @@ pub(crate) fn library_title(
     title: &str,
     props: &serde_json::Value,
 ) -> String {
+    resolve_title(schema, title, props, |t| {
+        existing
+            .iter()
+            .find(|item| item.title.trim().eq_ignore_ascii_case(t))
+    })
+}
+
+fn resolve_title<'a>(
+    schema: &MediaSchema,
+    title: &str,
+    props: &serde_json::Value,
+    lookup: impl Fn(&str) -> Option<&'a MediaItemRow>,
+) -> String {
     let title = title.trim();
     let Some(year) = props["year"]
         .as_i64()
@@ -437,16 +546,10 @@ pub(crate) fn library_title(
     let suffix = format!(" ({year})");
     let base = title.strip_suffix(&suffix).unwrap_or(title);
     let qualified = format!("{base}{suffix}");
-    if let Some(item) = existing
-        .iter()
-        .find(|item| item.title.trim().eq_ignore_ascii_case(&qualified))
-    {
+    if let Some(item) = lookup(&qualified) {
         return item.title.clone();
     }
-    if let Some(item) = existing
-        .iter()
-        .find(|item| item.title.trim().eq_ignore_ascii_case(base))
-    {
+    if let Some(item) = lookup(base) {
         let stored: serde_json::Value =
             serde_json::from_str(&item.properties_json).unwrap_or_default();
         if stored["year"].as_i64().is_some_and(|old| old != year) {
@@ -457,52 +560,86 @@ pub(crate) fn library_title(
     title.to_owned()
 }
 
-fn find_tracked_item<'a>(
-    existing: &'a [MediaItemRow],
-    schema: &MediaSchema,
-    title: &str,
-    props: &serde_json::Value,
-) -> Option<&'a MediaItemRow> {
-    let target = normalize_key(title);
-    if target.is_empty() {
-        return None;
-    }
-    if schema.media_type == "movie" && props["year"].is_null() {
-        // A yearless file must not default to the unsuffixed original.
-        let mut candidates = existing.iter().filter(|item| {
-            let stored: serde_json::Value =
-                serde_json::from_str(&item.properties_json).unwrap_or_default();
-            let base = stored["year"]
-                .as_i64()
-                .and_then(|year| item.title.strip_suffix(&format!(" ({year})")))
-                .unwrap_or(&item.title);
-            normalize_key(base) == target
-        });
-        let first = candidates.next()?;
-        return candidates.next().is_none().then_some(first);
-    }
-    let req_keys: Vec<&str> = schema
-        .fields
-        .iter()
-        .filter(|f| f.required)
-        .map(|f| f.name.as_str())
-        .collect();
+// Preserve row order for ties. Exact display titles and normalized release
+// names have different matching rules, particularly for movie remakes.
+#[derive(Default)]
+struct MediaIndex {
+    rows: Vec<MediaItemRow>,
+    exact: HashMap<String, usize>,
+    normalized: HashMap<String, Vec<usize>>,
+    movie_bases: HashMap<String, Option<usize>>,
+}
 
-    existing.iter().find(|item| {
-        if normalize_key(&item.title) != target {
-            return false;
+impl MediaIndex {
+    fn new(rows: Vec<MediaItemRow>, schema: &MediaSchema) -> Self {
+        let mut index = Self::default();
+        for row in rows {
+            index.push(row, schema);
         }
-        if req_keys.is_empty() {
-            return true;
+        index
+    }
+
+    fn push(&mut self, row: MediaItemRow, schema: &MediaSchema) {
+        let i = self.rows.len();
+        self.exact
+            .entry(row.title.trim().to_ascii_lowercase())
+            .or_insert(i);
+        self.normalized
+            .entry(normalize_key(&row.title))
+            .or_default()
+            .push(i);
+        if schema.media_type == "movie" {
+            let props: serde_json::Value =
+                serde_json::from_str(&row.properties_json).unwrap_or_default();
+            let base = props["year"]
+                .as_i64()
+                .and_then(|year| row.title.strip_suffix(&format!(" ({year})")))
+                .unwrap_or(&row.title);
+            // More than one candidate makes a yearless filename ambiguous.
+            self.movie_bases
+                .entry(normalize_key(base))
+                .and_modify(|id| *id = None)
+                .or_insert(Some(i));
         }
-        let existing_props: serde_json::Value =
-            serde_json::from_str(&item.properties_json).unwrap_or_else(|_| serde_json::json!({}));
-        req_keys.iter().all(|k| {
-            let a = existing_props.get(*k);
-            let b = props.get(*k);
-            a == b || a.is_none() || b.is_none()
-        })
-    })
+        self.rows.push(row);
+    }
+
+    fn exact(&self, title: &str) -> Option<&MediaItemRow> {
+        self.exact
+            .get(&title.trim().to_ascii_lowercase())
+            .map(|&i| &self.rows[i])
+    }
+
+    fn find(
+        &self,
+        schema: &MediaSchema,
+        title: &str,
+        props: &serde_json::Value,
+    ) -> Option<&MediaItemRow> {
+        let key = normalize_key(title);
+        if key.is_empty() {
+            return None;
+        }
+        if schema.media_type == "movie" && props["year"].is_null() {
+            return self.movie_bases.get(&key)?.map(|i| &self.rows[i]);
+        }
+        self.normalized
+            .get(&key)?
+            .iter()
+            .map(|&i| &self.rows[i])
+            .find(|row| {
+                if !schema.fields.iter().any(|f| f.required) {
+                    return true;
+                }
+                let stored: serde_json::Value =
+                    serde_json::from_str(&row.properties_json).unwrap_or_default();
+                schema.fields.iter().filter(|f| f.required).all(|f| {
+                    let a = stored.get(&f.name);
+                    let b = props.get(&f.name);
+                    a == b || a.is_none() || b.is_none()
+                })
+            })
+    }
 }
 
 fn normalize_key(input: &str) -> String {

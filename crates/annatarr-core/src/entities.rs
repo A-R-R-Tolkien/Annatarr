@@ -57,7 +57,7 @@ impl Database {
         let mut tx = self.pool().begin().await?;
         let mut parent: i64 = sqlx::query_scalar(
             "SELECT e.id FROM media_entities e JOIN media_items m ON m.id=e.media_id
-             JOIN library_files f ON f.plugin_name=m.plugin_name
+             JOIN catalog_files f ON f.catalog_id=m.catalog_id
              WHERE e.media_id=? AND e.parent_id IS NULL AND f.id=?",
         )
         .bind(media_id)
@@ -141,13 +141,24 @@ SELECT tree.*, meta.title, meta.air_date, (SELECT COUNT(*) FROM media_file_entit
         plugin: &str,
         entity: Option<i64>,
     ) -> Result<Vec<LibraryFileRow>> {
+        self.catalog_evaluation_files(plugin, entity, None).await
+    }
+
+    pub async fn catalog_evaluation_files(
+        &self,
+        plugin: &str,
+        entity: Option<i64>,
+        catalog: Option<i64>,
+    ) -> Result<Vec<LibraryFileRow>> {
         Ok(sqlx::query_as(
-            "SELECT f.* FROM library_files f WHERE f.plugin_name=? AND (
+            "SELECT f.* FROM catalog_files f WHERE f.plugin_name=? AND (? IS NULL OR f.catalog_id=?) AND (
                 EXISTS (SELECT 1 FROM media_file_entities x WHERE x.file_id=f.id AND x.entity_id=?)
                 OR NOT EXISTS (SELECT 1 FROM media_file_entities x WHERE x.file_id=f.id))
             ORDER BY f.file_path",
         )
         .bind(plugin)
+        .bind(catalog)
+        .bind(catalog)
         .bind(entity)
         .fetch_all(self.pool())
         .await?)

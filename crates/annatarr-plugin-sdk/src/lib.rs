@@ -5,6 +5,8 @@
 //! `wit/world.wit` (`annatarr:plugin@0.2.0`).
 
 pub mod helpers;
+#[cfg(feature = "release-parser")]
+pub mod release;
 
 /// Generated WIT bindings for `annatarr:plugin@0.2.0`.
 pub mod bindings {

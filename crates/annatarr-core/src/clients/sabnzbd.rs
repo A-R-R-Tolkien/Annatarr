@@ -51,6 +51,7 @@ struct SabHistoryBody {
 
 #[derive(Debug, Deserialize)]
 struct SabHistorySlot {
+    storage: Option<std::path::PathBuf>,
     nzo_id: String,
     name: String,
     #[serde(default)]
@@ -128,6 +129,7 @@ impl ClientReader for SabnzbdClient {
                     _ => ClientItemState::Downloading,
                 };
                 ClientItem {
+                    content_path: None,
                     client_type: "sabnzbd".to_owned(),
                     client_ref: s.nzo_id,
                     title: s.filename,
@@ -167,6 +169,7 @@ impl ClientReader for SabnzbdClient {
                     _ => ClientItemState::Downloading,
                 };
                 ClientItem {
+                    content_path: s.storage,
                     client_type: "sabnzbd".to_owned(),
                     client_ref: s.nzo_id,
                     title: s.name,

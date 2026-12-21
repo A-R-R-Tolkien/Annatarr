@@ -62,7 +62,7 @@ pub(crate) async fn execute(
             ensure!(row.media_type == "movie", "Expected a movie");
             let mut tx = db.pool().begin().await?;
             let result=sqlx::query("INSERT INTO media_file_entities(file_id,entity_id)
-                SELECT f.id,e.id FROM library_files f JOIN media_items m ON m.plugin_name=f.plugin_name
+                SELECT f.id,e.id FROM catalog_files f JOIN media_items m ON m.catalog_id=f.catalog_id
                 JOIN media_entities e ON e.media_id=m.id AND e.parent_id IS NULL
                 WHERE m.id=? AND f.id=? AND NOT EXISTS (SELECT 1 FROM media_file_entities WHERE file_id=f.id)")
                 .bind(media).bind(file).execute(&mut *tx).await?;
@@ -85,6 +85,11 @@ pub(crate) async fn execute(
             (plugin, String::new(), json!({"tmdb_id":id.to_string()}))
         }
     };
+    let plugin = db
+        .catalog(&plugin)
+        .await?
+        .map(|c| c.plugin_name)
+        .unwrap_or(plugin);
     let (loaded, policy) = runtime
         .get_loaded(&plugin)
         .context("Movie plugin unavailable")?;
