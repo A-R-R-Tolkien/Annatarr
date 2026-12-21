@@ -7,11 +7,23 @@ default:
 
 # Build all WASM plugins targeting wasm32-wasip2 and stage next to their plugin.toml manifests
 build-plugins:
-    cargo build -p show-plugin -p movie-plugin -p tmdb-discover -p sandbox-test-plugin --target wasm32-wasip2 --release
-    cp target/wasm32-wasip2/release/show_plugin.wasm plugins/show-plugin/show_plugin.wasm
-    cp target/wasm32-wasip2/release/movie_plugin.wasm plugins/movie-plugin/movie_plugin.wasm
-    cp target/wasm32-wasip2/release/tmdb_discover.wasm plugins/tmdb-discover/tmdb_discover.wasm
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build -p sandbox-test-plugin --target wasm32-wasip2 --release
     cp target/wasm32-wasip2/release/sandbox_test_plugin.wasm plugins/sandbox-test-plugin/sandbox_test_plugin.wasm
+
+    plugins_dir="${ANNATARR_PLUGINS_DIR:-../annatar-plugins}"
+    if [ ! -f "$plugins_dir/Cargo.toml" ]; then
+        echo "Missing annatar-plugins checkout at '$plugins_dir' (set ANNATARR_PLUGINS_DIR to override)." >&2
+        exit 1
+    fi
+    cargo build --manifest-path "$plugins_dir/Cargo.toml" -p show-plugin -p movie-plugin -p tmdb-discover --target wasm32-wasip2 --release
+    for plugin in show-plugin movie-plugin tmdb-discover; do
+        wasm="${plugin//-/_}.wasm"
+        mkdir -p "plugins/$plugin"
+        cp "$plugins_dir/plugins/$plugin/plugin.toml" "plugins/$plugin/plugin.toml"
+        cp "$plugins_dir/target/wasm32-wasip2/release/$wasm" "plugins/$plugin/$wasm"
+    done
 
 # Build the full Rust workspace and WASM plugins
 build: build-plugins

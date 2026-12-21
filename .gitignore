@@ -6,3 +6,8 @@ tmdb.secret
 /data/
 connections.secret
 target
+
+# First-party plugins built and staged from annatar-plugins
+/plugins/show-plugin/
+/plugins/movie-plugin/
+/plugins/tmdb-discover/

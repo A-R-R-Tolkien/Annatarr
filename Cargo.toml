@@ -6,9 +6,6 @@ members = [
     "crates/annatarr",
     "crates/annatarr-plugin-sdk",
     "crates/annatarr-web",
-    "plugins/show-plugin",
-    "plugins/movie-plugin",
-    "plugins/tmdb-discover",
     "plugins/sandbox-test-plugin",
 ]
 
