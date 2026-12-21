@@ -30,13 +30,13 @@ run-daemon: build-plugins
     cargo run -p annatarr -- watch
 
 # Run only annatarr-web (expects a running annatarr daemon at ./data/annatarr.sock)
-web bind="127.0.0.1:8088" socket="./data/annatarr.sock":
+web bind="0.0.0.0:8088" socket="./data/annatarr.sock":
     ANNATARR_WEB_USER="${ANNATARR_WEB_USER:-admin}" \
     ANNATARR_WEB_PASSWORD="${ANNATARR_WEB_PASSWORD:-dev}" \
-    cargo run -p annatarr-web -- --bind "{{bind}}" --socket "{{socket}}"
+    cargo run -p annatarr-web -- --bind "{{bind}}" --allow-non-loopback --socket "{{socket}}"
 
 # Build plugins, initialize config/DB if missing, launch annatarr watch + annatarr-web together
-webui bind="127.0.0.1:8088": build-plugins
+webui bind="0.0.0.0:8088": build-plugins
     #!/usr/bin/env bash
     set -euo pipefail
     if [ ! -f config.pkl ] && [ ! -f config.toml ]; then
@@ -76,7 +76,7 @@ webui bind="127.0.0.1:8088": build-plugins
     fi
 
     echo "Starting annatarr-web at http://{{bind}} (user=${ANNATARR_WEB_USER})"
-    target/debug/annatarr-web --bind "{{bind}}" --socket ./data/annatarr.sock
+    target/debug/annatarr-web --bind "{{bind}}" --allow-non-loopback --socket ./data/annatarr.sock
 
 # Explore the UI offline with disposable sample media and a temporary password
 demo: build
