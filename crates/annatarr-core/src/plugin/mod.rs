@@ -549,6 +549,11 @@ pub trait PluginRuntime: Send + Sync {
 
     /// Lists loaded plugins in config registration order.
     fn list_loaded(&self) -> Vec<LoadedPlugin>;
+
+    /// Unloads a plugin from the runtime, returning `true` if it was present.
+    fn unload_plugin(&self, _name: &str) -> bool {
+        false
+    }
 }
 
 impl PluginManifest {

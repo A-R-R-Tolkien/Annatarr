@@ -216,6 +216,32 @@ impl UnixApiClient {
             .await
     }
 
+    /// Checks the signed catalog and updates/hot-reloads every eligible plugin.
+    pub async fn update_all_plugins(
+        &self,
+    ) -> Result<crate::api::service::PluginUpdateAllResult> {
+        self.call_json::<(), _>("POST", "/api/v1/plugins/updates/apply-all", None)
+            .await
+    }
+
+    /// Installs, approves host grants for, and hot-loads a signed catalog plugin.
+    pub async fn install_plugin(
+        &self,
+        name: &str,
+        req: &crate::api::service::InstallPluginRequest,
+    ) -> Result<crate::api::service::PluginUpdateResult> {
+        self.call_json("POST", &format!("/api/v1/plugins/{name}/install"), Some(req))
+            .await
+    }
+
+    /// Disables and unloads a SQLite-managed plugin.
+    pub async fn disable_plugin(&self, name: &str) -> Result<()> {
+        let _: serde_json::Value = self
+            .call_json::<(), _>("POST", &format!("/api/v1/plugins/{name}/disable"), None)
+            .await?;
+        Ok(())
+    }
+
     /// Hot-reloads an enabled plugin from disk in the running daemon.
     pub async fn reload_plugin(&self, name: &str) -> Result<LoadedPlugin> {
         self.call_json::<(), _>("POST", &format!("/api/v1/plugins/{name}/reload"), None)

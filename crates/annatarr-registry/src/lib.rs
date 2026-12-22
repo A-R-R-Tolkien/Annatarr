@@ -302,6 +302,11 @@ fn filename(name: &str) -> String {
 }
 
 impl Package {
+    /// Returns the signed `plugin.toml` manifest text bundled with this package.
+    pub fn manifest(&self) -> &str {
+        &self.manifest
+    }
+
     pub fn status(&self, path: &Path) -> Result<&'static str> {
         if !path.try_exists()? {
             return Ok("missing");

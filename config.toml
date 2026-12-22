@@ -15,7 +15,6 @@ unix_socket = "./data/annatarr.sock"
 
 [[plugins]]
 name = "show-plugin"
-path = "./plugins/show-plugin/show_plugin.wasm"
 enabled = true
 
 [plugins.grants]
@@ -24,7 +23,6 @@ credentials = { tmdb = { secret_env = "TMDB_API_KEY" } }
 
 [[plugins]]
 name = "movie-plugin"
-path = "./plugins/movie-plugin/movie_plugin.wasm"
 enabled = true
 
 [plugins.grants]
@@ -33,7 +31,6 @@ credentials = { tmdb = { secret_env = "TMDB_API_KEY" } }
 
 [[plugins]]
 name = "tmdb-discover"
-path = "./plugins/tmdb-discover/tmdb_discover.wasm"
 enabled = true
 
 [plugins.grants]

@@ -191,8 +191,15 @@ enum PluginsCmd {
         name: String,
         #[arg(long)]
         source: Option<PathBuf>,
-        #[arg(long, default_value = "./data/plugins")]
-        root: PathBuf,
+        #[arg(long)]
+        root: Option<PathBuf>,
+    },
+    /// Install or update all eligible configured plugins from the signed catalog.
+    UpdateAll {
+        #[arg(long)]
+        source: Option<PathBuf>,
+        #[arg(long)]
+        root: Option<PathBuf>,
     },
     /// List enabled plugins, schemas, and effective capabilities.
     List,
@@ -271,7 +278,7 @@ async fn main() -> Result<()> {
             let mut conflicts = false;
             for pkg in &catalog {
                 let status = match cfg.plugins.iter().find(|p| p.name == pkg.name) {
-                    Some(plugin) => match pkg.status(&plugin.path) {
+                    Some(plugin) => match pkg.status(&cfg.resolve_plugin_path(plugin)) {
                         Ok(status) => status.to_owned(),
                         Err(err) => {
                             conflicts = true;
@@ -288,8 +295,13 @@ async fn main() -> Result<()> {
         Commands::Plugins {
             cmd: PluginsCmd::Update { name, source, root },
         } => {
+            let root = root.clone().unwrap_or_else(|| {
+                Config::from_file(&config)
+                    .map(|c| c.app.plugins_dir())
+                    .unwrap_or_else(|_| PathBuf::from("./data/plugins"))
+            });
             let registry = annatarr_registry::Registry::open(source.as_deref())?;
-            let path = registry.install(name, root).await?;
+            let path = registry.install(name, &root).await?;
             let reloaded = match Config::from_file(&config) {
                 Ok(cfg) => {
                     let client = UnixApiClient::new(&cfg.api.unix_socket);
@@ -323,6 +335,84 @@ async fn main() -> Result<()> {
                     path.display()
                 );
             }
+            Ok(())
+        }
+        Commands::Plugins {
+            cmd: PluginsCmd::UpdateAll { source, root },
+        } => {
+            let cfg = Config::from_file(&config)?;
+            let client = UnixApiClient::new(&cfg.api.unix_socket);
+            if source.is_none() && client.is_available().await {
+                let res = client.update_all_plugins().await?;
+                if res.updated.is_empty() && res.failed.is_empty() {
+                    println!("All configured plugins are up to date.");
+                }
+                for item in &res.updated {
+                    println!(
+                        "Verified and hot-reloaded {} {} ({}).",
+                        item.name, item.version, item.installed_path
+                    );
+                }
+                for err in &res.failed {
+                    eprintln!("Failed to update {}: {}", err.name, err.error);
+                }
+                anyhow::ensure!(
+                    res.failed.is_empty(),
+                    "{} plugin(s) failed to update",
+                    res.failed.len()
+                );
+                return Ok(());
+            }
+            let root = root.clone().unwrap_or_else(|| cfg.app.plugins_dir());
+            let registry = annatarr_registry::Registry::open(source.as_deref())?;
+            let catalog = registry.catalog().await?;
+            let daemon_up = client.is_available().await;
+            let mut updated = 0usize;
+            let mut failed = 0usize;
+            for pkg in &catalog {
+                let Some(plugin) = cfg.plugins.iter().find(|p| p.name == pkg.name && p.enabled)
+                else {
+                    continue;
+                };
+                match pkg.status(&cfg.resolve_plugin_path(plugin)) {
+                    Ok("update available" | "missing") => match registry.install(&pkg.name, &root).await {
+                        Ok(path) => {
+                            updated += 1;
+                            if daemon_up {
+                                match client.reload_plugin(&pkg.name).await {
+                                    Ok(loaded) => println!(
+                                        "Verified and hot-reloaded {} {} ({}).",
+                                        pkg.name,
+                                        loaded.version,
+                                        path.display()
+                                    ),
+                                    Err(err) => println!(
+                                        "Verified {} at {} (daemon hot-reload failed: {err}).",
+                                        pkg.name,
+                                        path.display()
+                                    ),
+                                }
+                            } else {
+                                println!(
+                                    "Verified {} {} at {}. Configure this path and restart the daemon to load it.",
+                                    pkg.name,
+                                    pkg.version,
+                                    path.display()
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            failed += 1;
+                            eprintln!("Failed to update {}: {err}", pkg.name);
+                        }
+                    },
+                    _ => {}
+                }
+            }
+            if updated == 0 && failed == 0 {
+                println!("All configured plugins are up to date.");
+            }
+            anyhow::ensure!(failed == 0, "{failed} plugin(s) failed to update");
             Ok(())
         }
         Commands::Plugins {
@@ -382,7 +472,9 @@ async fn cmd_plugins_test(config_path: &std::path::Path, name: &str, title: &str
     let plugin_cfg = if let Some(ref c) = cfg
         && let Some(found) = c.plugins.iter().find(|p| p.name == name)
     {
-        found.clone()
+        let mut resolved = found.clone();
+        resolved.path = c.resolve_plugin_path(found);
+        resolved
     } else {
         let direct = PathBuf::from(name);
         if direct.exists() {

@@ -111,9 +111,55 @@ impl AppContext {
         )?);
         for p in &config.plugins {
             if p.enabled {
+                let mut resolved_cfg = p.clone();
+                resolved_cfg.path = config.resolve_plugin_path(p);
                 let creds = plugin_secrets.get(&p.name).cloned().unwrap_or_default();
-                let loaded = runtime_impl.load_plugin(p, &creds).await?;
-                apply_persisted_plugin_settings(&db, runtime_impl.as_ref(), p, &loaded).await?;
+                let loaded = runtime_impl.load_plugin(&resolved_cfg, &creds).await?;
+                apply_persisted_plugin_settings(&db, runtime_impl.as_ref(), &resolved_cfg, &loaded)
+                    .await?;
+            }
+        }
+        // Load Web-UI/API-managed plugins stored in SQLite (skipping any defined in config.toml).
+        for mp in db.list_managed_plugins().await? {
+            if !mp.enabled || config.plugins.iter().any(|p| p.name == mp.name) {
+                continue;
+            }
+            let managed_cfg = crate::config::PluginConfig {
+                name: mp.name.clone(),
+                path: std::path::PathBuf::from(&mp.installed_path),
+                enabled: true,
+                settings: BTreeMap::new(),
+                grants: crate::config::PluginGrantsConfig {
+                    proxy_url: None,
+                    http_hosts: mp.approved_hosts,
+                    credentials: BTreeMap::new(),
+                },
+            };
+            match runtime_impl.load_plugin(&managed_cfg, &BTreeMap::new()).await {
+                Ok(loaded) => {
+                    if let Err(err) = apply_persisted_plugin_settings(
+                        &db,
+                        runtime_impl.as_ref(),
+                        &managed_cfg,
+                        &loaded,
+                    )
+                    .await
+                    {
+                        tracing::warn!(
+                            plugin = %mp.name,
+                            error = %err,
+                            "failed to apply persisted settings for managed plugin"
+                        );
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        plugin = %mp.name,
+                        path = %mp.installed_path,
+                        error = %err,
+                        "failed to load managed plugin on startup"
+                    );
+                }
             }
         }
         if !runtime_impl.tmdb_consumers().is_empty() {

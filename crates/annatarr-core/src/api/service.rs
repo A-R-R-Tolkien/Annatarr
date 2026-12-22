@@ -52,6 +52,32 @@ pub struct PluginUpdateInfo {
     pub status: String,
     /// Whether the Web UI/API can apply an update and hot-reload it now.
     pub can_update: bool,
+    /// Whether this plugin is managed in SQLite rather than `config.toml`.
+    #[serde(default)]
+    pub managed: bool,
+    /// Whether the Web UI/API can install and enable this plugin right now.
+    #[serde(default)]
+    pub can_install: bool,
+    /// Whether this managed plugin can be disabled from the Web UI/API.
+    #[serde(default)]
+    pub can_disable: bool,
+    /// Outbound HTTPS hostnames requested by the plugin's `plugin.toml`.
+    #[serde(default)]
+    pub requested_hosts: Vec<String>,
+    /// Credential names declared by the plugin's `plugin.toml`.
+    #[serde(default)]
+    pub requested_credentials: Vec<String>,
+    /// Short description from the plugin's `plugin.toml`.
+    #[serde(default)]
+    pub description: String,
+}
+
+/// Request payload for `POST /api/v1/plugins/{name}/install`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct InstallPluginRequest {
+    /// Operator-approved subset of the manifest's requested outbound HTTP hostnames.
+    #[serde(default)]
+    pub approved_hosts: Vec<String>,
 }
 
 /// Cached or freshly checked signed plugin update snapshot.
@@ -76,6 +102,24 @@ pub struct PluginUpdateResult {
     pub reloaded: bool,
     /// Whether `config.toml` points at a different path than the managed install path.
     pub config_path_differs: bool,
+}
+
+/// Failure record for one plugin during a bulk update.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PluginUpdateFailure {
+    /// Plugin name.
+    pub name: String,
+    /// Human-readable error message.
+    pub error: String,
+}
+
+/// Result of updating all eligible plugins from the signed catalog.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PluginUpdateAllResult {
+    /// Successfully updated and hot-reloaded plugins.
+    pub updated: Vec<PluginUpdateResult>,
+    /// Plugins that failed to update.
+    pub failed: Vec<PluginUpdateFailure>,
 }
 
 /// Health response returned by `/api/v1/health`.
@@ -416,13 +460,10 @@ impl ApiService {
             .get_loaded(name)
             .context("plugin unavailable")?;
         let mut effective = self
-            .config
-            .plugins
-            .iter()
-            .find(|p| p.name == name)
+            .effective_plugin_config(name)
+            .await?
             .context("unknown plugin")?
-            .settings
-            .clone();
+            .settings;
         effective.extend(values.clone());
         plugin.schema.preferences(&effective)?;
         sqlx::query(
@@ -682,6 +723,12 @@ impl ApiService {
                 Ok(snapshot) => ApiResponse::json(200, &snapshot),
                 Err(err) => ApiResponse::err(502, err.to_string()),
             },
+            ("POST", "/api/v1/plugins/updates/apply-all") => {
+                match self.update_all_plugins().await {
+                    Ok(res) => ApiResponse::json(200, &res),
+                    Err(err) => ApiResponse::err(502, err.to_string()),
+                }
+            }
             ("GET", "/api/v1/plugins/dormant") => match self.dormant_plugins().await {
                 Ok(names) => ApiResponse::json(200, &names),
                 Err(e) => ApiResponse::err(500, e.to_string()),
@@ -701,6 +748,38 @@ impl ApiService {
                 }
             }
             ("GET", "/api/v1/plugins") => ApiResponse::json(200, &self.runtime.plugin_statuses()),
+            ("POST", p) if p.starts_with("/api/v1/plugins/") && p.ends_with("/install") => {
+                let Some(name) = p
+                    .strip_prefix("/api/v1/plugins/")
+                    .and_then(|p| p.strip_suffix("/install"))
+                else {
+                    return ApiResponse::err(400, "invalid plugin install path");
+                };
+                let req: InstallPluginRequest = if body.is_empty() {
+                    InstallPluginRequest::default()
+                } else {
+                    match serde_json::from_slice(body) {
+                        Ok(v) => v,
+                        Err(e) => return ApiResponse::err(400, format!("invalid JSON: {e}")),
+                    }
+                };
+                match self.install_plugin(name, req).await {
+                    Ok(res) => ApiResponse::json(200, &res),
+                    Err(err) => ApiResponse::err(400, err.to_string()),
+                }
+            }
+            ("POST", p) if p.starts_with("/api/v1/plugins/") && p.ends_with("/disable") => {
+                let Some(name) = p
+                    .strip_prefix("/api/v1/plugins/")
+                    .and_then(|p| p.strip_suffix("/disable"))
+                else {
+                    return ApiResponse::err(400, "invalid plugin disable path");
+                };
+                match self.disable_managed_plugin(name).await {
+                    Ok(()) => ApiResponse::json(200, &serde_json::json!({"disabled": true})),
+                    Err(err) => ApiResponse::err(400, err.to_string()),
+                }
+            }
             ("POST", p) if p.starts_with("/api/v1/plugins/") && p.ends_with("/update") => {
                 let Some(name) = p
                     .strip_prefix("/api/v1/plugins/")
@@ -1168,39 +1247,131 @@ impl ApiService {
             .unwrap_or_default()
     }
 
-    /// Checks the signed plugin catalog against configured/loaded plugins and caches the result.
+    /// Resolves the effective enabled `PluginConfig` from `config.toml` first,
+    /// falling back to an enabled SQLite-managed plugin row.
+    async fn effective_plugin_config(&self, name: &str) -> Result<Option<crate::config::PluginConfig>> {
+        if let Some(cfg) = self.config.plugins.iter().find(|p| p.name == name) {
+            if !cfg.enabled {
+                return Ok(None);
+            }
+            let mut resolved = cfg.clone();
+            resolved.path = self.config.resolve_plugin_path(cfg);
+            return Ok(Some(resolved));
+        }
+        if let Some(mp) = self.db.get_managed_plugin(name).await?
+            && mp.enabled
+        {
+            return Ok(Some(crate::config::PluginConfig {
+                name: mp.name,
+                path: PathBuf::from(mp.installed_path),
+                enabled: true,
+                settings: BTreeMap::new(),
+                grants: crate::config::PluginGrantsConfig {
+                    proxy_url: None,
+                    http_hosts: mp.approved_hosts,
+                    credentials: BTreeMap::new(),
+                },
+            }));
+        }
+        Ok(None)
+    }
+
+    fn manifest_capabilities(manifest_toml: &str) -> (String, Vec<String>, Vec<String>) {
+        let Ok(manifest) = toml::from_str::<PluginManifest>(manifest_toml) else {
+            return (String::new(), Vec::new(), Vec::new());
+        };
+        let mut hosts = std::collections::BTreeSet::new();
+        if let Some(enrich) = &manifest.capabilities.enrich {
+            for h in &enrich.allow_hosts {
+                hosts.insert(h.clone());
+            }
+        }
+        if let Some(discover) = &manifest.capabilities.discover {
+            for h in &discover.allow_hosts {
+                hosts.insert(h.clone());
+            }
+        }
+        let creds = manifest.credentials.keys().cloned().collect();
+        (
+            manifest.plugin.description,
+            hosts.into_iter().collect(),
+            creds,
+        )
+    }
+
+    /// Checks the signed plugin catalog against configured/managed/loaded plugins and caches the result.
     pub async fn check_plugin_updates(&self) -> Result<PluginUpdatesSnapshot> {
         let registry = annatarr_registry::Registry::open(self.plugin_source_path().as_deref())?;
         let catalog = registry.catalog().await?;
+        let managed_rows = self.db.list_managed_plugins().await?;
         let mut plugins = Vec::with_capacity(catalog.len());
         for pkg in catalog {
+            let (description, requested_hosts, requested_credentials) =
+                Self::manifest_capabilities(pkg.manifest());
             let cfg_entry = self.config.plugins.iter().find(|p| p.name == pkg.name);
+            let managed_entry = managed_rows.iter().find(|m| m.name == pkg.name);
             let loaded = self.runtime.loaded_info(&pkg.name);
-            let (configured, enabled, installed_version, status) = match cfg_entry {
-                None => (false, false, None, "not configured".to_owned()),
-                Some(cfg) if !cfg.enabled => {
-                    let installed = PluginManifest::load_for_wasm(&cfg.path)
+            let (configured, enabled, managed, installed_version, status, can_install, can_disable) =
+                match (cfg_entry, managed_entry) {
+                    (Some(cfg), _) if !cfg.enabled => {
+                        let resolved = self.config.resolve_plugin_path(cfg);
+                        let installed = PluginManifest::load_for_wasm(&resolved)
+                            .ok()
+                            .map(|m| m.plugin.version);
+                        (true, false, false, installed, "disabled".to_owned(), false, false)
+                    }
+                    (Some(cfg), _) => {
+                        let resolved = self.config.resolve_plugin_path(cfg);
+                        let check_path = loaded
+                            .as_ref()
+                            .map(|l| l.path.as_path())
+                            .unwrap_or(resolved.as_path());
+                        let installed = loaded.as_ref().map(|l| l.version.clone()).or_else(|| {
+                            PluginManifest::load_for_wasm(check_path)
+                                .ok()
+                                .map(|m| m.plugin.version)
+                        });
+                        let status = match pkg.status(check_path) {
+                            Ok(s) => s.to_owned(),
+                            Err(err) => err.to_string(),
+                        };
+                        (true, true, false, installed, status, false, false)
+                    }
+                    (None, Some(mp)) if !mp.enabled => {
+                        let installed = PluginManifest::load_for_wasm(std::path::Path::new(
+                            &mp.installed_path,
+                        ))
                         .ok()
                         .map(|m| m.plugin.version);
-                    (true, false, installed, "disabled".to_owned())
-                }
-                Some(cfg) => {
-                    let check_path = loaded
-                        .as_ref()
-                        .map(|l| l.path.as_path())
-                        .unwrap_or(cfg.path.as_path());
-                    let installed = loaded.as_ref().map(|l| l.version.clone()).or_else(|| {
-                        PluginManifest::load_for_wasm(check_path)
-                            .ok()
-                            .map(|m| m.plugin.version)
-                    });
-                    let status = match pkg.status(check_path) {
-                        Ok(s) => s.to_owned(),
-                        Err(err) => err.to_string(),
-                    };
-                    (true, true, installed, status)
-                }
-            };
+                        (true, false, true, installed, "disabled".to_owned(), true, false)
+                    }
+                    (None, Some(mp)) => {
+                        let mp_path = std::path::Path::new(&mp.installed_path);
+                        let check_path = loaded
+                            .as_ref()
+                            .map(|l| l.path.as_path())
+                            .unwrap_or(mp_path);
+                        let installed = loaded.as_ref().map(|l| l.version.clone()).or_else(|| {
+                            PluginManifest::load_for_wasm(check_path)
+                                .ok()
+                                .map(|m| m.plugin.version)
+                        });
+                        let status = match pkg.status(check_path) {
+                            Ok(s) => s.to_owned(),
+                            Err(err) => err.to_string(),
+                        };
+                        (true, true, true, installed, status, false, true)
+                    }
+                    (None, None) => (
+                        false,
+                        false,
+                        false,
+                        None,
+                        "not installed".to_owned(),
+                        true,
+                        false,
+                    ),
+                };
             let can_update =
                 configured && enabled && matches!(status.as_str(), "update available" | "missing");
             plugins.push(PluginUpdateInfo {
@@ -1211,6 +1382,12 @@ impl ApiService {
                 available_version: pkg.version,
                 status,
                 can_update,
+                managed,
+                can_install,
+                can_disable,
+                requested_hosts,
+                requested_credentials,
+                description,
             });
         }
         let snapshot = PluginUpdatesSnapshot {
@@ -1228,13 +1405,10 @@ impl ApiService {
         name: &str,
         path_override: Option<PathBuf>,
     ) -> Result<LoadedPlugin> {
-        let cfg = self
-            .config
-            .plugins
-            .iter()
-            .find(|p| p.name == name && p.enabled)
+        let mut effective_cfg = self
+            .effective_plugin_config(name)
+            .await?
             .with_context(|| format!("plugin '{name}' is not configured and enabled"))?;
-        let mut effective_cfg = cfg.clone();
         if let Some(path) = path_override {
             effective_cfg.path = path;
         } else if let Some(loaded) = self.runtime.loaded_info(name) {
@@ -1259,16 +1433,124 @@ impl ApiService {
         Ok(loaded)
     }
 
-    /// Downloads, verifies, installs, and hot-reloads a single configured plugin.
+    /// Downloads, verifies, installs, persists approved host grants, and hot-loads
+    /// a signed catalog plugin independently of `config.toml`.
+    pub async fn install_plugin(
+        &self,
+        name: &str,
+        req: InstallPluginRequest,
+    ) -> Result<PluginUpdateResult> {
+        let _guard = self.plugin_update_lock.lock().await;
+        if self.config.plugins.iter().any(|p| p.name == name) {
+            bail!("plugin '{name}' is configured in config.toml; manage it there");
+        }
+        let registry = annatarr_registry::Registry::open(self.plugin_source_path().as_deref())?;
+        let catalog = registry.catalog().await?;
+        let pkg = catalog
+            .iter()
+            .find(|p| p.name == name)
+            .with_context(|| format!("plugin '{name}' not found in signed catalog"))?;
+        let (_, requested_hosts, _) = Self::manifest_capabilities(pkg.manifest());
+        let allowed_set: std::collections::BTreeSet<&str> =
+            requested_hosts.iter().map(String::as_str).collect();
+        let mut approved_hosts = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for host in req.approved_hosts {
+            let trimmed = host.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !allowed_set.contains(trimmed) {
+                bail!(
+                    "host '{trimmed}' is not requested by plugin '{name}' manifest"
+                );
+            }
+            if seen.insert(trimmed.to_owned()) {
+                approved_hosts.push(trimmed.to_owned());
+            }
+        }
+        let managed_root = self.config.app.plugins_dir();
+        std::fs::create_dir_all(&managed_root).with_context(|| {
+            format!(
+                "failed to create managed plugin directory '{}'",
+                managed_root.display()
+            )
+        })?;
+        let installed_path = registry.install(name, &managed_root).await?;
+        self.db
+            .upsert_managed_plugin(
+                name,
+                true,
+                &approved_hosts,
+                &installed_path.display().to_string(),
+            )
+            .await?;
+        let loaded = self
+            .reload_plugin_from_path(name, Some(installed_path.clone()))
+            .await?;
+        if let Ok(mut guard) = self.plugin_updates_cache.lock()
+            && let Some(snapshot) = guard.as_mut()
+            && let Some(entry) = snapshot.plugins.iter_mut().find(|p| p.name == name)
+        {
+            entry.configured = true;
+            entry.enabled = true;
+            entry.managed = true;
+            entry.installed_version = Some(loaded.version.clone());
+            entry.status = "current".to_owned();
+            entry.can_install = false;
+            entry.can_update = false;
+            entry.can_disable = true;
+        }
+        tracing::info!(
+            plugin = %name,
+            version = %loaded.version,
+            path = %installed_path.display(),
+            hosts = ?approved_hosts,
+            "installed and hot-loaded managed plugin"
+        );
+        Ok(PluginUpdateResult {
+            name: name.to_owned(),
+            version: loaded.version,
+            installed_path: installed_path.display().to_string(),
+            reloaded: true,
+            config_path_differs: false,
+        })
+    }
+
+    /// Disables and unloads a SQLite-managed plugin (leaves data and files intact).
+    pub async fn disable_managed_plugin(&self, name: &str) -> Result<()> {
+        let _guard = self.plugin_update_lock.lock().await;
+        if self.config.plugins.iter().any(|p| p.name == name) {
+            bail!("plugin '{name}' is configured in config.toml; disable it there");
+        }
+        let updated = self.db.set_managed_plugin_enabled(name, false).await?;
+        if !updated {
+            bail!("managed plugin '{name}' not found");
+        }
+        let _ = self.runtime.unload_plugin(name);
+        if let Ok(mut guard) = self.plugin_updates_cache.lock()
+            && let Some(snapshot) = guard.as_mut()
+            && let Some(entry) = snapshot.plugins.iter_mut().find(|p| p.name == name)
+        {
+            entry.enabled = false;
+            entry.status = "disabled".to_owned();
+            entry.can_install = true;
+            entry.can_update = false;
+            entry.can_disable = false;
+        }
+        tracing::info!(plugin = %name, "disabled and unloaded managed plugin");
+        Ok(())
+    }
+
+    /// Downloads, verifies, installs, and hot-reloads a single configured or managed plugin.
     pub async fn update_plugin(&self, name: &str) -> Result<PluginUpdateResult> {
         let _guard = self.plugin_update_lock.lock().await;
-        let cfg = self
-            .config
-            .plugins
-            .iter()
-            .find(|p| p.name == name && p.enabled)
+        let effective_cfg = self
+            .effective_plugin_config(name)
+            .await?
             .with_context(|| format!("plugin '{name}' is not configured and enabled"))?;
-        let managed_root = self.config.app.data_dir.join("plugins");
+        let is_config_plugin = self.config.plugins.iter().any(|p| p.name == name);
+        let managed_root = self.config.app.plugins_dir();
         std::fs::create_dir_all(&managed_root).with_context(|| {
             format!(
                 "failed to create managed plugin directory '{}'",
@@ -1277,13 +1559,30 @@ impl ApiService {
         })?;
         let registry = annatarr_registry::Registry::open(self.plugin_source_path().as_deref())?;
         let installed_path = registry.install(name, &managed_root).await?;
+        if !is_config_plugin
+            && let Some(mp) = self.db.get_managed_plugin(name).await?
+        {
+            self.db
+                .upsert_managed_plugin(
+                    name,
+                    mp.enabled,
+                    &mp.approved_hosts,
+                    &installed_path.display().to_string(),
+                )
+                .await?;
+        }
         let loaded = self
             .reload_plugin_from_path(name, Some(installed_path.clone()))
             .await?;
-        let cfg_canon = std::fs::canonicalize(&cfg.path).unwrap_or_else(|_| cfg.path.clone());
-        let inst_canon =
-            std::fs::canonicalize(&installed_path).unwrap_or_else(|_| installed_path.clone());
-        let config_path_differs = cfg_canon != inst_canon;
+        let config_path_differs = if is_config_plugin {
+            let cfg_canon =
+                std::fs::canonicalize(&effective_cfg.path).unwrap_or(effective_cfg.path);
+            let inst_canon =
+                std::fs::canonicalize(&installed_path).unwrap_or_else(|_| installed_path.clone());
+            cfg_canon != inst_canon
+        } else {
+            false
+        };
         if let Ok(mut guard) = self.plugin_updates_cache.lock()
             && let Some(snapshot) = guard.as_mut()
             && let Some(entry) = snapshot.plugins.iter_mut().find(|p| p.name == name)
@@ -1306,6 +1605,23 @@ impl ApiService {
             reloaded: true,
             config_path_differs,
         })
+    }
+
+    /// Checks the signed catalog and updates/hot-reloads every eligible plugin.
+    pub async fn update_all_plugins(&self) -> Result<PluginUpdateAllResult> {
+        let snapshot = self.check_plugin_updates().await?;
+        let mut updated = Vec::new();
+        let mut failed = Vec::new();
+        for info in snapshot.plugins.into_iter().filter(|p| p.can_update) {
+            match self.update_plugin(&info.name).await {
+                Ok(res) => updated.push(res),
+                Err(err) => failed.push(PluginUpdateFailure {
+                    name: info.name,
+                    error: err.to_string(),
+                }),
+            }
+        }
+        Ok(PluginUpdateAllResult { updated, failed })
     }
 
     /// Hot-reloads an enabled plugin from disk without restarting the daemon.

@@ -13,6 +13,8 @@
 [app]
 # Directory where SQLite database, unix socket, credentials, and runtime state are stored.
 data_dir = "./data"
+# Optional default directory for managed plugin installs (defaults to "<data_dir>/plugins").
+# plugins_dir = "./data/plugins"
 # Tracing log level: trace | debug | info | warn | error
 log_level = "info"
 
@@ -34,6 +36,7 @@ unix_socket = "./data/annatarr.sock"
 download_root = "/downloads"
 
 # Runtime WASM plugins and capability grants.
+# `path` is optional and defaults to "<plugins_dir>/<name>/<name_underscored>.wasm".
 # Each `.wasm` requires a sibling `plugin.toml` manifest.
 # Capability grants are intersected with the plugin's plugin.toml requests.
 [[plugins]]

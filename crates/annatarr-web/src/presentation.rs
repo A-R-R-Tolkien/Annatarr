@@ -53,11 +53,41 @@ pub(super) async fn render_settings_page(
             escape_html(updated)
         );
     }
+    if let Some(updated_count) = query.get("updated_all") {
+        let failed_note = match query.get("failed_all").and_then(|v| v.parse::<usize>().ok()) {
+            Some(n) if n > 0 => format!(" {n} plugin(s) failed to update."),
+            _ => String::new(),
+        };
+        let path_note = if query.contains_key("config_path_differs") {
+            " Update their paths in <code>config.toml</code> to the managed directory to keep these versions across restarts."
+        } else {
+            ""
+        };
+        let _ = write!(
+            body,
+            r#"<p role="status">Updated and hot-reloaded {} plugin(s).{failed_note}{path_note}</p>"#,
+            escape_html(updated_count)
+        );
+    }
     if let Some(reloaded) = query.get("reloaded") {
         let _ = write!(
             body,
             r#"<p role="status">Hot-reloaded <code>{}</code> from disk.</p>"#,
             escape_html(reloaded)
+        );
+    }
+    if let Some(installed) = query.get("installed") {
+        let _ = write!(
+            body,
+            r#"<p role="status">Installed and enabled <code>{}</code>.</p>"#,
+            escape_html(installed)
+        );
+    }
+    if let Some(disabled) = query.get("disabled") {
+        let _ = write!(
+            body,
+            r#"<p role="status">Disabled and unloaded <code>{}</code>.</p>"#,
+            escape_html(disabled)
         );
     }
     match state.api.runtime_settings().await {
@@ -137,19 +167,77 @@ pub(super) async fn render_settings_page(
             if snapshot.plugins.is_empty() {
                 body.push_str("<p>No plugins listed in the catalog.</p>");
             } else {
+                if snapshot.plugins.iter().any(|p| p.can_update) {
+                    let _ = write!(
+                        body,
+                        r#"<form method="post" action="/settings/plugins/update-all">
+                        <input type="hidden" name="_csrf" value="{}">
+                        <button type="submit">Update all &amp; hot-reload</button></form>"#,
+                        escape_html(&sess.csrf_token)
+                    );
+                }
                 body.push_str(
                     r#"<table><thead><tr><th>Plugin</th><th>Installed</th><th>Available</th><th>Status</th><th>Action</th></tr></thead><tbody>"#,
                 );
                 for info in &snapshot.plugins {
                     let installed = info.installed_version.as_deref().unwrap_or("—");
-                    let action = if info.can_update {
-                        format!(
+                    let mut actions = Vec::new();
+                    if info.can_install {
+                        let mut form = format!(
+                            r#"<details><summary>Review &amp; install</summary><form method="post" action="/settings/plugins/{}/install"><input type="hidden" name="_csrf" value="{}">"#,
+                            escape_html(&info.name),
+                            escape_html(&sess.csrf_token)
+                        );
+                        if !info.description.is_empty() {
+                            let _ = write!(form, "<p><small>{}</small></p>", escape_html(&info.description));
+                        }
+                        if info.requested_hosts.is_empty() {
+                            form.push_str("<p><small>No outbound hosts requested.</small></p>");
+                        } else {
+                            form.push_str("<p><small>Approve outbound HTTPS hosts:</small></p>");
+                            for host in &info.requested_hosts {
+                                let h = escape_html(host);
+                                let _ = write!(
+                                    form,
+                                    r#"<label class="switch"><input type="checkbox" name="host" value="{h}" checked> <code>{h}</code></label>"#
+                                );
+                            }
+                        }
+                        if !info.requested_credentials.is_empty() {
+                            let creds = info
+                                .requested_credentials
+                                .iter()
+                                .map(|c| escape_html(c))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            let _ = write!(
+                                form,
+                                "<p><small>Optional credentials: {creds} (TMDB can be saved under Metadata).</small></p>"
+                            );
+                        }
+                        form.push_str(
+                            r#"<button type="submit">Install &amp; enable</button></form></details>"#,
+                        );
+                        actions.push(form);
+                    }
+                    if info.can_update {
+                        actions.push(format!(
                             r#"<form method="post" action="/settings/plugins/{}/update"><input type="hidden" name="_csrf" value="{}"><button type="submit">Update &amp; hot-reload</button></form>"#,
                             escape_html(&info.name),
                             escape_html(&sess.csrf_token)
-                        )
-                    } else {
+                        ));
+                    }
+                    if info.can_disable {
+                        actions.push(format!(
+                            r#"<form method="post" action="/settings/plugins/{}/disable"><input type="hidden" name="_csrf" value="{}"><button class="secondary" type="submit">Disable</button></form>"#,
+                            escape_html(&info.name),
+                            escape_html(&sess.csrf_token)
+                        ));
+                    }
+                    let action = if actions.is_empty() {
                         String::from("—")
+                    } else {
+                        actions.join(" ")
                     };
                     let _ = write!(
                         body,
@@ -394,6 +482,116 @@ pub(super) async fn update_plugin_action(
                 StatusCode::BAD_REQUEST,
                 format!(
                     r#"<h1>Plugin update failed</h1><p>{msg}</p><a href="/settings">Back to settings</a>"#
+                ),
+            )
+        }
+    }
+}
+
+pub(super) async fn update_all_plugins_action(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Form(fields): Form<Vec<(String, String)>>,
+) -> Response {
+    let Some((_, sess)) = state.validate_session(&headers) else {
+        return Redirect::to("/login").into_response();
+    };
+    if !verify_csrf(&fields, &sess.csrf_token) {
+        return security_headers_html(StatusCode::FORBIDDEN, "<h1>Invalid CSRF token</h1>".into());
+    }
+    match state.api.update_all_plugins().await {
+        Ok(res) => {
+            let mut url = format!("/settings?updated_all={}", res.updated.len());
+            if !res.failed.is_empty() {
+                let _ = write!(url, "&failed_all={}", res.failed.len());
+            }
+            if res.updated.iter().any(|u| u.config_path_differs) {
+                url.push_str("&config_path_differs=1");
+            }
+            Redirect::to(&url).into_response()
+        }
+        Err(err) => {
+            let msg = escape_html(&err.to_string());
+            security_headers_html(
+                StatusCode::BAD_GATEWAY,
+                format!(
+                    r#"<h1>Plugin update failed</h1><p>{msg}</p><a href="/settings">Back to settings</a>"#
+                ),
+            )
+        }
+    }
+}
+
+pub(super) async fn install_plugin_action(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Path(plugin): Path<String>,
+    Form(fields): Form<Vec<(String, String)>>,
+) -> Response {
+    let Some((_, sess)) = state.validate_session(&headers) else {
+        return Redirect::to("/login").into_response();
+    };
+    if !verify_csrf(&fields, &sess.csrf_token) {
+        return security_headers_html(StatusCode::FORBIDDEN, "<h1>Invalid CSRF token</h1>".into());
+    }
+    let approved_hosts: Vec<String> = fields
+        .iter()
+        .filter(|(k, _)| k == "host")
+        .map(|(_, v)| v.clone())
+        .collect();
+    match state
+        .api
+        .install_plugin(
+            &plugin,
+            &annatarr_core::api::service::InstallPluginRequest { approved_hosts },
+        )
+        .await
+    {
+        Ok(res) => {
+            let name = percent_encoding::utf8_percent_encode(
+                &res.name,
+                percent_encoding::NON_ALPHANUMERIC,
+            );
+            Redirect::to(&format!("/settings?installed={name}")).into_response()
+        }
+        Err(err) => {
+            let msg = escape_html(&err.to_string());
+            security_headers_html(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    r#"<h1>Plugin install failed</h1><p>{msg}</p><a href="/settings">Back to settings</a>"#
+                ),
+            )
+        }
+    }
+}
+
+pub(super) async fn disable_plugin_action(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Path(plugin): Path<String>,
+    Form(fields): Form<Vec<(String, String)>>,
+) -> Response {
+    let Some((_, sess)) = state.validate_session(&headers) else {
+        return Redirect::to("/login").into_response();
+    };
+    if !verify_csrf(&fields, &sess.csrf_token) {
+        return security_headers_html(StatusCode::FORBIDDEN, "<h1>Invalid CSRF token</h1>".into());
+    }
+    match state.api.disable_plugin(&plugin).await {
+        Ok(()) => {
+            let name = percent_encoding::utf8_percent_encode(
+                &plugin,
+                percent_encoding::NON_ALPHANUMERIC,
+            );
+            Redirect::to(&format!("/settings?disabled={name}")).into_response()
+        }
+        Err(err) => {
+            let msg = escape_html(&err.to_string());
+            security_headers_html(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    r#"<h1>Could not disable plugin</h1><p>{msg}</p><a href="/settings">Back to settings</a>"#
                 ),
             )
         }

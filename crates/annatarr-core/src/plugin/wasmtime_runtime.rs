@@ -844,6 +844,18 @@ impl PluginRuntime for WasmtimeRuntime {
             .map(|entry| (*entry.loaded).clone())
             .collect()
     }
+
+    fn unload_plugin(&self, name: &str) -> bool {
+        let removed = self
+            .plugins
+            .write()
+            .map(|mut map| map.remove(name).is_some())
+            .unwrap_or(false);
+        if let Ok(mut order) = self.order.write() {
+            order.retain(|n| n != name);
+        }
+        removed
+    }
 }
 
 fn from_wit_schema(raw: wit_types::MediaSchema) -> MediaSchema {

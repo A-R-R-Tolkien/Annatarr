@@ -101,6 +101,18 @@ pub trait CoreApiClient: Send + Sync {
         &self,
         name: &str,
     ) -> Result<annatarr_core::api::service::PluginUpdateResult>;
+    /// Updates and hot-reloads all eligible plugins from the signed catalog.
+    async fn update_all_plugins(
+        &self,
+    ) -> Result<annatarr_core::api::service::PluginUpdateAllResult>;
+    /// Installs, approves host grants for, and hot-loads a signed catalog plugin.
+    async fn install_plugin(
+        &self,
+        name: &str,
+        req: &annatarr_core::api::service::InstallPluginRequest,
+    ) -> Result<annatarr_core::api::service::PluginUpdateResult>;
+    /// Disables and unloads a SQLite-managed plugin.
+    async fn disable_plugin(&self, name: &str) -> Result<()>;
     /// Hot-reloads an enabled plugin from disk without restarting the daemon.
     async fn reload_plugin(&self, name: &str) -> Result<LoadedPlugin>;
     /// Lists media items for a plugin (or all).
@@ -252,6 +264,21 @@ impl CoreApiClient for UnixApiClient {
         name: &str,
     ) -> Result<annatarr_core::api::service::PluginUpdateResult> {
         UnixApiClient::update_plugin(self, name).await
+    }
+    async fn update_all_plugins(
+        &self,
+    ) -> Result<annatarr_core::api::service::PluginUpdateAllResult> {
+        UnixApiClient::update_all_plugins(self).await
+    }
+    async fn install_plugin(
+        &self,
+        name: &str,
+        req: &annatarr_core::api::service::InstallPluginRequest,
+    ) -> Result<annatarr_core::api::service::PluginUpdateResult> {
+        UnixApiClient::install_plugin(self, name, req).await
+    }
+    async fn disable_plugin(&self, name: &str) -> Result<()> {
+        UnixApiClient::disable_plugin(self, name).await
     }
     async fn reload_plugin(&self, name: &str) -> Result<LoadedPlugin> {
         UnixApiClient::reload_plugin(self, name).await
@@ -501,8 +528,20 @@ pub fn build_router(state: WebState) -> Router {
             post(presentation::check_plugin_updates_action),
         )
         .route(
+            "/settings/plugins/update-all",
+            post(presentation::update_all_plugins_action),
+        )
+        .route(
             "/settings/plugins/{plugin}/update",
             post(presentation::update_plugin_action),
+        )
+        .route(
+            "/settings/plugins/{plugin}/install",
+            post(presentation::install_plugin_action),
+        )
+        .route(
+            "/settings/plugins/{plugin}/disable",
+            post(presentation::disable_plugin_action),
         )
         .route(
             "/settings/plugins/{plugin}/reload",
@@ -2763,6 +2802,21 @@ mod tests {
         ) -> Result<annatarr_core::api::service::PluginUpdateResult> {
             self.api.update_plugin(name).await
         }
+        async fn update_all_plugins(
+            &self,
+        ) -> Result<annatarr_core::api::service::PluginUpdateAllResult> {
+            self.api.update_all_plugins().await
+        }
+        async fn install_plugin(
+            &self,
+            name: &str,
+            req: &annatarr_core::api::service::InstallPluginRequest,
+        ) -> Result<annatarr_core::api::service::PluginUpdateResult> {
+            self.api.install_plugin(name, req.clone()).await
+        }
+        async fn disable_plugin(&self, name: &str) -> Result<()> {
+            self.api.disable_managed_plugin(name).await
+        }
         async fn reload_plugin(&self, name: &str) -> Result<LoadedPlugin> {
             self.api.reload_plugin(name).await
         }
@@ -4386,6 +4440,212 @@ mod tests {
             )
             .await?;
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn update_all_plugins_in_web_ui() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let initial_dir = root.join("initial/sandbox-test-plugin");
+        let catalog_dir = root.join("catalog");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&initial_dir)?;
+        std::fs::create_dir_all(&data_dir)?;
+
+        let wasm_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../plugins/sandbox-test-plugin/sandbox_test_plugin.wasm");
+        let wasm = std::fs::read(&wasm_path)?;
+        let v1_manifest = "[plugin]\nname = \"sandbox-test-plugin\"\nversion = \"0.1.0\"\napi = \"0.2\"\nmedia_type = \"sandbox-test\"\n";
+        let v2_manifest = "[plugin]\nname = \"sandbox-test-plugin\"\nversion = \"0.2.0\"\napi = \"0.2\"\nmedia_type = \"sandbox-test\"\n";
+        std::fs::write(initial_dir.join("plugin.toml"), v1_manifest)?;
+        std::fs::write(initial_dir.join("sandbox_test_plugin.wasm"), &wasm)?;
+
+        let pubkey = annatarr_registry::write_signed_test_catalog(
+            &catalog_dir,
+            &[("sandbox-test-plugin", v2_manifest, &wasm)],
+        )?;
+        let source_path = root.join("source.toml");
+        std::fs::write(
+            &source_path,
+            format!(
+                "repository = \"A-R-R-Tolkien/annatarr-plugins\"\nbranch = \"plugin-updates\"\npublic_key = \"{pubkey}\"\ndirectory = \"{}\"\n",
+                catalog_dir.display()
+            ),
+        )?;
+
+        let mut cfg = Config::default();
+        cfg.app.data_dir = data_dir;
+        cfg.plugins = vec![PluginConfig {
+            name: "sandbox-test-plugin".to_owned(),
+            path: initial_dir.join("sandbox_test_plugin.wasm"),
+            enabled: true,
+            grants: Default::default(),
+            settings: BTreeMap::new(),
+        }];
+        let ctx = AppContext::with_database(cfg, Database::open_in_memory().await?).await?;
+        ctx.api.set_plugin_source(source_path);
+        let app = router_for_context(&ctx);
+        let (cookie, csrf) = login_and_get_cookie_and_csrf(&app, "/settings").await;
+
+        let get = async |path: &str| -> Result<String> {
+            let req = Request::builder()
+                .uri(path)
+                .header(COOKIE, &cookie)
+                .body(axum::body::Body::empty())?;
+            let response = app.clone().oneshot(req).await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            Ok(String::from_utf8(
+                response.into_body().collect().await?.to_bytes().to_vec(),
+            )?)
+        };
+
+        // Check for updates so the "Update all" button appears.
+        let req = Request::builder()
+            .uri("/settings/plugins/check-updates")
+            .method("POST")
+            .header(COOKIE, &cookie)
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(axum::body::Body::from(format!("_csrf={csrf}")))?;
+        assert_eq!(app.clone().oneshot(req).await?.status(), StatusCode::SEE_OTHER);
+
+        let checked_html = get("/settings?checked=1").await?;
+        assert!(checked_html.contains("Update all &amp; hot-reload"));
+
+        // Invalid CSRF rejected on update-all.
+        let req = Request::builder()
+            .uri("/settings/plugins/update-all")
+            .method("POST")
+            .header(COOKIE, &cookie)
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(axum::body::Body::from("_csrf=wrong"))?;
+        assert_eq!(app.clone().oneshot(req).await?.status(), StatusCode::FORBIDDEN);
+
+        // Apply update-all & hot-reload.
+        let req = Request::builder()
+            .uri("/settings/plugins/update-all")
+            .method("POST")
+            .header(COOKIE, &cookie)
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(axum::body::Body::from(format!("_csrf={csrf}")))?;
+        let resp = app.clone().oneshot(req).await?;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let location = resp
+            .headers()
+            .get(LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        assert!(location.contains("updated_all=1"), "location was {location}");
+        assert_eq!(
+            ctx.runtime
+                .loaded_info("sandbox-test-plugin")
+                .unwrap()
+                .version,
+            "0.2.0"
+        );
+
+        let updated_html = get(&location).await?;
+        assert!(updated_html.contains("Updated and hot-reloaded 1 plugin(s)."));
+        assert!(!updated_html.contains("Update all &amp; hot-reload"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn install_and_disable_plugin_from_web_ui_without_config() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let catalog_dir = root.join("catalog");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&data_dir)?;
+
+        let wasm_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../plugins/sandbox-test-plugin/sandbox_test_plugin.wasm");
+        let wasm = std::fs::read(&wasm_path)?;
+        let manifest = "[plugin]\nname = \"sandbox-test-plugin\"\nversion = \"0.1.0\"\napi = \"0.2\"\nmedia_type = \"sandbox-test\"\ndescription = \"Sandbox test plugin\"\n";
+        let pubkey = annatarr_registry::write_signed_test_catalog(
+            &catalog_dir,
+            &[("sandbox-test-plugin", manifest, &wasm)],
+        )?;
+        let source_path = root.join("source.toml");
+        std::fs::write(
+            &source_path,
+            format!(
+                "repository = \"A-R-R-Tolkien/annatarr-plugins\"\nbranch = \"plugin-updates\"\npublic_key = \"{pubkey}\"\ndirectory = \"{}\"\n",
+                catalog_dir.display()
+            ),
+        )?;
+
+        let mut cfg = Config::default();
+        cfg.app.data_dir = data_dir;
+        cfg.plugins = Vec::new();
+        let db = Database::open_in_memory().await?;
+        let ctx = AppContext::with_database(cfg.clone(), db.clone()).await?;
+        ctx.api.set_plugin_source(source_path);
+        let app = router_for_context(&ctx);
+        let (cookie, csrf) = login_and_get_cookie_and_csrf(&app, "/settings").await;
+
+        let get = async |path: &str| -> Result<String> {
+            let req = Request::builder()
+                .uri(path)
+                .header(COOKIE, &cookie)
+                .body(axum::body::Body::empty())?;
+            let response = app.clone().oneshot(req).await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            Ok(String::from_utf8(
+                response.into_body().collect().await?.to_bytes().to_vec(),
+            )?)
+        };
+
+        // Check catalog with zero plugins in config.toml.
+        let req = Request::builder()
+            .uri("/settings/plugins/check-updates")
+            .method("POST")
+            .header(COOKIE, &cookie)
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(axum::body::Body::from(format!("_csrf={csrf}")))?;
+        assert_eq!(app.clone().oneshot(req).await?.status(), StatusCode::SEE_OTHER);
+
+        let checked_html = get("/settings?checked=1").await?;
+        assert!(checked_html.contains("not installed"));
+        assert!(checked_html.contains("Review &amp; install"));
+        assert!(checked_html.contains("Sandbox test plugin"));
+
+        // Install & enable from Web UI without config.toml entry.
+        let req = Request::builder()
+            .uri("/settings/plugins/sandbox-test-plugin/install")
+            .method("POST")
+            .header(COOKIE, &cookie)
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(axum::body::Body::from(format!("_csrf={csrf}")))?;
+        let resp = app.clone().oneshot(req).await?;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert!(ctx.runtime.loaded_info("sandbox-test-plugin").is_some());
+
+        let installed_html = get("/settings?installed=sandbox-test-plugin").await?;
+        assert!(installed_html.contains("Installed and enabled"));
+        assert!(installed_html.contains("Disable"));
+
+        // Verify the managed plugin auto-loads on restart without config.toml.
+        let restarted = AppContext::with_database(cfg.clone(), db.clone()).await?;
+        assert!(
+            restarted
+                .runtime
+                .loaded_info("sandbox-test-plugin")
+                .is_some()
+        );
+
+        // Disable & unload from Web UI.
+        let req = Request::builder()
+            .uri("/settings/plugins/sandbox-test-plugin/disable")
+            .method("POST")
+            .header(COOKIE, &cookie)
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(axum::body::Body::from(format!("_csrf={csrf}")))?;
+        let resp = app.clone().oneshot(req).await?;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert!(ctx.runtime.loaded_info("sandbox-test-plugin").is_none());
 
         Ok(())
     }

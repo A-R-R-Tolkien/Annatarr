@@ -1471,6 +1471,118 @@ impl Database {
             scope: Some(scope),
         })
     }
+
+    /// Inserts or updates a Web-UI/API-managed plugin record in `managed_plugins`.
+    pub async fn upsert_managed_plugin(
+        &self,
+        name: &str,
+        enabled: bool,
+        approved_hosts: &[String],
+        installed_path: &str,
+    ) -> Result<()> {
+        let hosts_json = serde_json::to_string(approved_hosts)
+            .context("failed to serialize approved_hosts")?;
+        let now = now_iso8601();
+        sqlx::query(
+            "INSERT INTO managed_plugins (name, enabled, approved_hosts_json, installed_path, updated_at)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(name) DO UPDATE SET
+                 enabled = excluded.enabled,
+                 approved_hosts_json = excluded.approved_hosts_json,
+                 installed_path = excluded.installed_path,
+                 updated_at = excluded.updated_at",
+        )
+        .bind(name)
+        .bind(if enabled { 1_i64 } else { 0_i64 })
+        .bind(&hosts_json)
+        .bind(installed_path)
+        .bind(&now)
+        .execute(&self.pool)
+        .await
+        .context("failed to save managed plugin")?;
+        Ok(())
+    }
+
+    /// Fetches a single managed plugin record by name.
+    pub async fn get_managed_plugin(&self, name: &str) -> Result<Option<ManagedPluginRow>> {
+        let row: Option<(String, i64, String, String, String)> = sqlx::query_as(
+            "SELECT name, enabled, approved_hosts_json, installed_path, updated_at
+             FROM managed_plugins
+             WHERE name = ?",
+        )
+        .bind(name)
+        .fetch_optional(&self.pool)
+        .await
+        .context("failed to load managed plugin")?;
+        let Some((name, enabled, hosts_json, installed_path, updated_at)) = row else {
+            return Ok(None);
+        };
+        let approved_hosts: Vec<String> = serde_json::from_str(&hosts_json)
+            .with_context(|| format!("invalid approved_hosts_json for managed plugin '{name}'"))?;
+        Ok(Some(ManagedPluginRow {
+            name,
+            enabled: enabled != 0,
+            approved_hosts,
+            installed_path,
+            updated_at,
+        }))
+    }
+
+    /// Lists all Web-UI/API-managed plugins ordered by name.
+    pub async fn list_managed_plugins(&self) -> Result<Vec<ManagedPluginRow>> {
+        let rows: Vec<(String, i64, String, String, String)> = sqlx::query_as(
+            "SELECT name, enabled, approved_hosts_json, installed_path, updated_at
+             FROM managed_plugins
+             ORDER BY name",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("failed to list managed plugins")?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (name, enabled, hosts_json, installed_path, updated_at) in rows {
+            let approved_hosts: Vec<String> = serde_json::from_str(&hosts_json).with_context(
+                || format!("invalid approved_hosts_json for managed plugin '{name}'"),
+            )?;
+            out.push(ManagedPluginRow {
+                name,
+                enabled: enabled != 0,
+                approved_hosts,
+                installed_path,
+                updated_at,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Updates the enabled flag of a managed plugin. Returns `true` if the row existed.
+    pub async fn set_managed_plugin_enabled(&self, name: &str, enabled: bool) -> Result<bool> {
+        let now = now_iso8601();
+        let res = sqlx::query(
+            "UPDATE managed_plugins SET enabled = ?, updated_at = ? WHERE name = ?",
+        )
+        .bind(if enabled { 1_i64 } else { 0_i64 })
+        .bind(&now)
+        .bind(name)
+        .execute(&self.pool)
+        .await
+        .context("failed to update managed plugin enabled state")?;
+        Ok(res.rows_affected() > 0)
+    }
+}
+
+/// Stored Web-UI/API-managed plugin row from `managed_plugins`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManagedPluginRow {
+    /// Plugin name (matches `plugin.toml`'s `[plugin].name`).
+    pub name: String,
+    /// Whether the plugin is enabled for automatic loading on startup.
+    pub enabled: bool,
+    /// Explicitly approved outbound HTTPS hostnames.
+    pub approved_hosts: Vec<String>,
+    /// Installed `.wasm` path inside `app.plugins_dir()`.
+    pub installed_path: String,
+    /// RFC 3339 timestamp of the last update.
+    pub updated_at: String,
 }
 
 /// Returns the current UTC timestamp formatted as RFC 3339 / ISO 8601.
@@ -1654,6 +1766,36 @@ mod tests {
         assert!(db.delete_api_key(created.key.id).await?);
         assert!(!db.delete_api_key(created.key.id).await?);
         assert!(db.list_api_keys().await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn managed_plugins_upsert_list_get_and_toggle() -> Result<()> {
+        let db = Database::open_in_memory().await?;
+        assert!(db.list_managed_plugins().await?.is_empty());
+        assert!(db.get_managed_plugin("movie-plugin").await?.is_none());
+
+        let hosts = vec!["api.themoviedb.org".to_owned()];
+        db.upsert_managed_plugin(
+            "movie-plugin",
+            true,
+            &hosts,
+            "./data/plugins/movie-plugin/movie_plugin.wasm",
+        )
+        .await?;
+
+        let row = db.get_managed_plugin("movie-plugin").await?.unwrap();
+        assert!(row.enabled);
+        assert_eq!(row.approved_hosts, hosts);
+        assert_eq!(
+            row.installed_path,
+            "./data/plugins/movie-plugin/movie_plugin.wasm"
+        );
+        assert_eq!(db.list_managed_plugins().await?.len(), 1);
+
+        assert!(db.set_managed_plugin_enabled("movie-plugin", false).await?);
+        assert!(!db.set_managed_plugin_enabled("missing", false).await?);
+        assert!(!db.get_managed_plugin("movie-plugin").await?.unwrap().enabled);
         Ok(())
     }
 }

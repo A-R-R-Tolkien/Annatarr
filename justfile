@@ -38,7 +38,7 @@ init:
     cargo run -p annatarr -- init
 
 # Run the headless annatarr daemon (opens ./data/annatarr.sock; no HTTP listener)
-run-daemon: build-plugins
+run-daemon:
     cargo run -p annatarr -- watch
 
 # Run only annatarr-web (expects a running annatarr daemon at ./data/annatarr.sock)
@@ -47,8 +47,8 @@ web bind="0.0.0.0:8088" socket="./data/annatarr.sock":
     ANNATARR_WEB_PASSWORD="${ANNATARR_WEB_PASSWORD:-dev}" \
     cargo run -p annatarr-web -- --bind "{{bind}}" --allow-non-loopback --socket "{{socket}}"
 
-# Build plugins, initialize config/DB if missing, launch annatarr watch + annatarr-web together
-webui bind="0.0.0.0:8088": build-plugins
+# Initialize config/DB if missing, launch annatarr watch + annatarr-web together
+webui bind="0.0.0.0:8088":
     #!/usr/bin/env bash
     set -euo pipefail
     if [ ! -f config.toml ]; then

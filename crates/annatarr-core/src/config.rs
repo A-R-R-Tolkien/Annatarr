@@ -135,6 +135,9 @@ pub struct AppConfig {
     /// Directory for SQLite database and runtime files.
     #[serde(default = "default_data_dir")]
     pub data_dir: PathBuf,
+    /// Default directory for managed plugin installs (defaults to `<data_dir>/plugins`).
+    #[serde(default)]
+    pub plugins_dir: Option<PathBuf>,
     /// Tracing log level (`trace`, `debug`, `info`, `warn`, `error`).
     #[serde(default = "default_log_level")]
     pub log_level: String,
@@ -150,6 +153,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             data_dir: default_data_dir(),
+            plugins_dir: None,
             log_level: default_log_level(),
             dry_run: default_dry_run(),
             max_grabs_per_cycle: default_max_grabs_per_cycle(),
@@ -167,6 +171,13 @@ impl AppConfig {
         } else {
             current
         }
+    }
+
+    /// Returns the effective managed plugin directory (`app.plugins_dir` or `<data_dir>/plugins`).
+    pub fn plugins_dir(&self) -> PathBuf {
+        self.plugins_dir
+            .clone()
+            .unwrap_or_else(|| self.data_dir.join("plugins"))
     }
 }
 
@@ -502,9 +513,27 @@ impl Config {
         }
     }
 
+    /// Resolves a plugin's `.wasm` path, falling back to `<plugins_dir>/<name>/<name_underscored>.wasm`
+    /// when `plugin.path` is omitted or empty.
+    pub fn resolve_plugin_path(&self, plugin: &PluginConfig) -> PathBuf {
+        if !plugin.path.as_os_str().is_empty() {
+            plugin.path.clone()
+        } else {
+            self.app
+                .plugins_dir()
+                .join(&plugin.name)
+                .join(format!("{}.wasm", plugin.name.replace('-', "_")))
+        }
+    }
+
     fn validate_app(&self, errors: &mut Vec<String>) {
         if self.app.data_dir.as_os_str().is_empty() {
             errors.push("app.data_dir must not be empty".to_owned());
+        }
+        if let Some(dir) = &self.app.plugins_dir
+            && dir.as_os_str().is_empty()
+        {
+            errors.push("app.plugins_dir must not be empty".to_owned());
         }
         let level = self.app.log_level.to_ascii_lowercase();
         if !matches!(
@@ -567,12 +596,6 @@ impl Config {
             }
             if !plugin.enabled {
                 continue;
-            }
-            if plugin.path.as_os_str().is_empty() {
-                errors.push(format!(
-                    "{label} ('{}').path must not be empty",
-                    plugin.name
-                ));
             }
             if let Some(raw) = &plugin.grants.proxy_url
                 && crate::metadata::proxy_base(raw).is_err()
@@ -919,5 +942,64 @@ password = "literal-password"
 
         assert!(NetAddress("127.0.0.1".to_owned()).validate().is_err());
         assert!(NetAddress("not-an-address".to_owned()).validate().is_err());
+    }
+
+    #[test]
+    fn plugins_dir_default_override_and_optional_path() {
+        let cfg = Config::from_toml_str(
+            r#"
+[app]
+data_dir = "./my-data"
+
+[[plugins]]
+name = "movie-plugin"
+enabled = true
+
+[[plugins]]
+name = "custom-plugin"
+path = "./dev/custom.wasm"
+enabled = true
+"#,
+        )
+        .expect("omitted plugin path must be valid");
+        assert_eq!(cfg.app.plugins_dir(), PathBuf::from("./my-data/plugins"));
+        assert_eq!(
+            cfg.resolve_plugin_path(&cfg.plugins[0]),
+            PathBuf::from("./my-data/plugins/movie-plugin/movie_plugin.wasm")
+        );
+        assert_eq!(
+            cfg.resolve_plugin_path(&cfg.plugins[1]),
+            PathBuf::from("./dev/custom.wasm")
+        );
+
+        let override_cfg = Config::from_toml_str(
+            r#"
+[app]
+data_dir = "./my-data"
+plugins_dir = "/opt/annatarr/plugins"
+
+[[plugins]]
+name = "show-plugin"
+enabled = true
+"#,
+        )
+        .expect("explicit plugins_dir must be valid");
+        assert_eq!(
+            override_cfg.app.plugins_dir(),
+            PathBuf::from("/opt/annatarr/plugins")
+        );
+        assert_eq!(
+            override_cfg.resolve_plugin_path(&override_cfg.plugins[0]),
+            PathBuf::from("/opt/annatarr/plugins/show-plugin/show_plugin.wasm")
+        );
+
+        let err = Config::from_toml_str(
+            r#"
+[app]
+plugins_dir = ""
+"#,
+        )
+        .expect_err("empty plugins_dir must fail validation");
+        assert!(err.to_string().contains("app.plugins_dir"));
     }
 }
