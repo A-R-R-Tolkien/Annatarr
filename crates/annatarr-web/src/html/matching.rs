@@ -5,7 +5,7 @@ use anyhow::{Context, ensure};
 use serde_json::Value;
 
 #[derive(Clone)]
-pub(super) struct Pending {
+pub(crate) struct Pending {
     token: String,
     plugin: String,
     file: Option<i64>,

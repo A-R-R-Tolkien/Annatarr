@@ -54,6 +54,12 @@ async fn main() -> Result<()> {
     }
 
     let client = Arc::new(UnixApiClient::new(&args.socket));
+    let poster_cache_dir = args
+        .socket
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join("poster-cache");
     let state = WebState::new(
         client,
         WebAuthConfig {
@@ -61,7 +67,8 @@ async fn main() -> Result<()> {
             password,
             cookie_secure: args.cookie_secure,
         },
-    );
+    )
+    .with_poster_cache_dir(poster_cache_dir);
     let app = build_router(state);
 
     let listener = tokio::net::TcpListener::bind(args.bind)

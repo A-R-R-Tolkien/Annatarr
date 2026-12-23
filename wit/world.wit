@@ -164,3 +164,77 @@ world discovery-plugin {
     export list-feeds: func() -> list<feed>;
     export discover: func(feed-id: string, number: u32, responses: list<http-response>, state: list<u8>) -> discovery-step;
 }
+
+// Standalone sidecar/asset providers (subtitles first; extensible for artwork/.nfo).
+// Never mutate media item properties or touch the filesystem directly.
+world sidecar-plugin {
+    use types.{media-item};
+    use enrich.{http-response};
+
+    enum asset-kind {
+        subtitle,
+        artwork,
+        nfo,
+    }
+    record sidecar-capability {
+        id: string,
+        title: string,
+        media-types: list<string>,
+        kinds: list<asset-kind>,
+    }
+    record existing-sidecar {
+        kind: asset-kind,
+        language: option<string>,
+        extension: string,
+        qualifiers: list<string>,
+    }
+    record sidecar-target {
+        media-type: string,
+        item: media-item,
+        entity-path: list<tuple<string, string>>,
+        file-name: string,
+        size-bytes: u64,
+        opensubtitles-hash: option<string>,
+        existing: list<existing-sidecar>,
+        requested-languages: list<string>,
+        requested-kinds: list<asset-kind>,
+    }
+    record sidecar-http-request {
+        id: u32,
+        method: string,                          // GET | POST
+        url: string,                             // https only
+        headers: list<tuple<string, string>>,    // host rejects auth-related headers
+        body: option<list<u8>>,                  // POST only, bounded by host
+        credential: option<string>,              // name of a host-held secret
+    }
+    record sidecar-need-more {
+        requests: list<sidecar-http-request>,
+        state: list<u8>,                         // opaque; host stores and returns it
+    }
+    record sidecar-file {
+        kind: asset-kind,
+        language: option<string>,
+        extension: string,
+        qualifiers: list<string>,
+        content: list<u8>,
+    }
+    variant sidecar-step {
+        need(sidecar-need-more),
+        done(list<sidecar-file>),
+        failed(string),
+    }
+
+    export describe-sidecar: func() -> sidecar-capability;
+    export fetch-sidecars: func(
+        target: sidecar-target,
+        responses: list<http-response>,
+        state: list<u8>,
+    ) -> sidecar-step;
+}
+
+// Optional additive exports for configurable sidecar providers.
+world configurable-sidecar-plugin {
+    include sidecar-plugin;
+    export describe-settings: func() -> string;
+    export configure: func(values: list<tuple<string, string>>);
+}

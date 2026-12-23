@@ -1,0 +1,50 @@
+<div class="media-tools">
+  <a href="/library/{{ pname }}">{{ library_icon|safe }}{{ library }}</a>
+  {{ refresh|safe }}
+  {{ monitoring|safe }}
+  <button commandfor="editor" command="show-modal">{{ edit|safe }}Edit</button>
+</div>
+<section class="media-hero">
+  {{ backdrop|safe }}
+  {{ artwork|safe }}
+  <div class="media-info"><h1>{{ title }}</h1>{{ scores|safe }}
+  <span class="badge">{{ bookmark|safe }} {{ status }}</span> {{ file_summary|safe }}
+  </div>
+  {% if tmdb %}
+  <small class="tmdb-credit">This product uses the TMDB API but is not endorsed or certified by TMDB.</small>
+  {% endif %}
+</section>
+{% if movie %}
+{% include "movie-tabs.html" %}
+{% else %}
+{{ metadata|safe }}{{ provider|safe }}{{ hierarchy|safe }}{{ paths|safe }}
+{% endif %}
+{{ dialogs|safe }}
+<dialog id="editor" aria-labelledby="editor-title">
+  <div class="dialog-bar"><h2 id="editor-title">Edit · {{ title }}</h2><button commandfor="editor" command="close" aria-label="Close">×</button></div>
+  <form method="post" action="/library/{{ pname }}/{{ id }}/edit">
+    <input type="hidden" name="_csrf" value="{{ csrf }}">
+    <div class="edit-fields">
+      <div class="field-row"><label for="title">Title</label><input id="title" name="title" value="{{ title }}" required></div>
+      <div class="field-row"><label for="monitored">Monitored</label>
+        <label><input id="monitored" type="checkbox" name="monitored" value="true"{% if monitored %} checked{% endif %}> Monitor this title</label>
+        <input type="hidden" name="monitored" value="false">
+      </div>
+      {{ fields_html|safe }}
+    </div>
+    <div class="dialog-buttons">
+      <button type="button" class="danger" commandfor="remove" command="show-modal">Remove from library</button>
+      <button type="button" class="secondary" commandfor="editor" command="close">Cancel</button>
+      <button type="submit">Save</button>
+    </div>
+  </form>
+</dialog>
+<dialog id="remove" aria-labelledby="delete-title">
+  <h2 id="delete-title">Remove {{ title }} from {{ library }}?</h2>
+  <p>This removes tracking and leaves the files on disk.</p>
+  <form class="dialog-buttons" method="post" action="/library/{{ pname }}/{{ id }}/delete">
+    <input type="hidden" name="_csrf" value="{{ csrf }}">
+    <button type="button" class="secondary" commandfor="remove" command="close">Cancel</button>
+    <button class="danger" type="submit">Remove from library</button>
+  </form>
+</dialog>

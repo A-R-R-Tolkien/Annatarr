@@ -155,6 +155,18 @@ enum MediaCmd {
         #[arg(long)]
         id: Option<i64>,
     },
+    /// Fetch subtitle sidecars for a media item's library files.
+    Subtitles {
+        /// Media item ID.
+        #[arg(long)]
+        id: i64,
+        /// Optional sidecar plugin name filter.
+        #[arg(long)]
+        plugin: Option<String>,
+        /// Requested ISO language code(s); may be repeated.
+        #[arg(long = "lang")]
+        lang: Vec<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -608,6 +620,26 @@ async fn dispatch_cli(
                     ctx.db.list_media_items(plugin.as_deref()).await?
                 };
                 println!("{}", serde_json::to_string_pretty(&rows)?);
+            }
+            MediaCmd::Subtitles { id, plugin, lang } => {
+                if use_daemon {
+                    let reports = client
+                        .fetch_media_sidecars(*id, plugin.as_deref(), lang)
+                        .await?;
+                    println!("{}", serde_json::to_string_pretty(&reports)?);
+                } else {
+                    let ctx = AppContext::initialize(cfg).await?;
+                    let reports = annatarr_core::plugin::sidecar::fetch_for_media_item(
+                        &ctx.db,
+                        ctx.runtime.as_ref(),
+                        &ctx.fetcher,
+                        *id,
+                        plugin.as_deref(),
+                        lang,
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&reports)?);
+                }
             }
             MediaCmd::Enrich { id } => {
                 if use_daemon {

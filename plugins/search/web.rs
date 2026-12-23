@@ -11,7 +11,7 @@ pub(super) fn routes() -> Router<WebState> {
 }
 
 #[derive(Default, Clone)]
-pub(super) struct History {
+pub(crate) struct History {
     recent: Vec<String>,
     saved: Vec<String>,
 }

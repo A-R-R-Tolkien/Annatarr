@@ -3,6 +3,7 @@
 
 pub mod discovery;
 pub mod presentation;
+pub mod sidecar;
 pub mod wasmtime_runtime;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,6 +24,8 @@ pub const MAX_LIST_LEN: usize = 256;
 pub const MAX_STATE_BYTES: usize = 256 * 1024;
 /// Maximum number of headers per enrichment HTTP request.
 pub const MAX_HEADERS_PER_REQ: usize = 32;
+/// Maximum request body size in bytes for plugin POST requests.
+pub const MAX_POST_BODY_BYTES: usize = 64 * 1024;
 
 /// Typed property value exchanged across the WIT boundary.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -226,15 +229,32 @@ pub struct Verdict {
     pub reason: String,
 }
 
-/// Outbound HTTP request requested by a plugin during sans-IO enrichment.
+/// Supported outbound HTTP methods for sandboxed plugin requests.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum HttpMethod {
+    /// HTTP GET (default).
+    #[default]
+    Get,
+    /// HTTP POST with a bounded optional request body.
+    Post,
+}
+
+/// Outbound HTTP request requested by a plugin during sans-IO enrichment or sidecar fetching.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HttpRequest {
     /// Caller-assigned correlation ID.
     pub id: u32,
+    /// HTTP method (`GET` or `POST`).
+    #[serde(default)]
+    pub method: HttpMethod,
     /// Target HTTPS URL.
     pub url: String,
     /// Extra non-auth request headers.
     pub headers: Vec<(String, String)>,
+    /// Optional request body (permitted only for `POST`).
+    #[serde(default)]
+    pub body: Option<Vec<u8>>,
     /// Optional host-managed credential name.
     pub credential: Option<String>,
 }
@@ -324,6 +344,9 @@ pub struct ManifestCapabilities {
     /// Optional `[capabilities.enrich]` block.
     #[serde(default)]
     pub enrich: Option<ManifestEnrichCap>,
+    /// Optional `[capabilities.sidecar]` block for standalone sidecar plugins.
+    #[serde(default)]
+    pub sidecar: Option<ManifestEnrichCap>,
 }
 
 /// `[capabilities.enrich]` section of `plugin.toml`.
@@ -487,6 +510,22 @@ pub trait PluginRuntime: Send + Sync {
         bail!("unsupported discovery provider")
     }
 
+    fn sidecar_providers(&self) -> Vec<sidecar::Provider> {
+        vec![]
+    }
+    fn sidecar_policy(&self, _name: &str) -> Option<EffectivePolicy> {
+        None
+    }
+    async fn fetch_sidecars(
+        &self,
+        _name: &str,
+        _target: &sidecar::SidecarTarget,
+        _responses: Vec<HttpResponse>,
+        _state: Vec<u8>,
+    ) -> Result<sidecar::SidecarStep> {
+        bail!("unsupported sidecar provider")
+    }
+
     /// Loads, validates, and caches a plugin from its `.wasm` and sibling `plugin.toml`.
     async fn load_plugin(
         &self,
@@ -600,8 +639,17 @@ impl PluginManifest {
             anyhow::ensure!(
                 self.plugin.media_type.is_empty()
                     && self.capabilities.enrich.is_none()
+                    && self.capabilities.sidecar.is_none()
                     && discovery::valid_key(&self.plugin.name),
                 "discovery requires a standalone provider"
+            );
+        } else if self.capabilities.sidecar.is_some() {
+            anyhow::ensure!(
+                self.plugin.media_type.is_empty()
+                    && self.capabilities.enrich.is_none()
+                    && self.capabilities.discover.is_none()
+                    && discovery::valid_key(&self.plugin.name),
+                "sidecar requires a standalone provider"
             );
         } else if self.plugin.media_type.trim().is_empty() {
             bail!(
@@ -652,6 +700,7 @@ impl EffectivePolicy {
             .enrich
             .as_ref()
             .or(manifest.capabilities.discover.as_ref())
+            .or(manifest.capabilities.sidecar.as_ref())
         else {
             return Ok(Self {
                 plugin_name: cfg.name.clone(),

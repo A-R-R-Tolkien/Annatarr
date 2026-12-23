@@ -88,12 +88,12 @@ pub(super) async fn page(
         r#"<header class="discover-banner"><div class="banner-posters" aria-hidden="true">"#,
     );
     if let Ok(feed) = &result {
-        for image in feed.items.iter().filter_map(poster).take(8) {
+        for image in feed.items.iter().filter_map(|item| poster(item, false)).take(8) {
             body.push_str(&image);
         }
     }
     body.push_str(
-        r#"</div><h1>Discover</h1><nav class="discover-tabs" aria-label="Discovery feeds">"#,
+        r#"</div><h1>Discover</h1></header><nav class="discover-tabs" aria-label="Discovery feeds">"#,
     );
     for source in &sources {
         let active = if std::ptr::eq(source, current) {
@@ -110,7 +110,7 @@ pub(super) async fn page(
     }
     let _ = write!(
         body,
-        "</nav></header><p>{} · Page {number}</p>",
+        "</nav><p>{} · Page {number}</p>",
         escape_html(&current.plugin)
     );
     if targets.len() > 1 {
@@ -168,9 +168,9 @@ pub(super) async fn page(
         body.push_str("<p>No recommendations on this page.</p>");
     }
     body.push_str(r#"<div class="discover-grid">"#);
-    for item in result.items {
+    for (idx, item) in result.items.into_iter().enumerate() {
         let owned = item.external_ids.iter().any(|id| known.contains(id));
-        body.push_str(&card(&item, owned, target, &sess.csrf_token));
+        body.push_str(&card(&item, owned, target, &sess.csrf_token, idx >= 12));
     }
     body.push_str(r#"</div><div class="discover-tabs">"#);
     if number > 1 {
@@ -191,17 +191,26 @@ pub(super) async fn page(
     render(StatusCode::OK, &body)
 }
 
-fn poster(item: &Recommendation) -> Option<String> {
+fn poster(item: &Recommendation, lazy: bool) -> Option<String> {
     item.poster
         .as_deref()
         .and_then(|url| url.strip_prefix("https://image.tmdb.org/t/p/w342"))
         .and_then(|path| {
-            dashboard::poster_image(&serde_json::json!({"poster_path":path}).to_string())
+            dashboard::poster_image_with_loading(
+                &serde_json::json!({"poster_path":path}).to_string(),
+                lazy,
+            )
         })
 }
 
-fn card(item: &Recommendation, owned: bool, target: Option<&LoadedPlugin>, csrf: &str) -> String {
-    let poster = poster(item).unwrap_or_else(|| dashboard::icon("film"));
+fn card(
+    item: &Recommendation,
+    owned: bool,
+    target: Option<&LoadedPlugin>,
+    csrf: &str,
+    lazy: bool,
+) -> String {
+    let poster = poster(item, lazy).unwrap_or_else(|| dashboard::icon("film"));
     let year = item.year.map(|y| y.to_string()).unwrap_or_default();
     let mut action = String::new();
     if owned {

@@ -323,9 +323,10 @@ fn read_vint_size<R: Read>(reader: &mut R) -> Option<(Option<u64>, u64)> {
     if len > 8 {
         return None;
     }
-    let mask = 0xFFu8 >> len;
-    let mut value = (b0 & mask) as u64;
-    let mut all_ones = mask as u64;
+    // An eight-byte size uses the entire first byte for the length marker.
+    let mask = 0xFFu64 >> len;
+    let mut value = u64::from(b0) & mask;
+    let mut all_ones = mask;
     if len > 1 {
         let mut rest = [0u8; 7];
         reader.read_exact(&mut rest[..len - 1]).ok()?;
@@ -874,6 +875,15 @@ mod tests {
         let mut p = vec![0u8; 8];
         p.extend_from_slice(handler);
         iso_box(b"hdlr", &p)
+    }
+
+    #[test]
+    fn reads_eight_byte_mkv_sizes() {
+        let known = [1, 0, 0, 0, 0, 0, 0, 42];
+        assert_eq!(read_vint_size(&mut &known[..]), Some((Some(42), 8)));
+        let unknown = [1, 255, 255, 255, 255, 255, 255, 255];
+        assert_eq!(read_vint_size(&mut &unknown[..]), Some((None, 8)));
+        assert_eq!(read_vint_size(&mut &known[..7]), None);
     }
 
     fn mkv_vint_size(val: u64) -> Vec<u8> {

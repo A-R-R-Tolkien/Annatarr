@@ -17,7 +17,10 @@ use tokio::sync::Mutex as AsyncMutex;
 use url::{Host, Url};
 
 use crate::db::Database;
-use crate::plugin::{CredentialAttachment, EffectivePolicy, FetchError, HttpRequest, HttpResponse};
+use crate::plugin::{
+    CredentialAttachment, EffectivePolicy, FetchError, HttpMethod, HttpRequest, HttpResponse,
+    MAX_POST_BODY_BYTES,
+};
 use crate::secrets::{Redactor, SecretString};
 
 const MAX_REDIRECTS: usize = 5;
@@ -77,11 +80,13 @@ struct RawHttpResponse {
 /// Internal HTTP transport hook (overridden only in unit tests).
 #[async_trait]
 trait HttpTransport: Send + Sync {
-    async fn get_pinned(
+    async fn request_pinned(
         &self,
+        method: reqwest::Method,
         url: &Url,
         pinned_addrs: &[SocketAddr],
         headers: &HeaderMap,
+        body: Option<&[u8]>,
         max_bytes: usize,
         timeout: Duration,
     ) -> std::result::Result<RawHttpResponse, FetchError>;
@@ -91,11 +96,13 @@ struct ReqwestTransport;
 
 #[async_trait]
 impl HttpTransport for ReqwestTransport {
-    async fn get_pinned(
+    async fn request_pinned(
         &self,
+        method: reqwest::Method,
         url: &Url,
         pinned_addrs: &[SocketAddr],
         headers: &HeaderMap,
+        body: Option<&[u8]>,
         max_bytes: usize,
         timeout: Duration,
     ) -> std::result::Result<RawHttpResponse, FetchError> {
@@ -107,9 +114,13 @@ impl HttpTransport for ReqwestTransport {
             .build()
             .map_err(|_| FetchError::Network)?;
 
-        let mut resp = client
-            .get(url.as_str())
-            .headers(headers.clone())
+        let mut req_builder = client
+            .request(method, url.as_str())
+            .headers(headers.clone());
+        if let Some(payload) = body {
+            req_builder = req_builder.body(payload.to_vec());
+        }
+        let mut resp = req_builder
             .send()
             .await
             .map_err(|err| {
@@ -362,8 +373,10 @@ impl SafeHttpFetcher {
         };
         let req = HttpRequest {
             id: 1,
+            method: HttpMethod::Get,
             url: "https://api.themoviedb.org/3/authentication".into(),
             headers: vec![],
+            body: None,
             credential: Some("tmdb".into()),
         };
         let response = self.execute_plugin_request(&policy, req, false).await;
@@ -416,6 +429,24 @@ impl SafeHttpFetcher {
                 error: Some(FetchError::Blocked),
             }
         };
+        // Enforce method/body limits and disable caching for POST requests.
+        match req.method {
+            HttpMethod::Get if req.body.is_some() => {
+                return blocked("request body not allowed on GET");
+            }
+            HttpMethod::Post => {
+                if req
+                    .body
+                    .as_ref()
+                    .is_some_and(|b| b.len() > MAX_POST_BODY_BYTES)
+                {
+                    return blocked("POST request body exceeds size limit");
+                }
+                use_cache = false;
+            }
+            HttpMethod::Get => {}
+        }
+
         let mut req = req;
         let host = parsed_url.host_str();
         let scoped;
@@ -561,11 +592,13 @@ impl SafeHttpFetcher {
         }
 
         let mut resp = self
-            .execute_checked_get(
+            .execute_checked_request(
                 &policy.plugin_name,
+                req.method,
                 final_url,
                 Some(policy),
                 header_map,
+                req.body,
                 req.credential,
                 policy.max_response_bytes,
                 use_cache,
@@ -586,6 +619,36 @@ impl SafeHttpFetcher {
         max_bytes: usize,
         use_cache: bool,
     ) -> HttpResponse {
+        self.execute_checked_request(
+            actor,
+            HttpMethod::Get,
+            initial_url,
+            policy,
+            headers,
+            None,
+            credential_name,
+            max_bytes,
+            use_cache,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_checked_request(
+        &self,
+        actor: &str,
+        mut method: HttpMethod,
+        initial_url: Url,
+        policy: Option<&EffectivePolicy>,
+        headers: HeaderMap,
+        mut body: Option<Vec<u8>>,
+        credential_name: Option<String>,
+        max_bytes: usize,
+        mut use_cache: bool,
+    ) -> HttpResponse {
+        if method == HttpMethod::Post {
+            use_cache = false;
+        }
         let cache_key = (initial_url.to_string(), credential_name.clone());
         let redacted_initial = self.redact_url(initial_url.as_str());
 
@@ -658,14 +721,20 @@ impl SafeHttpFetcher {
                 .to_ascii_lowercase();
             self.wait_rate_limit(&host_key).await;
 
+            let req_method = match method {
+                HttpMethod::Get => reqwest::Method::GET,
+                HttpMethod::Post => reqwest::Method::POST,
+            };
             let mut attempt = 0;
             let raw_res = loop {
                 match self
                     .transport
-                    .get_pinned(
+                    .request_pinned(
+                        req_method.clone(),
                         &current_url,
                         &pinned_addrs,
                         &headers,
+                        body.as_deref(),
                         max_bytes,
                         self.request_timeout,
                     )
@@ -776,6 +845,37 @@ impl SafeHttpFetcher {
                         body: vec![],
                         error: Some(FetchError::Blocked),
                     };
+                }
+                if method == HttpMethod::Post {
+                    match raw.status {
+                        303 => {
+                            method = HttpMethod::Get;
+                            body = None;
+                        }
+                        307 | 308 => {
+                            // Never replay a POST body to a different origin.
+                            if next_url.origin() != current_url.origin() {
+                                tracing::warn!(
+                                    actor = %actor,
+                                    from = %self.redact_url(current_url.as_str()),
+                                    to = %self.redact_url(next_url.as_str()),
+                                    status = raw.status,
+                                    "blocked cross-origin redirect replaying POST body"
+                                );
+                                return HttpResponse {
+                                    id: 0,
+                                    status: 0,
+                                    body: vec![],
+                                    error: Some(FetchError::Blocked),
+                                };
+                            }
+                        }
+                        _ => {
+                            // For 301/302 on POST, downgrade to GET without body per common HTTP client behavior.
+                            method = HttpMethod::Get;
+                            body = None;
+                        }
+                    }
                 }
                 tracing::debug!(
                     actor = %actor,
@@ -962,13 +1062,17 @@ fn is_forbidden_ipv4(v4: Ipv4Addr) -> bool {
 /// Returns `true` for authentication, cookie, proxy, or framing headers that
 /// plugins are never allowed to supply directly.
 pub fn is_forbidden_plugin_header(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.starts_with("proxy-") {
+        return true;
+    }
     matches!(
-        name.trim().to_ascii_lowercase().as_str(),
+        lower.as_str(),
         "authorization"
-            | "proxy-authorization"
             | "cookie"
             | "set-cookie"
             | "host"
+            | "api-key"
             | "x-api-key"
             | "x-auth-token"
             | "x-forwarded-for"
@@ -1160,10 +1264,12 @@ mod tests {
     }
 
     struct RecordedCall {
+        method: reqwest::Method,
         #[allow(dead_code)]
         url: String,
         pinned: Vec<SocketAddr>,
         headers: HeaderMap,
+        body: Option<Vec<u8>>,
     }
 
     struct ScriptedTransport {
@@ -1182,18 +1288,22 @@ mod tests {
 
     #[async_trait]
     impl HttpTransport for ScriptedTransport {
-        async fn get_pinned(
+        async fn request_pinned(
             &self,
+            method: reqwest::Method,
             url: &Url,
             pinned_addrs: &[SocketAddr],
             headers: &HeaderMap,
+            body: Option<&[u8]>,
             max_bytes: usize,
             _timeout: Duration,
         ) -> std::result::Result<RawHttpResponse, FetchError> {
             self.calls.lock().expect("calls mutex").push(RecordedCall {
+                method,
                 url: url.to_string(),
                 pinned: pinned_addrs.to_vec(),
                 headers: headers.clone(),
+                body: body.map(|b| b.to_vec()),
             });
             let next = self
                 .responses
@@ -1369,8 +1479,10 @@ mod tests {
         );
         let req = |url: &str, credential: Option<&str>| HttpRequest {
             id: 1,
+            method: HttpMethod::Get,
             url: url.into(),
             headers: vec![],
+            body: None,
             credential: credential.map(str::to_owned),
         };
         let results = fetcher
@@ -1756,8 +1868,10 @@ mod tests {
                 &policy,
                 vec![HttpRequest {
                     id: 1,
+                    method: HttpMethod::Get,
                     url: "http://api.themoviedb.org/3/movie/1".to_owned(),
                     headers: vec![],
+                    body: None,
                     credential: None,
                 }],
             )
@@ -1770,8 +1884,10 @@ mod tests {
                 &policy,
                 vec![HttpRequest {
                     id: 2,
+                    method: HttpMethod::Get,
                     url: "https://evil.example/data".to_owned(),
                     headers: vec![],
+                    body: None,
                     credential: None,
                 }],
             )
@@ -1784,8 +1900,10 @@ mod tests {
                 &policy,
                 vec![HttpRequest {
                     id: 3,
+                    method: HttpMethod::Get,
                     url: "https://api.themoviedb.org/3/movie/1".to_owned(),
                     headers: vec![("Authorization".to_owned(), "Bearer hijacked".to_owned())],
+                    body: None,
                     credential: None,
                 }],
             )
@@ -1820,8 +1938,10 @@ mod tests {
                 &policy,
                 vec![HttpRequest {
                     id: 10,
+                    method: HttpMethod::Get,
                     url: "https://api.themoviedb.org/3/search".to_owned(),
                     headers: vec![],
+                    body: None,
                     credential: None,
                 }],
             )
@@ -1850,8 +1970,10 @@ mod tests {
                 &policy,
                 vec![HttpRequest {
                     id: 11,
+                    method: HttpMethod::Get,
                     url: "https://api.themoviedb.org/3/start".to_owned(),
                     headers: vec![],
+                    body: None,
                     credential: None,
                 }],
             )
@@ -1889,8 +2011,10 @@ mod tests {
                 &policy,
                 vec![HttpRequest {
                     id: 1,
+                    method: HttpMethod::Get,
                     url: "https://api.themoviedb.org/3/big".to_owned(),
                     headers: vec![],
+                    body: None,
                     credential: Some("tmdb".to_owned()),
                 }],
             )
@@ -1903,8 +2027,10 @@ mod tests {
                 &policy,
                 vec![HttpRequest {
                     id: 2,
+                    method: HttpMethod::Get,
                     url: "https://api.themoviedb.org/3/movie/438631".to_owned(),
                     headers: vec![],
+                    body: None,
                     credential: Some("tmdb".to_owned()),
                 }],
             )
@@ -1918,8 +2044,10 @@ mod tests {
                 &policy,
                 vec![HttpRequest {
                     id: 3,
+                    method: HttpMethod::Get,
                     url: "https://api.themoviedb.org/3/movie/438631".to_owned(),
                     headers: vec![],
+                    body: None,
                     credential: Some("tmdb".to_owned()),
                 }],
             )
@@ -1954,5 +2082,286 @@ mod tests {
 
         let html_error = b"<html><body>403 Forbidden</body></html>".to_vec();
         assert!(sniff_payload_bytes("https://example.com/bad", html_error).is_err());
+    }
+
+    #[tokio::test]
+    async fn post_support_enforces_body_header_and_cache_rules() {
+        let resolver = Arc::new(ScriptedResolver::new(vec![(
+            "api.opensubtitles.com",
+            vec![public_addr()],
+        )]));
+        let transport = Arc::new(ScriptedTransport::new(vec![
+            Ok(RawHttpResponse {
+                status: 200,
+                location: None,
+                content_length: Some(10),
+                body: b"{\"ok\":true}".to_vec(),
+            }),
+            Ok(RawHttpResponse {
+                status: 200,
+                location: None,
+                content_length: Some(10),
+                body: b"{\"ok\":true}".to_vec(),
+            }),
+        ]));
+        let fetcher = test_fetcher(resolver, transport.clone()).await;
+        let mut policy = test_policy("api.opensubtitles.com");
+        policy.credentials.insert(
+            "opensubtitles".into(),
+            EffectiveCredential {
+                attach: CredentialAttachment::Header("Api-Key".into()),
+                secret: SecretString::new("os-secret-key"),
+            },
+        );
+
+        // GET with body must be blocked.
+        let r_bad_get = fetcher
+            .execute_all(
+                &policy,
+                vec![HttpRequest {
+                    id: 1,
+                    method: HttpMethod::Get,
+                    url: "https://api.opensubtitles.com/api/v1/subtitles".into(),
+                    headers: vec![],
+                    body: Some(b"illegal".to_vec()),
+                    credential: None,
+                }],
+            )
+            .await;
+        assert_eq!(r_bad_get[0].error, Some(FetchError::Blocked));
+
+        // Plugin supplying Api-Key or Proxy-* header directly must be blocked.
+        let r_bad_hdr = fetcher
+            .execute_all(
+                &policy,
+                vec![HttpRequest {
+                    id: 2,
+                    method: HttpMethod::Post,
+                    url: "https://api.opensubtitles.com/api/v1/download".into(),
+                    headers: vec![("Api-Key".into(), "spoof".into())],
+                    body: Some(br#"{"file_id":1}"#.to_vec()),
+                    credential: None,
+                }],
+            )
+            .await;
+        assert_eq!(r_bad_hdr[0].error, Some(FetchError::Blocked));
+
+        let r_bad_proxy = fetcher
+            .execute_all(
+                &policy,
+                vec![HttpRequest {
+                    id: 3,
+                    method: HttpMethod::Post,
+                    url: "https://api.opensubtitles.com/api/v1/download".into(),
+                    headers: vec![("Proxy-Connection".into(), "keep-alive".into())],
+                    body: Some(br#"{"file_id":1}"#.to_vec()),
+                    credential: None,
+                }],
+            )
+            .await;
+        assert_eq!(r_bad_proxy[0].error, Some(FetchError::Blocked));
+
+        // Two identical POSTs must both hit transport (never cached) and carry host-injected Api-Key.
+        let post_req = |id| HttpRequest {
+            id,
+            method: HttpMethod::Post,
+            url: "https://api.opensubtitles.com/api/v1/download".into(),
+            headers: vec![
+                ("Content-Type".into(), "application/json".into()),
+                ("Accept".into(), "application/json".into()),
+                ("User-Agent".into(), "Annatarr v0.1".into()),
+            ],
+            body: Some(br#"{"file_id":42}"#.to_vec()),
+            credential: Some("opensubtitles".into()),
+        };
+        let r1 = fetcher.execute_all(&policy, vec![post_req(4)]).await;
+        let r2 = fetcher.execute_all(&policy, vec![post_req(5)]).await;
+        assert_eq!(r1[0].status, 200);
+        assert_eq!(r2[0].status, 200);
+
+        let calls = transport.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].method, reqwest::Method::POST);
+        assert_eq!(calls[0].body.as_deref(), Some(br#"{"file_id":42}"#.as_slice()));
+        assert_eq!(
+            calls[0].headers.get("api-key").and_then(|v| v.to_str().ok()),
+            Some("os-secret-key")
+        );
+        assert_eq!(
+            calls[0]
+                .headers
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+    }
+
+    #[tokio::test]
+    async fn opensubtitles_sidecar_end_to_end() -> anyhow::Result<()> {
+        use crate::config::{CredentialGrantConfig, PluginConfig, PluginGrantsConfig};
+        use crate::plugin::PluginRuntime;
+        use crate::plugin::wasmtime_runtime::WasmtimeRuntime;
+        use std::collections::BTreeMap;
+
+        let wasm_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../plugins/opensubtitles/opensubtitles.wasm");
+        if !wasm_path.exists() {
+            panic!(
+                "missing staged plugin '{}' — run `just build-plugins` first",
+                wasm_path.display()
+            );
+        }
+
+        let db = Database::open_in_memory().await?;
+        let tmp = std::env::temp_dir().join(format!("annatarr-os-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let movies_dir = tmp.join("movies");
+        let movie_folder = movies_dir.join("Dune (2021)");
+        std::fs::create_dir_all(&movie_folder)?;
+        let video_path = movie_folder.join("Dune.2021.1080p.mkv");
+        std::fs::write(&video_path, vec![1u8; 70_000])?;
+
+        let media = db
+            .insert_media_item(
+                "movie-plugin",
+                "movie",
+                "Dune",
+                true,
+                r#"{"tmdb_id":"438631","imdb_id":"tt1160419"}"#,
+            )
+            .await?;
+        db.upsert_library_file(
+            movies_dir.to_str().unwrap(),
+            "movie-plugin",
+            video_path.to_str().unwrap(),
+            70_000,
+            Some("1080p"),
+        )
+        .await?;
+        let file_id: i64 =
+            sqlx::query_scalar("SELECT id FROM library_files WHERE file_path = ?")
+                .bind(video_path.to_str().unwrap())
+                .fetch_one(db.pool())
+                .await?;
+        db.link_entity_file(media.id, file_id, &[]).await?;
+
+        let runtime = WasmtimeRuntime::new()?;
+        let mut creds_grant = BTreeMap::new();
+        creds_grant.insert(
+            "opensubtitles".into(),
+            CredentialGrantConfig {
+                secret: None,
+                secret_env: Some("UNUSED_IN_TEST".into()),
+                secret_file: None,
+            },
+        );
+        let mut secrets = BTreeMap::new();
+        secrets.insert("opensubtitles".into(), SecretString::new("test-api-key"));
+        let pcfg = PluginConfig {
+            name: "opensubtitles".into(),
+            path: wasm_path,
+            enabled: true,
+            settings: BTreeMap::new(),
+            grants: PluginGrantsConfig {
+                proxy_url: None,
+                http_hosts: vec![
+                    "api.opensubtitles.com".into(),
+                    "dl.opensubtitles.com".into(),
+                ],
+                credentials: creds_grant,
+            },
+        };
+        runtime.load_plugin(&pcfg, &secrets).await?;
+
+        // Sidecar plugin must appear in sidecar_providers() and NOT in list_loaded().
+        assert_eq!(runtime.sidecar_providers().len(), 1);
+        assert_eq!(runtime.sidecar_providers()[0].plugin, "opensubtitles");
+        assert!(runtime.list_loaded().is_empty());
+        assert!(runtime.get_loaded("opensubtitles").is_none());
+
+        let srt_bytes = b"1\n00:00:01,000 --> 00:00:03,000\nFear is the mind-killer.\n";
+        let resolver = Arc::new(ScriptedResolver::new(vec![
+            ("api.opensubtitles.com", vec![public_addr()]),
+            ("dl.opensubtitles.com", vec![public_addr()]),
+        ]));
+        let transport = Arc::new(ScriptedTransport::new(vec![
+            Ok(RawHttpResponse {
+                status: 200,
+                location: None,
+                content_length: None,
+                body: serde_json::json!({
+                    "data": [{
+                        "attributes": {
+                            "language": "en",
+                            "download_count": 500,
+                            "moviehash_match": true,
+                            "hearing_impaired": false,
+                            "foreign_parts_only": false,
+                            "files": [{ "file_id": 777, "file_name": "Dune.2021.1080p.en.srt" }]
+                        }
+                    }]
+                })
+                .to_string()
+                .into_bytes(),
+            }),
+            Ok(RawHttpResponse {
+                status: 200,
+                location: None,
+                content_length: None,
+                body: serde_json::json!({
+                    "link": "https://dl.opensubtitles.com/en/download/777.srt"
+                })
+                .to_string()
+                .into_bytes(),
+            }),
+            Ok(RawHttpResponse {
+                status: 200,
+                location: None,
+                content_length: Some(srt_bytes.len() as u64),
+                body: srt_bytes.to_vec(),
+            }),
+        ]));
+        let fetcher = SafeHttpFetcher {
+            db: db.clone(),
+            redactor: Arc::new(Mutex::new(Redactor::new())),
+            resolver,
+            transport: transport.clone(),
+            cache: AsyncMutex::new(HashMap::new()),
+            buckets: AsyncMutex::new(HashMap::new()),
+            cache_ttl: Duration::from_secs(60),
+            request_timeout: Duration::from_secs(5),
+            retry_base_delay: Duration::from_millis(1),
+        };
+
+        let reports = crate::plugin::sidecar::fetch_for_media_item(
+            &db,
+            &runtime,
+            &fetcher,
+            media.id,
+            None,
+            &[],
+        )
+        .await?;
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].status, "downloaded");
+        let sub_path = movie_folder.join("Dune.2021.1080p.en.srt");
+        assert_eq!(std::fs::read(&sub_path)?, srt_bytes);
+
+        let rows = db.list_sidecar_fetches_for_file(file_id).await?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].status, "downloaded");
+        assert_eq!(rows[0].plugin_name, "opensubtitles");
+        assert_eq!(rows[0].language, "en");
+
+        let calls = transport.calls.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0].method, reqwest::Method::GET);
+        assert!(calls[0].url.contains("moviehash="));
+        assert_eq!(calls[1].method, reqwest::Method::POST);
+        assert_eq!(calls[2].method, reqwest::Method::GET);
+        assert!(calls[2].headers.get("api-key").is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        Ok(())
     }
 }

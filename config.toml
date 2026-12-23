@@ -1,6 +1,6 @@
 # annatarr host & security policy configuration
 # Operational settings (dry run, grab cap, import policy, download clients,
-# indexers, RSS feeds, and libraries) are managed live in the Web UI.
+# indexers, RSS feeds, libraries, and plugins) are managed live in the Web UI.
 
 [app]
 data_dir = "./data"
@@ -12,27 +12,3 @@ unix_socket = "./data/annatarr.sock"
 [imports]
 # Absolute directory below / where completed downloads are read from.
 # download_root = "/downloads"
-
-[[plugins]]
-name = "show-plugin"
-enabled = true
-
-[plugins.grants]
-http_hosts = ["api.themoviedb.org", "skyhook.sonarr.tv", "api.tvmaze.com"]
-credentials = { tmdb = { secret_env = "TMDB_API_KEY" } }
-
-[[plugins]]
-name = "movie-plugin"
-enabled = true
-
-[plugins.grants]
-http_hosts = ["api.themoviedb.org", "api.radarr.video"]
-credentials = { tmdb = { secret_env = "TMDB_API_KEY" } }
-
-[[plugins]]
-name = "tmdb-discover"
-enabled = true
-
-[plugins.grants]
-http_hosts = ["api.themoviedb.org"]
-credentials = { tmdb = { secret_env = "TMDB_API_KEY" } }

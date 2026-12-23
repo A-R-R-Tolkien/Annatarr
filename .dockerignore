@@ -14,3 +14,4 @@
 **/*.wasm
 **/*.secret
 **/*.ed25519-seed
+**/node_modules/**

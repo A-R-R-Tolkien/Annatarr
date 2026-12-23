@@ -19,6 +19,7 @@ use wasmtime::{Config as WasmConfig, Engine, Store, StoreLimits, StoreLimitsBuil
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
 use super::discovery::{self, wire};
+use super::sidecar;
 use crate::config::PluginConfig;
 use crate::plugin::{
     EffectivePolicy, EnrichStep, FetchError, FileInfo, HttpRequest, HttpResponse, LoadedPlugin,
@@ -101,6 +102,7 @@ impl wit_host::Host for HostState {
 
 struct RegisteredPlugin {
     feeds: Vec<wire::Feed>,
+    sidecar: Option<sidecar::SidecarCapability>,
     loaded: Arc<LoadedPlugin>,
     policy: EffectivePolicy,
     tmdb_allowed: bool,
@@ -109,6 +111,12 @@ struct RegisteredPlugin {
     consecutive_failures: u32,
     disabled_due_to_errors: bool,
     last_error: Option<String>,
+}
+
+impl RegisteredPlugin {
+    fn is_media_plugin(&self) -> bool {
+        self.feeds.is_empty() && self.sidecar.is_none()
+    }
 }
 
 /// Wasmtime-backed [`PluginRuntime`].
@@ -395,7 +403,7 @@ impl PluginRuntime for WasmtimeRuntime {
         // Resolve against live media schemas, including changes from sandbox failures.
         let active: std::collections::BTreeSet<_> = map
             .values()
-            .filter(|p| !p.disabled_due_to_errors && p.feeds.is_empty())
+            .filter(|p| !p.disabled_due_to_errors && p.is_media_plugin())
             .map(|p| p.loaded.schema.media_type.as_str())
             .collect();
         map.values()
@@ -461,6 +469,72 @@ impl PluginRuntime for WasmtimeRuntime {
         )
         .await
     }
+    fn sidecar_providers(&self) -> Vec<sidecar::Provider> {
+        let Ok(map) = self.plugins.read() else {
+            return vec![];
+        };
+        let Ok(order) = self.order.read() else {
+            return vec![];
+        };
+        order
+            .iter()
+            .filter_map(|name| map.get(name))
+            .filter(|p| !p.disabled_due_to_errors)
+            .filter_map(|p| {
+                p.sidecar.as_ref().map(|cap| sidecar::Provider {
+                    plugin: p.loaded.name.clone(),
+                    capability: cap.clone(),
+                })
+            })
+            .collect()
+    }
+    fn sidecar_policy(&self, name: &str) -> Option<EffectivePolicy> {
+        let map = self.plugins.read().ok()?;
+        let p = map.get(name)?;
+        (!p.disabled_due_to_errors && p.sidecar.is_some()).then(|| p.policy.clone())
+    }
+    async fn fetch_sidecars(
+        &self,
+        name: &str,
+        target: &sidecar::SidecarTarget,
+        responses: Vec<HttpResponse>,
+        state: Vec<u8>,
+    ) -> Result<sidecar::SidecarStep> {
+        use sidecar::wire::annatarr::plugin::enrich as s_enrich;
+        let target = target.clone();
+        self.run_component(
+            name,
+            "fetch_sidecars",
+            move |store, raw| {
+                let provider = sidecar::wire::SidecarPlugin::new(&mut *store, raw)
+                    .map_err(|e| wt("sidecar exports", e))?;
+                let responses = responses
+                    .into_iter()
+                    .map(|r| s_enrich::HttpResponse {
+                        id: r.id,
+                        status: r.status,
+                        body: r.body,
+                        error: r.error.map(|e| match e {
+                            FetchError::Timeout => s_enrich::FetchError::Timeout,
+                            FetchError::Blocked => s_enrich::FetchError::Blocked,
+                            FetchError::Network => s_enrich::FetchError::Network,
+                            FetchError::TooLarge => s_enrich::FetchError::TooLarge,
+                        }),
+                    })
+                    .collect::<Vec<_>>();
+                provider
+                    .call_fetch_sidecars(store, &target, &responses, &state)
+                    .map_err(|e| wt("fetch-sidecars", e))
+            },
+            |_, step| {
+                if let sidecar::SidecarStep::Done(files) = step {
+                    sidecar::validate_files(files)?;
+                }
+                Ok(())
+            },
+        )
+        .await
+    }
     async fn load_plugin(
         &self,
         cfg: &PluginConfig,
@@ -507,81 +581,126 @@ impl PluginRuntime for WasmtimeRuntime {
         let plugin_name = cfg.name.clone();
 
         let discovery_role = manifest.capabilities.discover.is_some();
-        let (mut schema, feeds) = tokio::time::timeout(
+        let sidecar_role = manifest.capabilities.sidecar.is_some();
+        let (mut schema, feeds, sidecar_cap) = tokio::time::timeout(
             self.limits.call_timeout,
-            tokio::task::spawn_blocking(move || -> Result<(MediaSchema, Vec<wire::Feed>)> {
-                let _permit = permit;
-                let component_instance = prepared
-                    .instantiate(&mut store)
-                    .map_err(|e| wt("component instantiation failed", e))?;
-                if discovery_role {
-                    let provider = wire::DiscoveryPlugin::new(&mut store, &component_instance)
-                        .map_err(|e| wt("invalid discovery exports", e))?;
-                    let feeds = provider
-                        .call_list_feeds(&mut store)
-                        .map_err(|e| wt("list-feeds", e))?;
-                    discovery::validate_feeds(&feeds)?;
-                    return Ok((
-                        MediaSchema {
-                            display_name: plugin_name,
+            tokio::task::spawn_blocking(
+                move || -> Result<(MediaSchema, Vec<wire::Feed>, Option<sidecar::SidecarCapability>)> {
+                    let _permit = permit;
+                    let component_instance = prepared
+                        .instantiate(&mut store)
+                        .map_err(|e| wt("component instantiation failed", e))?;
+                    if discovery_role {
+                        let provider = wire::DiscoveryPlugin::new(&mut store, &component_instance)
+                            .map_err(|e| wt("invalid discovery exports", e))?;
+                        let feeds = provider
+                            .call_list_feeds(&mut store)
+                            .map_err(|e| wt("list-feeds", e))?;
+                        discovery::validate_feeds(&feeds)?;
+                        return Ok((
+                            MediaSchema {
+                                display_name: plugin_name,
+                                ..Default::default()
+                            },
+                            feeds,
+                            None,
+                        ));
+                    }
+                    if sidecar_role {
+                        let provider =
+                            sidecar::wire::SidecarPlugin::new(&mut store, &component_instance)
+                                .map_err(|e| wt("invalid sidecar exports", e))?;
+                        let cap = provider
+                            .call_describe_sidecar(&mut store)
+                            .map_err(|e| wt("describe-sidecar", e))?;
+                        sidecar::validate_capability(&cap)?;
+                        let mut schema = MediaSchema {
+                            display_name: cap.title.clone(),
                             ..Default::default()
-                        },
-                        feeds,
-                    ));
-                }
-                let instance = bindings::MediaPlugin::new(&mut store, &component_instance)
-                    .map_err(|e| {
-                        wt(
-                            format!("failed to instantiate plugin '{plugin_name}' for describe"),
-                            e,
-                        )
-                    })?;
-                let raw = instance
-                    .call_describe(&mut store)
-                    .map_err(|e| wt(format!("plugin '{plugin_name}' describe() trapped"), e))?;
-                let mut schema = from_wit_schema(raw);
-                if component_instance
-                    .get_func(&mut store, "describe-hierarchy")
-                    .is_some()
-                {
-                    let describe = component_instance
-                        .get_typed_func::<(), (Vec<String>,)>(&mut store, "describe-hierarchy")
-                        .map_err(|e| wt("invalid hierarchy export", e))?;
-                    schema.hierarchy = describe
-                        .call(&mut store, ())
-                        .map_err(|e| wt("hierarchy export failed", e))?
-                        .0;
-                }
-                for export in ["describe-ui", "describe-settings"] {
-                    if component_instance.get_func(&mut store, export).is_none() {
-                        continue;
+                        };
+                        if component_instance
+                            .get_func(&mut store, "describe-settings")
+                            .is_some()
+                        {
+                            let read = component_instance
+                                .get_typed_func::<(), (String,)>(
+                                    &mut store,
+                                    "describe-settings",
+                                )
+                                .map_err(|e| wt("describe-settings", e))?;
+                            let (doc,) = read
+                                .call(&mut store, ())
+                                .map_err(|e| wt("describe-settings", e))?;
+                            anyhow::ensure!(doc.len() <= 65536, "describe-settings exceeds 64 KiB");
+                            schema.settings = serde_json::from_str(&doc)
+                                .context("invalid sidecar settings schema")?;
+                        }
+                        if !schema.settings.is_empty() {
+                            component_instance
+                                .get_typed_func::<(Vec<(String, String)>,), ()>(
+                                    &mut store,
+                                    "configure",
+                                )
+                                .map_err(|e| wt("missing or incompatible configure export", e))?;
+                        }
+                        return Ok((schema, vec![], Some(cap)));
                     }
-                    let read = component_instance
-                        .get_typed_func::<(), (String,)>(&mut store, export)
-                        .map_err(|e| wt(export, e))?;
-                    let (doc,) = read.call(&mut store, ()).map_err(|e| wt(export, e))?;
-                    anyhow::ensure!(doc.len() <= 65536, "{export} exceeds 64 KiB");
-                    if export == "describe-ui" {
-                        schema.ui = serde_json::from_str(&doc).context("invalid UI schema")?;
-                    } else {
-                        schema.settings =
-                            serde_json::from_str(&doc).context("invalid settings schema")?;
+                    let instance = bindings::MediaPlugin::new(&mut store, &component_instance)
+                        .map_err(|e| {
+                            wt(
+                                format!("failed to instantiate plugin '{plugin_name}' for describe"),
+                                e,
+                            )
+                        })?;
+                    let raw = instance
+                        .call_describe(&mut store)
+                        .map_err(|e| wt(format!("plugin '{plugin_name}' describe() trapped"), e))?;
+                    let mut schema = from_wit_schema(raw);
+                    if component_instance
+                        .get_func(&mut store, "describe-hierarchy")
+                        .is_some()
+                    {
+                        let describe = component_instance
+                            .get_typed_func::<(), (Vec<String>,)>(&mut store, "describe-hierarchy")
+                            .map_err(|e| wt("invalid hierarchy export", e))?;
+                        schema.hierarchy = describe
+                            .call(&mut store, ())
+                            .map_err(|e| wt("hierarchy export failed", e))?
+                            .0;
                     }
-                }
-                if !schema.settings.is_empty() {
-                    component_instance
-                        .get_typed_func::<(Vec<(String, String)>,), ()>(&mut store, "configure")
-                        .map_err(|e| wt("missing or incompatible configure export", e))?;
-                }
-                Ok((schema, vec![]))
-            }),
+                    for export in ["describe-ui", "describe-settings"] {
+                        if component_instance.get_func(&mut store, export).is_none() {
+                            continue;
+                        }
+                        let read = component_instance
+                            .get_typed_func::<(), (String,)>(&mut store, export)
+                            .map_err(|e| wt(export, e))?;
+                        let (doc,) = read.call(&mut store, ()).map_err(|e| wt(export, e))?;
+                        anyhow::ensure!(doc.len() <= 65536, "{export} exceeds 64 KiB");
+                        if export == "describe-ui" {
+                            schema.ui = serde_json::from_str(&doc).context("invalid UI schema")?;
+                        } else {
+                            schema.settings =
+                                serde_json::from_str(&doc).context("invalid settings schema")?;
+                        }
+                    }
+                    if !schema.settings.is_empty() {
+                        component_instance
+                            .get_typed_func::<(Vec<(String, String)>,), ()>(&mut store, "configure")
+                            .map_err(|e| wt("missing or incompatible configure export", e))?;
+                    }
+                    Ok((schema, vec![], None))
+                },
+            ),
         )
         .await
         .with_context(|| format!("plugin '{}' describe() timed out", cfg.name))?
         .with_context(|| format!("plugin '{}' describe() panicked", cfg.name))??;
 
-        if !discovery_role {
+        if !discovery_role && !sidecar_role {
             validate_schema(&schema, &manifest)?;
+        } else if sidecar_role {
+            schema.validate_presentation()?;
         }
         schema.values = schema.preferences(&cfg.settings)?;
 
@@ -592,7 +711,7 @@ impl PluginRuntime for WasmtimeRuntime {
             schema,
             effective_hosts: policy.allow_hosts.iter().cloned().collect(),
             effective_credentials: policy.credentials.keys().cloned().collect(),
-            enrich_enabled: !discovery_role && !policy.allow_hosts.is_empty(),
+            enrich_enabled: !discovery_role && !sidecar_role && !policy.allow_hosts.is_empty(),
             max_rounds: policy.max_rounds,
         };
 
@@ -605,6 +724,7 @@ impl PluginRuntime for WasmtimeRuntime {
                 cfg.name.clone(),
                 RegisteredPlugin {
                     feeds,
+                    sidecar: sidecar_cap,
                     loaded: Arc::new(loaded.clone()),
                     tmdb_allowed,
                     external_tmdb: policy.credentials.get("tmdb").cloned(),
@@ -631,6 +751,7 @@ impl PluginRuntime for WasmtimeRuntime {
             version = %loaded.version,
             media_type = %loaded.schema.media_type,
             discovery = discovery_role,
+            sidecar = sidecar_role,
             enrich_enabled = loaded.enrich_enabled,
             hosts = ?loaded.effective_hosts,
             "loaded WASM plugin"
@@ -647,7 +768,7 @@ impl PluginRuntime for WasmtimeRuntime {
         let entry = map
             .get(plugin)
             .with_context(|| format!("plugin '{plugin}' is not loaded"))?;
-        anyhow::ensure!(entry.feeds.is_empty(), "not a media plugin");
+        anyhow::ensure!(entry.is_media_plugin(), "not a media plugin");
         Ok(entry.loaded.schema.clone())
     }
 
@@ -819,7 +940,7 @@ impl PluginRuntime for WasmtimeRuntime {
     fn get_loaded(&self, name: &str) -> Option<(LoadedPlugin, EffectivePolicy)> {
         let map = self.plugins.read().ok()?;
         let entry = map.get(name)?;
-        if entry.disabled_due_to_errors || !entry.feeds.is_empty() {
+        if entry.disabled_due_to_errors || !entry.is_media_plugin() {
             return None;
         }
         Some(((*entry.loaded).clone(), entry.policy.clone()))
@@ -840,7 +961,7 @@ impl PluginRuntime for WasmtimeRuntime {
         order
             .iter()
             .filter_map(|name| map.get(name))
-            .filter(|entry| !entry.disabled_due_to_errors && entry.feeds.is_empty())
+            .filter(|entry| !entry.disabled_due_to_errors && entry.is_media_plugin())
             .map(|entry| (*entry.loaded).clone())
             .collect()
     }
@@ -1015,8 +1136,10 @@ fn from_wit_step(raw: wit_enrich::Step) -> EnrichStep {
                 .into_iter()
                 .map(|r| HttpRequest {
                     id: r.id,
+                    method: crate::plugin::HttpMethod::Get,
                     url: r.url,
                     headers: r.headers,
+                    body: None,
                     credential: r.credential,
                 })
                 .collect(),

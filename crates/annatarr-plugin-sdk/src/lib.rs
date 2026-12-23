@@ -186,3 +186,17 @@ pub mod discovery {
     });
     pub use annatarr::plugin::enrich::HttpRequest;
 }
+
+/// Standalone sidecar providers implement sidecar::Guest and call sidecar::export_sidecar!.
+pub mod sidecar {
+    wit_bindgen::generate!({
+        path: "../../wit",
+        world: "configurable-sidecar-plugin",
+        pub_export_macro: true,
+        export_macro_name: "export_sidecar",
+        default_bindings_module: "::annatarr_plugin_sdk::sidecar",
+        additional_derives: [Clone, PartialEq],
+    });
+    pub use annatarr::plugin::enrich::FetchError;
+    pub use annatarr::plugin::types::{PropValue, Property};
+}

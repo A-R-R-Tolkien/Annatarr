@@ -442,6 +442,7 @@ pub(crate) async fn run(ctx: &AppContext, g: &GrabRow, item: &ClientItem) -> Res
     })
     .await??;
     let video_count = plan.iter().filter(|e| video(&e.src)).count();
+    let mut imported_file_ids = Vec::with_capacity(video_count);
     for e in plan.iter().filter(|e| video(&e.src)) {
         let path = e.dst.to_str().context("invalid filename")?;
         db.upsert_library_file(
@@ -452,11 +453,12 @@ pub(crate) async fn run(ctx: &AppContext, g: &GrabRow, item: &ClientItem) -> Res
             e.quality.as_deref(),
         )
         .await?;
-        let id = sqlx::query_scalar("SELECT id FROM library_files WHERE file_path=?")
+        let id: i64 = sqlx::query_scalar("SELECT id FROM library_files WHERE file_path=?")
             .bind(path)
             .fetch_one(db.pool())
             .await?;
         db.link_entity_file(media.id, id, &e.entities).await?;
+        imported_file_ids.push(id);
     }
     let reconciled = db.reconcile_grab(g, "completed").await?;
     tracing::info!(
@@ -469,6 +471,27 @@ pub(crate) async fn run(ctx: &AppContext, g: &GrabRow, item: &ClientItem) -> Res
         cleanup,
         "imported completed download"
     );
+    if !ctx.runtime.sidecar_providers().is_empty() {
+        for file_id in imported_file_ids {
+            if let Err(error) = crate::plugin::sidecar::fetch_for_library_file(
+                db,
+                ctx.runtime.as_ref(),
+                &ctx.fetcher,
+                file_id,
+                None,
+                &[],
+            )
+            .await
+            {
+                tracing::warn!(
+                    grab = g.id,
+                    file_id,
+                    ?error,
+                    "Imported successfully but sidecar fetch failed"
+                );
+            }
+        }
+    }
     if reconciled
         && cleanup
         && let Err(error) = clean(&plan, &job)

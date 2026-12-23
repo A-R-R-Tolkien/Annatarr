@@ -1,0 +1,37 @@
+{% macro discover() %}
+{% if discover %}<a class="add-link" href="/discover">Discover</a>{% endif %}
+{% endmacro %}
+<div class="dashboard">
+  {% if let Some(tile) = featured %}
+  <header class="feature">
+    {{ backdrop|safe }}{{ tile.art|safe }}
+    <small>Recently added</small><h1>{{ tile.title }}</h1>
+    <div class="section-head">
+      <a class="add-link" href="{{ tile.href }}">View details</a>
+      {% call discover() %}
+    </div>
+  </header>
+  {% else %}
+  <header class="welcome section-head"><h1>Welcome to Annatarr</h1>{% call discover() %}</header>
+  {% endif %}
+  <div class="metrics">
+    {% for metric in metrics %}
+    <a class="metric" href="{{ metric.href }}">
+      <strong>{{ metric.icon|safe }}{{ metric.label }}</strong>
+      <b>{{ metric.value }}</b><small>{{ metric.note }}</small>
+    </a>
+    {% endfor %}
+  </div>
+  {% for shelf in shelves %}
+  <section>
+    <div class="section-head"><h2>Recently added · {{ shelf.label }}</h2><a href="{{ shelf.href }}">View all {{ arrow|safe }}</a></div>
+    <div class="shelf">
+      {% for tile in shelf.tiles %}
+      <a href="{{ tile.href }}" class="poster">{{ tile.art|safe }}<strong>{{ tile.title }}</strong></a>
+      {% endfor %}
+    </div>
+  </section>
+  {% else %}
+  <section class="card"><h2>Recently added</h2><p>{{ empty_note }}</p></section>
+  {% endfor %}
+</div>

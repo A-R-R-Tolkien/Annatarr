@@ -1,0 +1,28 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ title }} - Annatarr</title><link rel="stylesheet" href="/static/style.css?v=3"></head>
+<body class="app"><aside><div class="brand"><a href="/"><img src="/static/annatarr.png" width="2172" height="724" alt="Annatarr"></a><label for="menu">{{ menu|safe }} Menu</label></div>
+<input id="menu" type="checkbox" aria-label="Toggle navigation"><nav>{{ nav|safe }}</nav>
+</aside>
+<main>
+  <header class="topbar">
+    <div class="history-controls" hidden>
+      <button type="button" aria-label="Back" title="Back">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 5-7 7 7 7"/></svg>
+      </button>
+      <button type="button" aria-label="Forward" title="Forward">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>
+      </button>
+    </div>
+    <button type="button" class="avatar" popovertarget="profile" aria-label="Profile for {{ username }}" title="{{ username }}">{{ initials }}</button>
+    <div id="profile" popover>
+      <strong>{{ username }}</strong>
+      <form method="post" action="/logout">
+        <input type="hidden" name="_csrf" value="{{ csrf }}">
+        <button>{{ exit|safe }} Sign out</button>
+      </form>
+    </div>
+  </header>
+  {{ body|safe }}
+</main>
+<script defer src="/static/history.js" integrity="sha256-pcjwUKMLtMDq7JoH8FpqNxjRoIg4WhNfSmtccVum+3E="></script>
+</body></html>

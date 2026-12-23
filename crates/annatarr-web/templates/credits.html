@@ -1,0 +1,19 @@
+{% for group in groups %}
+{% if !group.people.is_empty() %}
+<div data-island="carousel">
+  <div class="people-heading"><h2>{{ group.label }}</h2><div class="controls"></div></div>
+  <div class="people" tabindex="0" aria-label="{{ group.label }}">
+    {% for person in group.people %}
+    <article>
+      {% if let Some(file) = person.photo %}
+      <img src="/posters/{{ file }}" loading="lazy" alt="">
+      {% else %}
+      <span aria-hidden="true">{{ person.initial }}</span>
+      {% endif %}
+      <strong>{{ person.name }}</strong><small>{{ person.role }}</small>
+    </article>
+    {% endfor %}
+  </div>
+</div>
+{% endif %}
+{% endfor %}

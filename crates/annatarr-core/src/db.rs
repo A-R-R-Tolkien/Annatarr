@@ -1568,6 +1568,167 @@ impl Database {
         .context("failed to update managed plugin enabled state")?;
         Ok(res.rows_affected() > 0)
     }
+
+    /// Upserts a sidecar fetch attempt record for a library file.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upsert_sidecar_fetch(
+        &self,
+        file_id: i64,
+        plugin_name: &str,
+        kind: &str,
+        language: &str,
+        file_path: Option<&str>,
+        status: &str,
+        last_error: Option<&str>,
+    ) -> Result<()> {
+        let now = now_iso8601();
+        sqlx::query(
+            "INSERT INTO sidecar_fetches (file_id, plugin_name, kind, language, file_path, status, last_error, attempted_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(file_id, plugin_name, kind, language) DO UPDATE SET
+               file_path = excluded.file_path,
+               status = excluded.status,
+               last_error = excluded.last_error,
+               attempted_at = excluded.attempted_at",
+        )
+        .bind(file_id)
+        .bind(plugin_name)
+        .bind(kind)
+        .bind(language)
+        .bind(file_path)
+        .bind(status)
+        .bind(last_error)
+        .bind(&now)
+        .execute(&self.pool)
+        .await
+        .context("failed to upsert sidecar fetch record")?;
+        Ok(())
+    }
+
+    /// Lists recorded sidecar fetch attempts for a library file.
+    pub async fn list_sidecar_fetches_for_file(
+        &self,
+        file_id: i64,
+    ) -> Result<Vec<SidecarFetchRow>> {
+        sqlx::query_as::<_, SidecarFetchRow>(
+            "SELECT id, file_id, plugin_name, kind, language, file_path, status, last_error, attempted_at
+             FROM sidecar_fetches
+             WHERE file_id = ?1
+             ORDER BY id ASC",
+        )
+        .bind(file_id)
+        .fetch_all(&self.pool)
+        .await
+        .context("failed to list sidecar fetches for file")
+    }
+
+    /// Lists library file IDs linked to a media item.
+    pub async fn list_library_file_ids_for_media(&self, media_id: i64) -> Result<Vec<i64>> {
+        sqlx::query_scalar(
+            "SELECT DISTINCT lf.id
+             FROM library_files lf
+             JOIN media_file_entities mfe ON mfe.file_id = lf.id
+             JOIN media_entities me ON me.id = mfe.entity_id
+             WHERE me.media_id = ?1
+             ORDER BY lf.id ASC",
+        )
+        .bind(media_id)
+        .fetch_all(&self.pool)
+        .await
+        .context("failed to list library files for media item")
+    }
+
+    /// Fetches a library file alongside its linked media item and entity path (root excluded).
+    pub async fn get_library_file_media_context(
+        &self,
+        file_id: i64,
+    ) -> Result<Option<LibraryFileMediaContext>> {
+        let Some(file) = sqlx::query_as::<_, LibraryFileRow>(
+            "SELECT id, library_path, plugin_name, file_path, size_bytes, quality, updated_at
+             FROM library_files WHERE id = ?1",
+        )
+        .bind(file_id)
+        .fetch_optional(&self.pool)
+        .await
+        .context("failed to fetch library file")?
+        else {
+            return Ok(None);
+        };
+
+        let link: Option<(i64, i64)> = sqlx::query_as(
+            "SELECT me.media_id, me.id
+             FROM media_file_entities mfe
+             JOIN media_entities me ON me.id = mfe.entity_id
+             WHERE mfe.file_id = ?1
+             ORDER BY me.id ASC
+             LIMIT 1",
+        )
+        .bind(file_id)
+        .fetch_optional(&self.pool)
+        .await
+        .context("failed to resolve linked entity for library file")?;
+
+        let Some((media_id, leaf_entity_id)) = link else {
+            return Ok(None);
+        };
+        let Some(media) = self.get_media_item(media_id).await? else {
+            return Ok(None);
+        };
+
+        // Walk up from leaf entity to root, excluding the root node itself.
+        let mut path_rev = Vec::new();
+        let mut current = Some(leaf_entity_id);
+        let mut steps = 0;
+        while let Some(eid) = current {
+            steps += 1;
+            if steps > 32 {
+                break;
+            }
+            let row: Option<(Option<i64>, String, String)> = sqlx::query_as(
+                "SELECT parent_id, kind, value FROM media_entities WHERE id = ?1",
+            )
+            .bind(eid)
+            .fetch_optional(&self.pool)
+            .await
+            .context("failed to walk media_entities hierarchy")?;
+            let Some((parent_id, kind, value)) = row else {
+                break;
+            };
+            if parent_id.is_some() {
+                path_rev.push((kind, value));
+            }
+            current = parent_id;
+        }
+        path_rev.reverse();
+
+        Ok(Some(LibraryFileMediaContext {
+            file,
+            media,
+            entity_path: path_rev,
+        }))
+    }
+}
+
+/// Stored sidecar fetch outcome row from `sidecar_fetches`.
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct SidecarFetchRow {
+    pub id: i64,
+    pub file_id: i64,
+    pub plugin_name: String,
+    pub kind: String,
+    pub language: String,
+    pub file_path: Option<String>,
+    pub status: String,
+    pub last_error: Option<String>,
+    pub attempted_at: String,
+}
+
+/// Combined library file, owning media item, and descendant entity path.
+#[derive(Debug, Clone)]
+pub struct LibraryFileMediaContext {
+    pub file: LibraryFileRow,
+    pub media: MediaItemRow,
+    pub entity_path: Vec<(String, String)>,
 }
 
 /// Stored Web-UI/API-managed plugin row from `managed_plugins`.

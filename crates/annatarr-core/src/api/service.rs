@@ -671,6 +671,9 @@ impl ApiService {
             ("GET", "/api/v1/discovery/feeds") => {
                 ApiResponse::json(200, &self.runtime.discovery_sources())
             }
+            ("GET", "/api/v1/sidecars/providers") => {
+                ApiResponse::json(200, &self.runtime.sidecar_providers())
+            }
             ("GET", "/api/v1/discovery") => {
                 let provider = query_param(query, "plugin").unwrap_or_default();
                 let feed = query_param(query, "feed").unwrap_or_default();
@@ -883,6 +886,41 @@ impl ApiService {
                 match run_enrichment(&self.db, self.runtime.as_ref(), &self.fetcher, id).await {
                     Ok(item) => ApiResponse::json(200, &item),
                     Err(e) => ApiResponse::err(400, e.to_string()),
+                }
+            }
+            ("POST", p) if p.starts_with("/api/v1/media/") && p.ends_with("/sidecars") => {
+                let trimmed = p
+                    .trim_start_matches("/api/v1/media/")
+                    .trim_end_matches("/sidecars");
+                let Ok(id) = trimmed.parse::<i64>() else {
+                    return ApiResponse::err(400, "invalid media id");
+                };
+                #[derive(Default, Deserialize)]
+                struct SidecarRequest {
+                    plugin: Option<String>,
+                    #[serde(default)]
+                    languages: Vec<String>,
+                }
+                let req: SidecarRequest = if body.is_empty() {
+                    SidecarRequest::default()
+                } else {
+                    match serde_json::from_slice(body) {
+                        Ok(r) => r,
+                        Err(err) => return ApiResponse::err(400, format!("invalid JSON: {err}")),
+                    }
+                };
+                match crate::plugin::sidecar::fetch_for_media_item(
+                    &self.db,
+                    self.runtime.as_ref(),
+                    &self.fetcher,
+                    id,
+                    req.plugin.as_deref(),
+                    &req.languages,
+                )
+                .await
+                {
+                    Ok(reports) => ApiResponse::json(200, &reports),
+                    Err(err) => ApiResponse::err(400, err.to_string()),
                 }
             }
             ("GET", "/api/v1/releases") => match self.db.list_releases(200).await {
@@ -1288,6 +1326,11 @@ impl ApiService {
         }
         if let Some(discover) = &manifest.capabilities.discover {
             for h in &discover.allow_hosts {
+                hosts.insert(h.clone());
+            }
+        }
+        if let Some(sidecar) = &manifest.capabilities.sidecar {
+            for h in &sidecar.allow_hosts {
                 hosts.insert(h.clone());
             }
         }

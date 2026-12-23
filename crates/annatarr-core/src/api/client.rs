@@ -165,6 +165,28 @@ impl UnixApiClient {
         self.call_json::<(), _>("GET", "/api/v1/discovery/feeds", None)
             .await
     }
+    pub async fn sidecar_providers(&self) -> Result<Vec<crate::plugin::sidecar::Provider>> {
+        self.call_json::<(), _>("GET", "/api/v1/sidecars/providers", None)
+            .await
+    }
+    pub async fn fetch_media_sidecars(
+        &self,
+        media_id: i64,
+        plugin: Option<&str>,
+        languages: &[String],
+    ) -> Result<Vec<crate::plugin::sidecar::SidecarFetchReport>> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            plugin: Option<&'a str>,
+            languages: &'a [String],
+        }
+        self.call_json(
+            "POST",
+            &format!("/api/v1/media/{media_id}/sidecars"),
+            Some(&Body { plugin, languages }),
+        )
+        .await
+    }
     pub async fn discover(
         &self,
         source: &crate::plugin::discovery::Source,

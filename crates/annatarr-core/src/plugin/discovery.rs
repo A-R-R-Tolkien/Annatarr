@@ -107,8 +107,10 @@ pub async fn fetch(
                         .into_iter()
                         .map(|r| HttpRequest {
                             id: r.id,
+                            method: HttpMethod::Get,
                             url: r.url,
                             headers: r.headers,
+                            body: None,
                             credential: r.credential,
                         })
                         .collect(),

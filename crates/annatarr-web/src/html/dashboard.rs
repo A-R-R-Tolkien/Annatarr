@@ -190,35 +190,67 @@ pub(super) fn shell(
         }
         nav.push_str("</details>");
     }
-    let initials = escape_html(
-        &sess
+    #[derive(Template)]
+    #[template(path = "layout.html")]
+    struct Layout<'a> {
+        title: &'a str,
+        username: &'a str,
+        csrf: &'a str,
+        initials: String,
+        nav: String,
+        menu: String,
+        exit: String,
+        body: &'a str,
+    }
+    Layout {
+        title,
+        username: &sess.username,
+        csrf: &sess.csrf_token,
+        initials: sess
             .username
             .chars()
             .take(2)
             .collect::<String>()
             .to_uppercase(),
-    );
-    format!(
-        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{} - Annatarr</title><link rel="stylesheet" href="/static/style.css"></head>
-<body class="app"><aside><div class="brand"><a href="/"><img src="/static/annatarr.png" width="2172" height="724" alt="Annatarr"></a><label for="menu">{menu} Menu</label></div>
-<input id="menu" type="checkbox" aria-label="Toggle navigation"><nav>{nav}</nav>
-<footer><span class="avatar">{initials}</span><strong>{}</strong><form method="post" action="/logout"><input type="hidden" name="_csrf" value="{}"><button aria-label="Sign out" title="Sign out">{exit}</button></form></footer>
-</aside><main>{body}</main></body></html>"#,
-        escape_html(title),
-        escape_html(&sess.username),
-        escape_html(&sess.csrf_token),
-        menu = icon("menu"),
-        exit = icon("exit")
-    )
+        nav,
+        menu: icon("menu"),
+        exit: icon("exit"),
+        body,
+    }
+    .render()
+    .expect("render layout")
 }
 
-fn metric(href: &str, symbol: &str, label: &str, value: &str, note: &str) -> String {
-    format!(
-        r#"<a class="metric" href="{href}"><strong>{}{}</strong><b>{value}</b><small>{note}</small></a>"#,
-        icon(symbol),
-        escape_html(label)
-    )
+struct Metric {
+    href: String,
+    icon: String,
+    label: String,
+    value: String,
+    note: &'static str,
+}
+
+struct Tile {
+    title: String,
+    href: String,
+    art: String,
+}
+
+struct Shelf {
+    label: String,
+    href: String,
+    tiles: Vec<Tile>,
+}
+
+#[derive(Template)]
+#[template(path = "dashboard.html")]
+struct Dashboard {
+    metrics: Vec<Metric>,
+    shelves: Vec<Shelf>,
+    featured: Option<Tile>,
+    backdrop: String,
+    arrow: String,
+    discover: bool,
+    empty_note: &'static str,
 }
 
 pub(super) async fn page(State(state): State<WebState>, headers: HeaderMap) -> Response {
@@ -230,41 +262,36 @@ pub(super) async fn page(State(state): State<WebState>, headers: HeaderMap) -> R
     let mut plugins = schemas.unwrap_or_default();
     plugins.sort_by_key(|p| p.schema.display_name.to_lowercase());
     let summary = summary.ok();
-    let mut metrics = String::new();
-    let paths = items.as_deref().map(detail_paths).unwrap_or_default();
-    let mut shelves = String::new();
+    let mut metrics = Vec::new();
+    let rows = items.as_deref().unwrap_or_default();
+    let paths = detail_paths(rows);
+    let tile = |item: &MediaItemRow| Tile {
+        title: item.title.clone(),
+        href: paths[&item.id].clone(),
+        art: artwork(item),
+    };
+    let mut shelves = Vec::new();
     for p in &catalog::project(&plugins, summary.as_ref()) {
-        let label = escape_html(&p.schema.display_name);
-        let url = format!("/library/{}", escape_html(&p.name));
-        let count = summary
+        let label = p.schema.display_name.clone();
+        let href = format!("/library/{}", p.name);
+        let value = summary
             .as_ref()
             .map(|s| s.counts.get(&p.name).unwrap_or(&0).to_string())
             .unwrap_or("—".into());
-        metrics.push_str(&metric(
-            &url,
-            &p.schema.ui.icon,
-            &p.schema.display_name,
-            &count,
-            "Tracked titles",
-        ));
-        let mut tiles = String::new();
-        if let Ok(rows) = &items {
-            for item in rows.iter().filter(|v| v.library_slug == p.name) {
-                let title = escape_html(&item.title);
-                let _ = write!(
-                    tiles,
-                    r#"<a href="{}" class="poster">{}<strong>{title}</strong></a>"#,
-                    paths[&item.id],
-                    artwork(item)
-                );
-            }
-        }
+        metrics.push(Metric {
+            href: href.clone(),
+            icon: icon(&p.schema.ui.icon),
+            label: label.clone(),
+            value,
+            note: "Tracked titles",
+        });
+        let tiles: Vec<_> = rows
+            .iter()
+            .filter(|v| v.library_slug == p.name)
+            .map(tile)
+            .collect();
         if !tiles.is_empty() {
-            let _ = write!(
-                shelves,
-                r#"<section><div class="section-head"><h2>Recently added · {label}</h2><a href="{url}">View all {}</a></div><div class="shelf">{tiles}</div></section>"#,
-                icon("arrow")
-            );
+            shelves.push(Shelf { label, href, tiles });
         }
     }
     let downloads = summary
@@ -275,41 +302,45 @@ pub(super) async fn page(State(state): State<WebState>, headers: HeaderMap) -> R
         .as_ref()
         .map(|s| format_bytes(s.bytes))
         .unwrap_or("—".into());
-    metrics.push_str(&metric(
-        "/queue",
-        "download",
-        "Downloads",
-        &downloads,
-        "Active grabs",
-    ));
-    metrics.push_str(&metric(
-        "/libraries",
-        "disk",
-        "Storage",
-        &size,
-        "Observed media files",
-    ));
-    let discover = if summary.as_ref().is_some_and(|s| s.has_discovery) {
-        r#"<a class="add-link" href="/discover">Discover</a>"#
+    metrics.push(Metric {
+        href: "/queue".into(),
+        icon: icon("download"),
+        label: "Downloads".into(),
+        value: downloads,
+        note: "Active grabs",
+    });
+    metrics.push(Metric {
+        href: "/libraries".into(),
+        icon: icon("disk"),
+        label: "Storage".into(),
+        value: size,
+        note: "Observed media files",
+    });
+    let empty_note = if plugins.is_empty() {
+        "No plugins are active. Enable a plugin in the configuration and restart Annatarr to start tracking media."
+    } else if items.is_err() {
+        "Could not load your library."
     } else {
-        ""
+        "Add a title or import a library to see your recent media here."
     };
-    if shelves.is_empty() {
-        let note = if plugins.is_empty() {
-            "No plugins are active. Enable a plugin in the configuration and restart Annatarr to start tracking media."
-        } else if items.is_err() {
-            "Could not load your library."
-        } else {
-            "Add a title or import a library to see your recent media here."
-        };
-        shelves =
-            format!(r#"<section class="card"><h2>Recently added</h2><p>{note}</p></section>"#);
+    let body = Dashboard {
+        metrics,
+        shelves,
+        empty_note,
+        arrow: icon("arrow"),
+        discover: summary.as_ref().is_some_and(|s| s.has_discovery),
+        featured: rows.first().map(tile),
+        backdrop: rows
+            .first()
+            .map(|item| {
+                presentation::backdrop(
+                    &serde_json::from_str(&item.properties_json).unwrap_or_default(),
+                )
+            })
+            .unwrap_or_default(),
     }
-    let body = format!(
-        r##"<div class="dashboard"><div class="welcome"><div><h1>Welcome to Annatarr</h1><p>Your personal media management system</p></div>{discover}</div>
-    <div class="metrics">{metrics}</div>
-    {shelves}</div>"##
-    );
+    .render()
+    .expect("render dashboard");
     security_headers_html(
         StatusCode::OK,
         shell(&sess, "Dashboard", &body, &plugins, summary.as_ref()),
@@ -358,30 +389,30 @@ pub(super) async fn status(State(state): State<WebState>, headers: HeaderMap) ->
 }
 
 pub(super) fn poster_image(properties: &str) -> Option<String> {
+    poster_image_with_loading(properties, false)
+}
+
+pub(super) fn poster_image_with_loading(properties: &str, lazy: bool) -> Option<String> {
     let props: serde_json::Value = serde_json::from_str(properties).ok()?;
     let file = props["poster_path"].as_str()?.strip_prefix('/')?;
-    let (name, ext) = file.rsplit_once('.')?;
-    if name.is_empty()
-        || name.len() > 128
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-        || !matches!(ext, "jpg" | "jpeg" | "png" | "webp")
-    {
-        return None;
+    posters::validate_filename(file)?;
+    if lazy {
+        Some(format!(
+            r#"<img src="/posters/{file}" alt="" loading="lazy" decoding="async">"#
+        ))
+    } else {
+        Some(format!(r#"<img src="/posters/{file}" alt="">"#))
     }
-    Some(format!(
-        r#"<img src="https://image.tmdb.org/t/p/w500/{file}" alt="" loading="lazy" referrerpolicy="no-referrer">"#
-    ))
 }
 
 #[test]
 fn poster_uses_only_tmdb_filenames() {
-    assert!(
-        poster_image(r#"{"poster_path":"/abc.jpg"}"#)
-            .unwrap()
-            .contains("https://image.tmdb.org/t/p/w500/abc.jpg")
-    );
+    let eager = poster_image(r#"{"poster_path":"/abc.jpg"}"#).unwrap();
+    assert!(eager.contains(r#"src="/posters/abc.jpg""#));
+    assert!(!eager.contains(r#"loading="lazy""#));
+    let lazy = poster_image_with_loading(r#"{"poster_path":"/abc.jpg"}"#, true).unwrap();
+    assert!(lazy.contains(r#"src="/posters/abc.jpg""#));
+    assert!(lazy.contains(r#"loading="lazy""#));
     for path in ["//other.org/a.jpg", "/../a.jpg", "/a.jpg?x", "/a\".jpg", ""] {
         assert!(poster_image(&serde_json::json!({"poster_path":path}).to_string()).is_none());
     }
@@ -389,12 +420,16 @@ fn poster_uses_only_tmdb_filenames() {
 }
 
 pub(super) fn artwork(item: &MediaItemRow) -> String {
+    artwork_with_loading(item, false)
+}
+
+pub(super) fn artwork_with_loading(item: &MediaItemRow, lazy: bool) -> String {
     let title = escape_html(&item.title);
     let demo = std::env::var_os("ANNATARR_DEMO_POSTERS").is_some();
     let image = if demo {
         String::new()
     } else {
-        poster_image(&item.properties_json).unwrap_or_default()
+        poster_image_with_loading(&item.properties_json, lazy).unwrap_or_default()
     };
     let class = if demo { "demo-art" } else { "" };
     format!(
@@ -410,7 +445,7 @@ pub(super) async fn posters() -> Response {
             Err(_) => return StatusCode::NOT_FOUND.into_response(),
         },
         None => axum::body::Bytes::from_static(include_bytes!(
-            "../../../scripts/assets/demo-posters.png"
+            "../../../../scripts/assets/demo-posters.png"
         )),
     };
     (

@@ -1,0 +1,13 @@
+<div class="movie-details">
+<nav class="discover-tabs" aria-label="Movie information">
+<a id="overview" href="#overview">Overview</a>
+<a id="files" href="#files">File info</a>
+<a id="credits" href="#credits">Cast &amp; crew</a>
+<a id="reviews" href="#reviews">Reviews</a>
+</nav>
+<section class="overview">{{ metadata|safe }}</section>
+<section class="files">{% if !paths.is_empty() %}{{ paths|safe }}{% else if files_failed %}<p>File details unavailable.</p>{% else %}<p>No files linked to this title.</p>{% endif %}</section>
+<section class="credits">{% if credits.is_empty() %}<p>Cast and crew unavailable. Refresh metadata with TMDB to check for updates.</p>
+{% else %}{{ credits|safe }}<script type="module" nonce="{{ nonce }}" src="/static/loader.js"></script>{% endif %}</section>
+<section class="reviews">{% if reviews.is_empty() %}<p>No reviews available.</p>{% else %}{{ reviews|safe }}{% endif %}</section>
+{{ provider|safe }}</div>{{ hierarchy|safe }}
