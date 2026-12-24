@@ -13,6 +13,7 @@
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>
       </button>
     </div>
+    {{ topbar_search|safe }}
     <button type="button" class="avatar" popovertarget="profile" aria-label="Profile for {{ username }}" title="{{ username }}">{{ initials }}</button>
     <div id="profile" popover>
       <strong>{{ username }}</strong>

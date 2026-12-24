@@ -46,30 +46,30 @@ def api(directory, method, path):
 
 
 def seed(directory):
-    for kind in ("show", "movie"):
-        folder = directory / (kind + "-plugin")
+    for kind, name in (("show", "saga"), ("movie", "kino")):
+        folder = directory / name
         folder.mkdir()
-        for filename in ("plugin.toml", kind + "_plugin.wasm"):
-            shutil.copy(ROOT / "plugins" / folder.name / filename, folder / filename)
+        for filename in ("plugin.toml", name + ".wasm"):
+            shutil.copy(ROOT / "plugins" / name / filename, folder / filename)
         (directory / kind).mkdir()
     (directory / "config.toml").write_text('''[app]
 dry_run = true
 
 [[plugins]]
-name = "show-plugin"
-path = "show-plugin/show_plugin.wasm"
+name = "saga"
+path = "saga/saga.wasm"
 
 [[plugins]]
-name = "movie-plugin"
-path = "movie-plugin/movie_plugin.wasm"
+name = "kino"
+path = "kino/kino.wasm"
 
 [[library]]
 path = "show"
-plugin = "show-plugin"
+plugin = "saga"
 
 [[library]]
 path = "movie"
-plugin = "movie-plugin"
+plugin = "kino"
 ''')
     for name in ("Glass.Harbor.S01E01", "Glass.Harbor.S01E02", "Glass.Harbor.S02E01",
                  "The.Orchard.S01E01", "Night.Train.S01E01"):
@@ -97,8 +97,8 @@ def main():
             for library in api(directory, "GET", "libraries"):
                 api(directory, "POST", f"libraries/{library['id']}/import")
             # Confirm the generated movie fixtures in this disposable demo.
-            for movie in api(directory, "GET", "library-files?plugin=movie-plugin"):
-                if movie["plugin_name"] == "movie-plugin":
+            for movie in api(directory, "GET", "library-files?plugin=kino"):
+                if movie["plugin_name"] == "kino":
                     api(directory, "POST", f"library-files/{movie['file_id']}/add")
             with server(directory, "annatarr-web", "--bind", "127.0.0.1:8088",
                         ANNATARR_WEB_USER="admin", ANNATARR_WEB_PASSWORD=password,

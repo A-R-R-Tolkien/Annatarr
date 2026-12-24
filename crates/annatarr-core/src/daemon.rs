@@ -775,18 +775,18 @@ mod import_tests {
             enabled=true
             download_root="{}"
             [[plugins]]
-            name="show-plugin"
-            path="{}/../../plugins/show-plugin/show_plugin.wasm"
+            name="saga"
+            path="{}/../../plugins/saga/saga.wasm"
         "#,
             downloads.display(),
             env!("CARGO_MANIFEST_DIR")
         ))?;
         let db = Database::open_in_memory().await?;
-        db.upsert_library(library.to_str().unwrap(), "show-plugin")
+        db.upsert_library(library.to_str().unwrap(), "saga")
             .await?;
         let media = db
             .insert_media_item(
-                "show-plugin",
+                "saga",
                 "show",
                 "Example",
                 true,

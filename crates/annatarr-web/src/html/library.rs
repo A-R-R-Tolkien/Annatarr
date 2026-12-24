@@ -23,6 +23,200 @@ pub(super) async fn poll_feeds_action(
 }
 
 #[derive(Debug, Deserialize)]
+pub(super) struct FindQuery {
+    q: Option<String>,
+}
+
+pub(super) async fn find_page(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Query(query): Query<FindQuery>,
+) -> Response {
+    let Some((_, sess)) = state.validate_session(&headers) else {
+        return Redirect::to("/login").into_response();
+    };
+    let q = query.q.unwrap_or_default().trim().to_owned();
+    let (schemas_res, summary_res, media_res) = tokio::join!(
+        state.api.schemas(),
+        state.api.summary(),
+        state.api.list_media(None)
+    );
+    let mut plugins = schemas_res.unwrap_or_default();
+    plugins.sort_by_key(|p| p.schema.display_name.to_lowercase());
+    let summary = summary_res.ok();
+    let catalogs = catalog::project(&plugins, summary.as_ref());
+    let all_items = media_res.unwrap_or_default();
+    let paths = detail_paths(&all_items);
+
+    let mut body = format!(
+        r#"<h1>Search media</h1><form class="movie-search" method="get" action="/find"><input type="search" name="q" maxlength="256" value="{}" placeholder="Search movies, shows, or titles…" aria-label="Search media" required><button type="submit">Search</button></form>"#,
+        escape_html(&q)
+    );
+
+    if q.is_empty() {
+        body.push_str("<p>Search across your libraries and enabled movie metadata providers.</p>");
+        let html = dashboard::shell(&sess, "Search media", &body, &plugins, summary.as_ref());
+        return security_headers_html(StatusCode::OK, html);
+    }
+
+    let needle = q.to_ascii_lowercase();
+    let matches: Vec<&MediaItemRow> = all_items
+        .iter()
+        .filter(|item| {
+            if item.title.to_ascii_lowercase().contains(&needle) {
+                return true;
+            }
+            let Some(lib) = catalogs.iter().find(|c| c.name == item.library_slug) else {
+                return false;
+            };
+            let searchable_fields: Vec<&str> = lib
+                .schema
+                .fields
+                .iter()
+                .filter(|f| f.searchable)
+                .map(|f| f.name.as_str())
+                .collect();
+            if searchable_fields.is_empty() {
+                return false;
+            }
+            let Ok(obj) = serde_json::from_str::<serde_json::Value>(&item.properties_json) else {
+                return false;
+            };
+            searchable_fields.iter().any(|fname| {
+                obj.get(*fname)
+                    .map(|v| v.to_string().to_ascii_lowercase().contains(&needle))
+                    .unwrap_or(false)
+            })
+        })
+        .collect();
+
+    body.push_str(r#"<section class="card"><h2>In your library</h2>"#);
+    if matches.is_empty() {
+        body.push_str("<p>No matching titles in your library.</p>");
+    } else {
+        body.push_str(r#"<div class="collection posters">"#);
+        for item in matches {
+            let lib_label = catalogs
+                .iter()
+                .find(|c| c.name == item.library_slug)
+                .map(|c| c.schema.display_name.as_str())
+                .unwrap_or(&item.library_slug);
+            let _ = write!(
+                body,
+                r#"<article><a class="tile" href="{}">{}<strong>{}</strong></a><span class="badge">{}</span></article>"#,
+                escape_html(&paths[&item.id]),
+                dashboard::artwork(item),
+                escape_html(&item.title),
+                escape_html(lib_label)
+            );
+        }
+        body.push_str("</div>");
+    }
+    body.push_str("</section>");
+
+    if let Some(movie_lib) = catalogs
+        .iter()
+        .find(|p| p.schema.media_type == "movie" && p.enrich_enabled)
+    {
+        let mut known_tmdb: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        for row in all_items
+            .iter()
+            .filter(|r| r.media_type == "movie" && r.library_slug == movie_lib.name)
+        {
+            if let Ok(props) = serde_json::from_str::<serde_json::Value>(&row.properties_json)
+                && let Some(id) = props["tmdb_id"]
+                    .as_str()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .or_else(|| props["tmdb_id"].as_u64())
+            {
+                known_tmdb.insert(id);
+            }
+        }
+        let csrf = escape_html(&sess.csrf_token);
+        let plugin_esc = escape_html(&movie_lib.name);
+        let lib_display = escape_html(&movie_lib.schema.display_name);
+        let _ = write!(
+            body,
+            r#"<section class="card"><h2>Online results · {lib_display}</h2>"#
+        );
+        match state
+            .api
+            .movie_match(&annatarr_core::movies::MovieRequest::Search {
+                plugin: movie_lib.name.clone(),
+                title: q.clone(),
+            })
+            .await
+        {
+            Ok(val) => {
+                let hits = serde_json::from_value::<Vec<annatarr_core::movies::Candidate>>(val)
+                    .unwrap_or_default();
+                if hits.is_empty() {
+                    body.push_str("<p>No online movie matches found.</p>");
+                } else {
+                    body.push_str(
+                        "<table><thead><tr><th>Title</th><th>Year</th><th>TMDB ID</th><th>Action</th></tr></thead><tbody>",
+                    );
+                    for hit in hits {
+                        let action = if known_tmdb.contains(&hit.id) {
+                            "<strong>In library</strong>".to_owned()
+                        } else {
+                            let choice = serde_json::json!({
+                                "id": hit.id,
+                                "year": hit.year,
+                                "title": hit.title,
+                            });
+                            format!(
+                                r#"<form class="inline" method="post" action="/movies/match"><input type="hidden" name="_csrf" value="{csrf}"><input type="hidden" name="plugin" value="{plugin_esc}"><button name="choice" value="{}">Preview &amp; add</button></form>"#,
+                                escape_html(&choice.to_string())
+                            )
+                        };
+                        let _ = write!(
+                            body,
+                            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{action}</td></tr>",
+                            escape_html(&hit.title),
+                            hit.year,
+                            hit.id
+                        );
+                    }
+                    body.push_str("</tbody></table>");
+                }
+            }
+            Err(err) => {
+                let _ = write!(
+                    body,
+                    "<p>Metadata search unavailable. {}</p>",
+                    escape_html(&err.to_string())
+                );
+            }
+        }
+        body.push_str("</section>");
+    }
+
+    let other_libs: Vec<_> = catalogs
+        .iter()
+        .filter(|p| p.schema.media_type != "movie")
+        .collect();
+    if !other_libs.is_empty() {
+        let encoded_q =
+            percent_encoding::utf8_percent_encode(&q, percent_encoding::NON_ALPHANUMERIC);
+        body.push_str(r#"<section class="card"><h2>Add to another library</h2><div class="actions">"#);
+        for lib in other_libs {
+            let _ = write!(
+                body,
+                r#"<a class="add-link" href="/library/{}/add?title={encoded_q}">+ Add &ldquo;{}&rdquo; to {}</a>"#,
+                escape_html(&lib.name),
+                escape_html(&q),
+                escape_html(&lib.schema.display_name)
+            );
+        }
+        body.push_str("</div></section>");
+    }
+
+    let html = dashboard::shell(&sess, "Search media", &body, &plugins, summary.as_ref());
+    security_headers_html(StatusCode::OK, html)
+}
+
+#[derive(Debug, Deserialize)]
 pub(super) struct LibraryQuery {
     view: Option<String>,
     q: Option<String>,
@@ -829,6 +1023,23 @@ pub(super) async fn media_edit_page(
             r#"<section class="card"><h2>File paths</h2><table><thead><tr><th>Path</th><th>Status</th><th>Video length</th><th>File details</th></tr></thead><tbody>{paths}</tbody></table></section>"#
         );
     }
+    if item.media_type == "movie" && !rows.is_empty() {
+        file_summary = if let [file] = rows {
+            let size = format_bytes(file.size_bytes);
+            if let Some(quality) = file.quality.as_deref().filter(|q| !q.is_empty()) {
+                format!("<span>1 file · {} · {size}</span>", escape_html(quality))
+            } else {
+                format!("<span>1 file · {size}</span>")
+            }
+        } else {
+            let total_size: i64 = rows.iter().map(|f| f.size_bytes).sum();
+            format!(
+                "<span>{} files · {}</span>",
+                rows.len(),
+                format_bytes(total_size)
+            )
+        };
+    }
     let metadata = presentation::metadata(&loaded.schema, &props);
 
     let pname = escape_html(&loaded.name);
@@ -883,8 +1094,19 @@ pub(super) async fn media_edit_page(
         )
     };
     let movie = item.media_type == "movie";
+    let trailer = if movie {
+        presentation::trailer(&props, &item.title)
+    } else {
+        String::new()
+    };
+    let has_trailer = !trailer.is_empty();
     let credits = if movie {
         presentation::credits(&props)
+    } else {
+        String::new()
+    };
+    let overview_credits = if movie {
+        presentation::overview_credits(&props)
     } else {
         String::new()
     };
@@ -904,7 +1126,6 @@ pub(super) async fn media_edit_page(
         monitored: item.monitored != 0,
         files_failed: files.is_err(),
         status,
-        library_icon: dashboard::icon(&loaded.schema.ui.icon),
         edit: dashboard::icon("edit"),
         bookmark: dashboard::icon("bookmark"),
         refresh,
@@ -918,7 +1139,9 @@ pub(super) async fn media_edit_page(
         metadata,
         paths,
         credits,
+        overview_credits,
         reviews,
+        trailer,
         tmdb: props.get("tmdb_id").is_some(),
         provider,
         hierarchy,
@@ -927,14 +1150,21 @@ pub(super) async fn media_edit_page(
     .expect("render media page");
     let page = render_layout(&state, &sess, &item.title, &body).await;
     let mut response = security_headers_html(StatusCode::OK, page);
-    if !nonce.is_empty() {
-        let policy = STRICT_CSP.replace(
-            "script-src ",
-            &format!("script-src 'nonce-{nonce}' 'strict-dynamic' "),
-        );
+    if !nonce.is_empty() || has_trailer {
+        let mut policy = if nonce.is_empty() {
+            STRICT_CSP.to_owned()
+        } else {
+            STRICT_CSP.replace(
+                "script-src ",
+                &format!("script-src 'nonce-{nonce}' 'strict-dynamic' "),
+            )
+        };
+        if has_trailer {
+            policy.push_str("; frame-src https://www.youtube-nocookie.com");
+        }
         response.headers_mut().insert(
             CONTENT_SECURITY_POLICY,
-            HeaderValue::from_str(&policy).expect("valid script nonce"),
+            HeaderValue::from_str(&policy).expect("valid content security policy"),
         );
     }
     response
@@ -953,7 +1183,6 @@ struct MediaPage<'a> {
     movie: bool,
     monitored: bool,
     files_failed: bool,
-    library_icon: String,
     refresh: String,
     monitoring: String,
     edit: String,
@@ -967,7 +1196,9 @@ struct MediaPage<'a> {
     metadata: String,
     paths: String,
     credits: String,
+    overview_credits: String,
     reviews: String,
+    trailer: String,
     tmdb: bool,
     provider: String,
     hierarchy: String,
@@ -980,6 +1211,7 @@ const PROVIDER_FIELDS: &[&str] = &[
     "tmdb_rating",
     "tmdb_votes",
     "imdb_rating",
+    "youtube_trailer_id",
 ];
 
 pub(super) async fn media_edit_action(

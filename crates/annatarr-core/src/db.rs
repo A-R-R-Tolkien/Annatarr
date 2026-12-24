@@ -1806,7 +1806,7 @@ mod tests {
         assert!(dup.is_none());
 
         let item = db
-            .insert_media_item("show-plugin", "show", "Show", true, r#"{"season":1}"#)
+            .insert_media_item("saga", "show", "Show", true, r#"{"season":1}"#)
             .await
             .expect("insert media");
         assert_eq!(item.title, "Show");
@@ -1842,7 +1842,7 @@ mod tests {
     async fn retry_claim_and_delete_rollback() -> anyhow::Result<()> {
         let db = Database::open_in_memory().await?;
         let m = db
-            .insert_media_item("show-plugin", "show", "Test", true, "{}")
+            .insert_media_item("saga", "show", "Test", true, "{}")
             .await?
             .id;
         let r = db
@@ -1934,29 +1934,29 @@ mod tests {
     async fn managed_plugins_upsert_list_get_and_toggle() -> Result<()> {
         let db = Database::open_in_memory().await?;
         assert!(db.list_managed_plugins().await?.is_empty());
-        assert!(db.get_managed_plugin("movie-plugin").await?.is_none());
+        assert!(db.get_managed_plugin("kino").await?.is_none());
 
         let hosts = vec!["api.themoviedb.org".to_owned()];
         db.upsert_managed_plugin(
-            "movie-plugin",
+            "kino",
             true,
             &hosts,
-            "./data/plugins/movie-plugin/movie_plugin.wasm",
+            "./data/plugins/kino/kino.wasm",
         )
         .await?;
 
-        let row = db.get_managed_plugin("movie-plugin").await?.unwrap();
+        let row = db.get_managed_plugin("kino").await?.unwrap();
         assert!(row.enabled);
         assert_eq!(row.approved_hosts, hosts);
         assert_eq!(
             row.installed_path,
-            "./data/plugins/movie-plugin/movie_plugin.wasm"
+            "./data/plugins/kino/kino.wasm"
         );
         assert_eq!(db.list_managed_plugins().await?.len(), 1);
 
-        assert!(db.set_managed_plugin_enabled("movie-plugin", false).await?);
+        assert!(db.set_managed_plugin_enabled("kino", false).await?);
         assert!(!db.set_managed_plugin_enabled("missing", false).await?);
-        assert!(!db.get_managed_plugin("movie-plugin").await?.unwrap().enabled);
+        assert!(!db.get_managed_plugin("kino").await?.unwrap().enabled);
         Ok(())
     }
 }

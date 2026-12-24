@@ -58,8 +58,8 @@ impl Database {
             return Ok(c);
         }
         let name = match plugin {
-            "movie-plugin" => "Movies",
-            "show-plugin" => "TV Shows",
+            "kino" | "movie-plugin" => "Movies",
+            "saga" | "show-plugin" => "TV Shows",
             _ => display,
         };
         let key = slug(name);
@@ -177,8 +177,8 @@ mod tests {
     #[tokio::test]
     async fn isolates_same_title_roots_and_links() -> Result<()> {
         let db = Database::open_in_memory().await?;
-        let movies = db.default_catalog("movie-plugin", "Movies").await?;
-        sqlx::query("INSERT INTO catalogs(plugin_name,name,slug) VALUES('movie-plugin','Kids Movies','kids-movies')").execute(db.pool()).await?;
+        let movies = db.default_catalog("kino", "Movies").await?;
+        sqlx::query("INSERT INTO catalogs(plugin_name,name,slug) VALUES('kino','Kids Movies','kids-movies')").execute(db.pool()).await?;
         let kids = db.catalog("kids-movies").await?.unwrap();
         let first = db
             .insert_in_catalog(&movies, "movie", "Example", true, "{}")
@@ -188,7 +188,7 @@ mod tests {
             .await?;
         assert_ne!(first.catalog_id, second.catalog_id);
         assert_eq!(db.list_media_items(Some("kids-movies")).await?.len(), 1);
-        assert_eq!(db.list_media_items(Some("movie-plugin")).await?.len(), 2);
+        assert_eq!(db.list_media_items(Some("kino")).await?.len(), 2);
         assert!(
             db.insert_in_catalog(&kids, "movie", " example ", true, "{}")
                 .await
@@ -196,13 +196,13 @@ mod tests {
         );
         db.attach_root("/kids", &kids).await?;
         assert!(db.attach_root("/kids", &movies).await.is_err());
-        db.upsert_library_file("/kids", "movie-plugin", "/kids/example.mkv", 42, None)
+        db.upsert_library_file("/kids", "kino", "/kids/example.mkv", 42, None)
             .await?;
         let file = db.list_library_files(None).await?.remove(0);
         assert!(db.link_entity_file(first.id, file.id, &[]).await.is_err());
         db.link_entity_file(second.id, file.id, &[]).await?;
         assert!(
-            db.catalog_evaluation_files("movie-plugin", None, Some(movies.id))
+            db.catalog_evaluation_files("kino", None, Some(movies.id))
                 .await?
                 .is_empty()
         );

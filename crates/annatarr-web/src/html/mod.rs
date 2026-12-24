@@ -92,6 +92,7 @@ pub(crate) fn routes() -> Router<WebState> {
         .route("/candidates/{id}/reject", post(candidate_reject_action))
         .route("/grabs", get(grabs_page))
         .route("/discover", get(discover::page))
+        .route("/find", get(library::find_page))
         .route("/calendar", get(calendar::page))
         .route("/missing", get(missing_page))
         .route("/queue", get(queue_page))

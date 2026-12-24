@@ -138,7 +138,7 @@ docker build -t annatarr:local .
 docker run -d --name annatarr -p 127.0.0.1:8088:8088 \
   -e ANNATARR_WEB_PASSWORD -v annatarr-config:/config -v annatarr-data:/data \
   -v "$HOME/Media:/media:rw" annatarr:local
-docker exec annatarr /usr/local/bin/annatarr plugins update movie-plugin
+docker exec annatarr /usr/local/bin/annatarr plugins update kino
 ```
 
 ## Running without plugins
@@ -250,7 +250,7 @@ The proxy never receives the TMDB Direct credential.
 ### Discover movies
 
 Build with `just build-plugins` or `make build-plugins`. Existing installations can
-copy the `tmdb-discover` entry and grants from [config.example.toml](config.example.toml)
+copy the `discovery` entry and grants from [config.example.toml](config.example.toml)
 and restart the daemon. Enable a
 media plugin that exposes `movie`. Configure TMDB Direct under **Administration →
 Metadata** or supply the read access token through `TMDB_API_KEY`.
@@ -266,7 +266,7 @@ independently of plugin names and load order. If there are no compatible feeds,
 the sidebar hides Discover and direct feed requests return HTTP 404.
 
 To build another provider, implement `annatarr_plugin_sdk::discovery::Guest`
-and invoke `export_discovery!` as in [tmdb-discover](plugins/tmdb-discover/src/lib.rs).
+and invoke `export_discovery!` as in [discovery](plugins/discovery/src/lib.rs).
 Declare `[capabilities.discover]` in the manifest and omit `plugin.media_type`.
 The standalone [WIT world](wit/world.wit) uses the existing 0.2 package.
 Return at most 32 feeds from `list-feeds` and up to 50 results per page from
@@ -275,7 +275,7 @@ HTTP requests run through the host's grant checks and cache. Providers never
 receive the library or its credentials.
 
 - `GET /api/v1/discovery/feeds` lists compatible feeds.
-- `GET /api/v1/discovery?plugin=tmdb-discover&feed=trending&page=1` reads a page.
+- `GET /api/v1/discovery?plugin=discovery&feed=trending&page=1` reads a page.
 
 ### TMDB Direct
 
@@ -305,8 +305,8 @@ This product uses the TMDB API but is not endorsed or certified by TMDB.
 
 ## Embedded plugin schemas
 
-The [show schema](plugins/show-plugin/src/schema.rs) and
-[movie schema](plugins/movie-plugin/src/schema.rs) are written in Rust.
+The [show schema](plugins/saga/src/schema.rs) and
+[movie schema](plugins/kino/src/schema.rs) are written in Rust.
 Both use [shared settings](plugins/schema_common.rs) and derive cutoff choices
 from their quality rankings.
 Rebuild with `just build-plugins` and restart the daemon after editing them.
@@ -397,13 +397,13 @@ download clients or verifies the credentials.
 2. Test a plugin directly without running the daemon:
    ```bash
    cargo run -p annatarr -- plugins test \
-     --name show-plugin \
+     --name saga \
      --title "Show.Name.S01E02.1080p.WEB-DL.x264"
    ```
 3. Add monitored items:
    ```bash
-   cargo run -p annatarr -- media add --plugin show-plugin --title "Show Name"
-   cargo run -p annatarr -- media add --plugin movie-plugin --title "Dune" --prop year=2021
+   cargo run -p annatarr -- media add --plugin saga --title "Show Name"
+   cargo run -p annatarr -- media add --plugin kino --title "Dune" --prop year=2021
    ```
 4. Start the headless daemon:
    ```bash
@@ -538,7 +538,7 @@ Each `.wasm` plugin ships a sibling `plugin.toml` declaring its requested capabi
 
 ```toml
 [plugin]
-name = "movie-plugin"
+name = "kino"
 version = "0.1.0"
 api = "0.2"
 media_type = "movie"
@@ -557,8 +557,8 @@ The operator grants access using secret references in `config.toml`.
 
 ```toml
 [[plugins]]
-name = "movie-plugin"
-path = "./plugins/movie-plugin/movie_plugin.wasm"
+name = "kino"
+path = "./plugins/kino/kino.wasm"
 
 [plugins.grants]
 http_hosts = ["api.themoviedb.org"]
@@ -709,7 +709,7 @@ repository. The access token cannot replace the signature verification key.
 
 ```sh
 annatarr plugins check-updates
-annatarr plugins update show-plugin
+annatarr plugins update saga
 ```
 
 Both commands accept `--source config/plugin-source.local.toml` for a runtime

@@ -17,8 +17,8 @@ build-plugins:
         echo "Missing annatar-plugins checkout at '$plugins_dir' (set ANNATARR_PLUGINS_DIR to override)." >&2
         exit 1
     fi
-    cargo build --manifest-path "$plugins_dir/Cargo.toml" -p show-plugin -p movie-plugin -p tmdb-discover -p opensubtitles --target wasm32-wasip2 --release
-    for plugin in show-plugin movie-plugin tmdb-discover opensubtitles; do
+    cargo build --manifest-path "$plugins_dir/Cargo.toml" -p saga -p kino -p discovery -p babel --target wasm32-wasip2 --release
+    for plugin in saga kino discovery babel; do
         wasm="${plugin//-/_}.wasm"
         mkdir -p "plugins/$plugin"
         cp "$plugins_dir/plugins/$plugin/plugin.toml" "plugins/$plugin/plugin.toml"

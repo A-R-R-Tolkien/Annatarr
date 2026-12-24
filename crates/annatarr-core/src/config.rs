@@ -952,7 +952,7 @@ password = "literal-password"
 data_dir = "./my-data"
 
 [[plugins]]
-name = "movie-plugin"
+name = "kino"
 enabled = true
 
 [[plugins]]
@@ -965,7 +965,7 @@ enabled = true
         assert_eq!(cfg.app.plugins_dir(), PathBuf::from("./my-data/plugins"));
         assert_eq!(
             cfg.resolve_plugin_path(&cfg.plugins[0]),
-            PathBuf::from("./my-data/plugins/movie-plugin/movie_plugin.wasm")
+            PathBuf::from("./my-data/plugins/kino/kino.wasm")
         );
         assert_eq!(
             cfg.resolve_plugin_path(&cfg.plugins[1]),
@@ -979,7 +979,7 @@ data_dir = "./my-data"
 plugins_dir = "/opt/annatarr/plugins"
 
 [[plugins]]
-name = "show-plugin"
+name = "saga"
 enabled = true
 "#,
         )
@@ -990,7 +990,7 @@ enabled = true
         );
         assert_eq!(
             override_cfg.resolve_plugin_path(&override_cfg.plugins[0]),
-            PathBuf::from("/opt/annatarr/plugins/show-plugin/show_plugin.wasm")
+            PathBuf::from("/opt/annatarr/plugins/saga/saga.wasm")
         );
 
         let err = Config::from_toml_str(

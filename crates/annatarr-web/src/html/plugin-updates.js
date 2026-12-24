@@ -1,9 +1,21 @@
+function formatLocalTimes(root) {
+  for (const el of root.querySelectorAll('time[datetime]')) {
+    const date = new Date(el.dateTime);
+    if (!Number.isNaN(date.getTime())) {
+      el.title = el.dateTime;
+      el.textContent = date.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+    }
+  }
+}
+
 const panel = document.getElementById('plugin-updates');
-panel.addEventListener('submit', async event => {
+if (panel) formatLocalTimes(panel);
+panel?.addEventListener('submit', async event => {
   event.preventDefault();
   if (panel.hasAttribute('aria-busy')) return;
 
   const form = event.target;
+  form.closest('dialog')?.close();
   const body = new URLSearchParams(new FormData(form));
   const status = panel.querySelector('[role="status"]');
   panel.setAttribute('aria-busy', 'true');
@@ -29,6 +41,7 @@ panel.addEventListener('submit', async event => {
       return;
     }
     panel.replaceChildren(...updated.childNodes);
+    formatLocalTimes(panel);
   } catch {
     status.textContent = 'Could not confirm the result. Check for updates again.';
   } finally {

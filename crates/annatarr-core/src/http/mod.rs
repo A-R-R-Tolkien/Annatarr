@@ -1336,7 +1336,7 @@ mod tests {
             },
         );
         EffectivePolicy {
-            plugin_name: "movie-plugin".to_owned(),
+            plugin_name: "kino".to_owned(),
             proxy_url: None,
             allow_hosts,
             max_rounds: 4,
@@ -1523,9 +1523,9 @@ mod tests {
         config.feeds.clear();
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         let mut movie: PluginConfig = config.plugins.iter()
-            .find(|p| p.name == "movie-plugin").unwrap().clone();
+            .find(|p| p.name == "kino").unwrap().clone();
         movie.path = root.join(&movie.path);
-        config.plugins.retain(|p| p.name == "tmdb-discover");
+        config.plugins.retain(|p| p.name == "discovery");
         let provider = &mut config.plugins[0];
         provider.path = root.join(&provider.path);
         let secret = dir.path().join("credential");
@@ -1545,7 +1545,7 @@ mod tests {
         let ctx = AppContext::with_database(config.clone(), fetcher.db.clone()).await?;
         let api = ApiService::new(config, ctx.db, ctx.runtime.clone(), fetcher, ctx.grabber,
             ctx.pipeline, vec![], Default::default());
-        let path = "/api/v1/discovery?plugin=tmdb-discover&feed=popular";
+        let path = "/api/v1/discovery?plugin=discovery&feed=popular";
         assert!(!api.library_summary().await?.has_discovery);
         assert_eq!(api.dispatch("GET", path, &[]).await.status, 404);
         assert!(transport.calls.lock().unwrap().is_empty());
@@ -1576,14 +1576,14 @@ mod tests {
         let host = "api.themoviedb.org";
         let fallback = dir.path().join("external");
         std::fs::write(&fallback, "external-credential")?;
-        config.plugins = ["show", "movie"]
+        config.plugins = ["saga", "kino"]
             .into_iter()
-            .map(|kind| PluginConfig {
-                name: format!("{kind}-plugin"),
+            .map(|name| PluginConfig {
+                name: name.to_owned(),
                 enabled: true,
                 settings: Default::default(),
                 path: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join(format!("../../plugins/{kind}-plugin/{kind}_plugin.wasm")),
+                    .join(format!("../../plugins/{name}/{name}.wasm")),
                 grants: PluginGrantsConfig {
                     proxy_url: None,
                     http_hosts: vec![
@@ -1653,7 +1653,7 @@ mod tests {
         }
         let restarted = AppContext::with_database(config, ctx.db).await?;
         for runtime in [&ctx.runtime, &restarted.runtime] {
-            for plugin in ["movie-plugin", "show-plugin"] {
+            for plugin in ["kino", "saga"] {
                 let (_, policy) = runtime.get_loaded(plugin).unwrap();
                 assert_eq!(policy.credentials["tmdb"].secret.expose(), key);
             }
@@ -1663,7 +1663,7 @@ mod tests {
         assert_eq!(
             restarted
                 .runtime
-                .get_loaded("show-plugin")
+                .get_loaded("saga")
                 .unwrap()
                 .1
                 .credentials["tmdb"]
@@ -1703,13 +1703,13 @@ mod tests {
         let fetcher = test_fetcher(resolver, transport).await;
         let db = &fetcher.db;
         let runtime = WasmtimeRuntime::new()?;
-        let plugin = "movie-plugin".to_owned();
+        let plugin = "kino".to_owned();
         let cfg = PluginConfig {
             name: plugin.clone(),
             enabled: true,
             settings: BTreeMap::from([("metadata_provider".into(), "radarr".into())]),
             path: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../plugins/movie-plugin/movie_plugin.wasm"),
+                .join("../../plugins/kino/kino.wasm"),
             grants: PluginGrantsConfig {
                 http_hosts: vec![host.into()],
                 ..Default::default()
@@ -1770,11 +1770,11 @@ mod tests {
         let db = &fetcher.db;
         let runtime = WasmtimeRuntime::new()?;
         let cfg = PluginConfig {
-            name: "show-plugin".into(),
+            name: "saga".into(),
             enabled: true,
             settings: Default::default(),
             path: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../plugins/show-plugin/show_plugin.wasm"),
+                .join("../../plugins/saga/saga.wasm"),
             grants: PluginGrantsConfig {
                 proxy_url: None,
                 http_hosts: vec![host.into()],
@@ -1789,7 +1789,7 @@ mod tests {
             .await?;
         let item = db
             .insert_media_item(
-                "show-plugin",
+                "saga",
                 "show",
                 "Test Show",
                 true,
@@ -2204,7 +2204,7 @@ mod tests {
         use std::collections::BTreeMap;
 
         let wasm_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../plugins/opensubtitles/opensubtitles.wasm");
+            .join("../../plugins/babel/babel.wasm");
         if !wasm_path.exists() {
             panic!(
                 "missing staged plugin '{}' — run `just build-plugins` first",
@@ -2223,7 +2223,7 @@ mod tests {
 
         let media = db
             .insert_media_item(
-                "movie-plugin",
+                "kino",
                 "movie",
                 "Dune",
                 true,
@@ -2232,7 +2232,7 @@ mod tests {
             .await?;
         db.upsert_library_file(
             movies_dir.to_str().unwrap(),
-            "movie-plugin",
+            "kino",
             video_path.to_str().unwrap(),
             70_000,
             Some("1080p"),
@@ -2258,7 +2258,7 @@ mod tests {
         let mut secrets = BTreeMap::new();
         secrets.insert("opensubtitles".into(), SecretString::new("test-api-key"));
         let pcfg = PluginConfig {
-            name: "opensubtitles".into(),
+            name: "babel".into(),
             path: wasm_path,
             enabled: true,
             settings: BTreeMap::new(),
@@ -2275,9 +2275,9 @@ mod tests {
 
         // Sidecar plugin must appear in sidecar_providers() and NOT in list_loaded().
         assert_eq!(runtime.sidecar_providers().len(), 1);
-        assert_eq!(runtime.sidecar_providers()[0].plugin, "opensubtitles");
+        assert_eq!(runtime.sidecar_providers()[0].plugin, "babel");
         assert!(runtime.list_loaded().is_empty());
-        assert!(runtime.get_loaded("opensubtitles").is_none());
+        assert!(runtime.get_loaded("babel").is_none());
 
         let srt_bytes = b"1\n00:00:01,000 --> 00:00:03,000\nFear is the mind-killer.\n";
         let resolver = Arc::new(ScriptedResolver::new(vec![
@@ -2350,7 +2350,7 @@ mod tests {
         let rows = db.list_sidecar_fetches_for_file(file_id).await?;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].status, "downloaded");
-        assert_eq!(rows[0].plugin_name, "opensubtitles");
+        assert_eq!(rows[0].plugin_name, "babel");
         assert_eq!(rows[0].language, "en");
 
         let calls = transport.calls.lock().unwrap();

@@ -707,6 +707,7 @@ impl PluginRuntime for WasmtimeRuntime {
         let loaded = LoadedPlugin {
             name: cfg.name.clone(),
             version: manifest.plugin.version,
+            author: manifest.plugin.author,
             path: cfg.path.clone(),
             schema,
             effective_hosts: policy.allow_hosts.iter().cloned().collect(),
@@ -924,7 +925,15 @@ impl PluginRuntime for WasmtimeRuntime {
             .iter()
             .filter_map(|name| map.get(name))
             .map(|entry| PluginStatus {
+                plugin_type: if entry.sidecar.is_some() {
+                    super::PluginType::Sidecar
+                } else if entry.is_media_plugin() {
+                    super::PluginType::Media(entry.loaded.schema.media_type.clone())
+                } else {
+                    super::PluginType::Discovery
+                },
                 name: entry.loaded.name.clone(),
+                author: entry.loaded.author.clone(),
                 media_type: entry.loaded.schema.media_type.clone(),
                 display_name: entry.loaded.schema.display_name.clone(),
                 enabled: !entry.disabled_due_to_errors,

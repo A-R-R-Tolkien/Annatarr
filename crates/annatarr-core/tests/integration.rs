@@ -19,8 +19,8 @@ use annatarr_core::secrets::Redactor;
 fn show_plugin_config() -> PluginConfig {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     PluginConfig {
-        name: "show-plugin".to_owned(),
-        path: root.join("plugins/show-plugin/show_plugin.wasm"),
+        name: "saga".to_owned(),
+        path: root.join("plugins/saga/saga.wasm"),
         enabled: true,
         settings: Default::default(),
         grants: PluginGrantsConfig::default(),
@@ -34,7 +34,7 @@ async fn dry_run_records_candidate_without_grab() {
     let loaded = runtime
         .load_plugin(&show_plugin_config(), &BTreeMap::new())
         .await
-        .expect("load show-plugin.wasm");
+        .expect("load saga.wasm");
 
     assert_eq!(loaded.schema.hierarchy, ["season", "episode"]);
     let item = db
@@ -78,7 +78,7 @@ async fn dry_run_records_candidate_without_grab() {
         .iter()
         .find(|c| c.media_id == Some(item.id))
         .expect("matched candidate row for Show Name");
-    assert_eq!(matched_cand.plugin_name, "show-plugin");
+    assert_eq!(matched_cand.plugin_name, "saga");
     assert_eq!(matched_cand.action, "grab");
 
     db.upsert_library_file(
@@ -133,7 +133,7 @@ async fn live_grab_with_mock_client_and_repeat_poll_idempotency() {
     let loaded = runtime
         .load_plugin(&show_plugin_config(), &BTreeMap::new())
         .await
-        .expect("load show-plugin.wasm");
+        .expect("load saga.wasm");
 
     // Match the magnet release in tests/fixtures/rss_sample.xml ("Magnet.Show.S01E04.720p.WEB-DL").
     let item = db
@@ -263,7 +263,7 @@ async fn embedded_settings_change_wasm_policy_and_survive_restart() -> anyhow::R
     };
     let db = Database::open_in_memory().await?;
     let ctx = AppContext::with_database(cfg.clone(), db.clone()).await?;
-    let name = "show-plugin";
+    let name = "saga";
     let mut schema = ctx.runtime.describe(name).await?;
     assert_eq!(schema.ui.library.layout, "poster_grid");
     assert_eq!(schema.values["quality_cutoff"], "2160p-bluray");
@@ -373,9 +373,9 @@ async fn concurrent_matching_keeps_feed_order_and_grab_cap() -> anyhow::Result<(
     let runtime = Arc::new(WasmtimeRuntime::with_concurrency(Default::default(), 2)?);
     let show = show_plugin_config();
     let mut movie = show.clone();
-    movie.name = "movie-plugin".into();
+    movie.name = "kino".into();
     movie.path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../plugins/movie-plugin/movie_plugin.wasm");
+        .join("../../plugins/kino/kino.wasm");
     runtime.load_plugin(&show, &BTreeMap::new()).await?;
     runtime.load_plugin(&movie, &BTreeMap::new()).await?;
     db.insert_media_item(&show.name, "show", "Magnet Show", true, "{}")

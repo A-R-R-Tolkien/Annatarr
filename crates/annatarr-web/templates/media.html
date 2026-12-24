@@ -1,5 +1,4 @@
 <div class="media-tools">
-  <a href="/library/{{ pname }}">{{ library_icon|safe }}{{ library }}</a>
   {{ refresh|safe }}
   {{ monitoring|safe }}
   <button commandfor="editor" command="show-modal">{{ edit|safe }}Edit</button>
@@ -8,7 +7,7 @@
   {{ backdrop|safe }}
   {{ artwork|safe }}
   <div class="media-info"><h1>{{ title }}</h1>{{ scores|safe }}
-  <span class="badge">{{ bookmark|safe }} {{ status }}</span> {{ file_summary|safe }}
+  <div class="media-status"><span class="badge">{{ bookmark|safe }} {{ status }}</span> {{ file_summary|safe }}</div>
   </div>
   {% if tmdb %}
   <small class="tmdb-credit">This product uses the TMDB API but is not endorsed or certified by TMDB.</small>

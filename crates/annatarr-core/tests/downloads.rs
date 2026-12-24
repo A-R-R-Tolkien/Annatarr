@@ -9,7 +9,7 @@ use std::sync::Arc;
 async fn older_active_job_survives_two_hundred_newer_completed_jobs() -> anyhow::Result<()> {
     let db = Database::open_in_memory().await?;
     let media = db
-        .insert_media_item("show-plugin", "show", "Test", true, "{}")
+        .insert_media_item("saga", "show", "Test", true, "{}")
         .await?;
     for n in 0..201 {
         let id = db

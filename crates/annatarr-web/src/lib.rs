@@ -898,15 +898,15 @@ mod tests {
         let mut cfg = Config::default();
         cfg.plugins = vec![
             PluginConfig {
-                name: "show-plugin".to_owned(),
-                path: root.join("plugins/show-plugin/show_plugin.wasm"),
+                name: "saga".to_owned(),
+                path: root.join("plugins/saga/saga.wasm"),
                 enabled: true,
                 settings: Default::default(),
                 grants: PluginGrantsConfig::default(),
             },
             PluginConfig {
-                name: "movie-plugin".to_owned(),
-                path: root.join("plugins/movie-plugin/movie_plugin.wasm"),
+                name: "kino".to_owned(),
+                path: root.join("plugins/kino/kino.wasm"),
                 enabled: true,
                 settings: Default::default(),
                 grants: PluginGrantsConfig {
@@ -922,7 +922,7 @@ mod tests {
             .expect("app context with real wasm plugins");
         assert!(
             ctx.api
-                .purge_plugin("show-plugin", "show-plugin")
+                .purge_plugin("saga", "saga")
                 .await
                 .is_err()
         );
@@ -1288,7 +1288,7 @@ mod tests {
         let settings_post = |body: String| {
             Request::builder()
                 .method("POST")
-                .uri("/settings/movie-plugin")
+                .uri("/settings/kino")
                 .header(COOKIE, &cookie)
                 .header("Content-Type", "application/x-www-form-urlencoded")
                 .body(axum::body::Body::from(body))
@@ -1426,7 +1426,7 @@ mod tests {
         assert!(html.contains("&lt;script&gt;"));
         assert!(!html.contains("<script>"));
 
-        // Fetch movie-plugin and show-plugin pages and inspect rendered HTML + CSP
+        // Fetch kino and saga pages and inspect rendered HTML + CSP
         for (path, expected_heading) in [
             ("/library/movies", "Movies"),
             ("/library/tv-shows", "TV Shows"),
@@ -1499,13 +1499,13 @@ mod tests {
         };
         let old = app
             .clone()
-            .oneshot(get("/library/movie-plugin?view=data_table"))
+            .oneshot(get("/library/kino?view=data_table"))
             .await?;
         assert_eq!(old.headers()["location"], "/library/movies?view=data_table");
         let create = || {
             post(
                 "/libraries/manage",
-                "plugin=movie-plugin&name=Kids+Movies&layout=data_table",
+                "plugin=kino&name=Kids+Movies&layout=data_table",
             )
         };
         assert_eq!(
@@ -1553,7 +1553,7 @@ mod tests {
                     .header(COOKIE, &cookie)
                     .header("Content-Type", "application/x-www-form-urlencoded")
                     .body(axum::body::Body::from(format!(
-                        "path={}&plugin_name=show-plugin&scan=true",
+                        "path={}&plugin_name=saga&scan=true",
                         tmp.path().display()
                     )))
                     .expect("req"),
@@ -1564,7 +1564,7 @@ mod tests {
 
         // Valid CSRF adds library and scans existing file immediately.
         let body = format!(
-            "path={}&plugin_name=show-plugin&scan=import&_csrf={}",
+            "path={}&plugin_name=saga&scan=import&_csrf={}",
             tmp.path().display(),
             csrf
         );
@@ -1607,7 +1607,7 @@ mod tests {
         .expect("utf8");
         let canonical = std::fs::canonicalize(tmp.path()).expect("canonical");
         assert!(html.contains(&canonical.to_string_lossy().into_owned()));
-        assert!(html.contains("show-plugin"));
+        assert!(html.contains("saga"));
         assert!(html.contains("<td>1</td>"));
 
         let post = |uri: &str, body: String| {
@@ -1796,7 +1796,7 @@ mod tests {
                     .header(COOKIE, &cookie)
                     .header("Content-Type", "application/x-www-form-urlencoded")
                     .body(axum::body::Body::from(format!(
-                        "path={}&plugin_name=movie-plugin&scan=true&_csrf={}",
+                        "path={}&plugin_name=kino&scan=true&_csrf={}",
                         tmp.path().display(),
                         csrf
                     )))
@@ -2140,6 +2140,11 @@ mod tests {
         let panel = String::from_utf8(response.into_body().collect().await?.to_bytes().to_vec())?;
         assert!(panel.contains("Checked signed plugin catalog"));
         assert!(panel.contains("update available"));
+        assert_eq!(panel.matches("<th>Type</th>").count(), 1);
+        assert_eq!(panel.matches("Media (sandbox-test)").count(), 1);
+        assert!(!panel.contains("Loaded plugins"));
+        assert!(panel.contains("Reload"));
+        assert!(panel.contains("<time datetime="));
         assert!(!panel.contains("General settings"));
         assert!(checked_html.contains("update available"));
         assert!(checked_html.contains("Update &amp; hot-reload"));
@@ -2519,7 +2524,8 @@ mod tests {
 
         let checked_html = get("/settings?checked=1").await?;
         assert!(checked_html.contains("not installed"));
-        assert!(checked_html.contains("Review &amp; install"));
+        assert!(checked_html.contains(r#"command="show-modal">Install</button>"#));
+        assert!(checked_html.contains(r#"<dialog class="plugin-install-dialog""#));
         assert!(checked_html.contains("Sandbox test plugin"));
 
         // Install & enable from Web UI without config.toml entry.
@@ -2704,6 +2710,55 @@ mod tests {
         }
 
         server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn find_page_requires_auth_and_searches_library_and_online() -> anyhow::Result<()> {
+        let app = setup_web_app().await;
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/find?q=Dune")
+                    .body(axum::body::Body::empty())?,
+            )
+            .await?;
+        assert_eq!(unauth.status(), StatusCode::SEE_OTHER);
+
+        let (cookie, csrf) = login_and_get_cookie_and_csrf(&app, "/library/movies/add").await;
+        let add_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/library/movies/add")
+                    .header(COOKIE, &cookie)
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(axum::body::Body::from(format!(
+                        "_csrf={csrf}&title=Dune+Part+Two&monitored=true&prop_year=2024"
+                    )))?,
+            )
+            .await?;
+        assert_eq!(add_resp.status(), StatusCode::SEE_OTHER);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/find?q=Dune")
+                    .header(COOKIE, &cookie)
+                    .body(axum::body::Body::empty())?,
+            )
+            .await?;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let html = String::from_utf8(resp.into_body().collect().await?.to_bytes().to_vec())?;
+        assert!(html.contains("In your library"));
+        assert!(html.contains("Dune Part Two"));
+        assert!(html.contains("/library/movies/title/dune-part-two"));
+        assert!(html.contains("Online results"));
+        assert!(html.contains("438631"));
+        assert!(html.contains("841"));
+        assert!(html.contains("Preview &amp; add"));
         Ok(())
     }
 }

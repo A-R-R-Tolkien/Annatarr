@@ -111,6 +111,14 @@ fn detected() -> Option<String> {
         .ok()?;
     origin(std::str::from_utf8(&output.stdout).ok()?).map(str::to_owned)
 }
+const OFFICIAL_SOURCE_TOML: &str = include_str!("../../../config/plugin-source.toml");
+
+fn official_verifying_key() -> Option<VerifyingKey> {
+    let source: Source = toml::from_str(OFFICIAL_SOURCE_TOML).ok()?;
+    let bytes = decode_key(&source.public_key).ok()?;
+    VerifyingKey::from_bytes(&bytes).ok()
+}
+
 pub struct Registry {
     directory: Option<PathBuf>,
     repository: String,
@@ -123,7 +131,7 @@ impl Registry {
     pub fn open(config: Option<&Path>) -> Result<Self> {
         let source: Source = toml::from_str(&match config {
             Some(path) => fs::read_to_string(path)?,
-            None => include_str!("../../../config/plugin-source.toml").to_owned(),
+            None => OFFICIAL_SOURCE_TOML.to_owned(),
         })?;
         let repo = if source.detect_repository {
             detected()
@@ -199,12 +207,25 @@ impl Registry {
         }
         Ok(data)
     }
+    /// Returns `true` if this registry verifies catalogs against the built-in official key.
+    pub fn is_official(&self) -> bool {
+        official_verifying_key().is_some_and(|official| official == self.key)
+    }
+
     pub async fn catalog(&self) -> Result<Vec<Package>> {
         verify(&self.read("catalog.signed", MAX_CATALOG).await?, &self.key)
     }
 
     /// Only manage our own symlink. Leave source trees and user-owned folders intact.
     pub async fn install(&self, name: &str, root: &Path) -> Result<PathBuf> {
+        self.install_with_force(name, root, false).await
+    }
+
+    /// Same as [`install`], optionally allowing same-version/downgrade reinstalls in dev builds only.
+    pub async fn install_with_force(&self, name: &str, root: &Path, force: bool) -> Result<PathBuf> {
+        if force && !cfg!(debug_assertions) {
+            bail!("Force plugin install is only allowed in dev builds");
+        }
         let catalog = self.catalog().await?;
         let package = catalog
             .iter()
@@ -222,7 +243,12 @@ impl Registry {
                 target.parent() == Some(Path::new(".versions")),
                 "Unmanaged symlink"
             );
-            if package.status(&active.join(filename(name)))? == "current" {
+            let current = if force {
+                package.status(&active.join(filename(name))).ok() == Some("current")
+            } else {
+                package.status(&active.join(filename(name)))? == "current"
+            };
+            if current {
                 return Ok(active.join(filename(name)));
             }
         }
@@ -456,6 +482,69 @@ mod tests {
         registry.install("test", &installed).await?;
         assert!(!cache.join(&v1_hash).exists());
         assert!(cache.join(&v2_hash).exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn force_reinstall_same_version_allowed_only_in_dev_builds() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dist = tmp.path().join("dist");
+        let installed = tmp.path().join("installed");
+        let wasm_a = [b"\0asm\x0d\0\x01\0".as_slice(), b"alpha"].concat();
+        let wasm_b = [b"\0asm\x0d\0\x01\0".as_slice(), b"beta"].concat();
+        let manifest = "[plugin]\nname='test'\napi='0.2'\nversion='0.1.0'\n";
+
+        let pubkey = write_signed_test_catalog(&dist, &[("test", manifest, &wasm_a)])?;
+        let source_path = tmp.path().join("source.toml");
+        fs::write(
+            &source_path,
+            format!(
+                "repository = \"A-R-R-Tolkien/annatarr-plugins\"\nbranch = \"plugin-updates\"\npublic_key = \"{pubkey}\"\ndirectory = \"{}\"\n",
+                dist.display()
+            ),
+        )?;
+        let registry = Registry::open(Some(&source_path))?;
+
+        let path = registry.install("test", &installed).await?;
+        assert_eq!(fs::read(&path)?, wasm_a);
+
+        write_signed_test_catalog(&dist, &[("test", manifest, &wasm_b)])?;
+        let err = registry.install("test", &installed).await.unwrap_err();
+        assert!(err.to_string().contains("differs at the same version"));
+
+        if cfg!(debug_assertions) {
+            let forced_path = registry.install_with_force("test", &installed, true).await?;
+            assert_eq!(fs::read(&forced_path)?, wasm_b);
+        } else {
+            assert!(
+                registry
+                    .install_with_force("test", &installed, true)
+                    .await
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn is_official_matches_builtin_verifying_key() -> Result<()> {
+        if env::var("ANNATARR_PLUGIN_PUBLIC_KEY").is_err() {
+            let official = Registry::open(None)?;
+            assert!(official.is_official());
+        }
+
+        let tmp = tempfile::tempdir()?;
+        let source_path = tmp.path().join("custom.toml");
+        let custom_key = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]).verifying_key();
+        fs::write(
+            &source_path,
+            format!(
+                "repository = \"example/plugins\"\nbranch = \"main\"\npublic_key = \"{}\"\n",
+                hex::encode(custom_key.to_bytes())
+            ),
+        )?;
+        let custom = Registry::open(Some(&source_path))?;
+        assert!(!custom.is_official());
         Ok(())
     }
 }

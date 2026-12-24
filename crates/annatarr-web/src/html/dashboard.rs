@@ -50,6 +50,17 @@ fn link(href: &str, symbol: &str, label: &str, count: Option<i64>, active: bool)
     )
 }
 
+fn topbar_search(
+    _sess: &SessionEntry,
+    _plugins: &[LoadedPlugin],
+    _summary: Option<&LibrarySummary>,
+) -> String {
+    format!(
+        r#"<form class="topbar-search" method="get" action="/find" role="search"><label>{}<input type="search" name="q" maxlength="256" placeholder="Search media…" aria-label="Search media" required></label></form>"#,
+        icon("search")
+    )
+}
+
 pub(super) fn shell(
     sess: &SessionEntry,
     title: &str,
@@ -58,14 +69,6 @@ pub(super) fn shell(
     summary: Option<&LibrarySummary>,
 ) -> String {
     let mut nav = link("/", "home", "Dashboard", None, title == "Dashboard");
-    #[cfg(feature = "search")]
-    nav.push_str(&link(
-        "/search",
-        "search",
-        "Search",
-        None,
-        title == "Search",
-    ));
     if summary.is_some_and(|s| s.has_discovery) {
         nav.push_str(&link(
             "/discover",
@@ -200,6 +203,7 @@ pub(super) fn shell(
         nav: String,
         menu: String,
         exit: String,
+        topbar_search: String,
         body: &'a str,
     }
     Layout {
@@ -215,6 +219,7 @@ pub(super) fn shell(
         nav,
         menu: icon("menu"),
         exit: icon("exit"),
+        topbar_search: topbar_search(sess, plugins, summary),
         body,
     }
     .render()
@@ -417,6 +422,22 @@ fn poster_uses_only_tmdb_filenames() {
         assert!(poster_image(&serde_json::json!({"poster_path":path}).to_string()).is_none());
     }
     assert!(poster_image("{}").is_none());
+}
+
+#[test]
+fn topbar_search_targets_media_find() {
+    let sess = SessionEntry {
+        username: "admin".into(),
+        csrf_token: "tok&1".into(),
+        expires_at: Instant::now(),
+        #[cfg(feature = "search")]
+        searches: search::History::default(),
+        pending: Vec::new(),
+    };
+    let html = topbar_search(&sess, &[], None);
+    assert!(html.contains(r#"method="get""#));
+    assert!(html.contains(r#"action="/find""#));
+    assert!(html.contains(r#"name="q""#));
 }
 
 pub(super) fn artwork(item: &MediaItemRow) -> String {

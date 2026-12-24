@@ -40,8 +40,8 @@ download_root = "/downloads"
 # Each `.wasm` requires a sibling `plugin.toml` manifest.
 # Capability grants are intersected with the plugin's plugin.toml requests.
 [[plugins]]
-name = "show-plugin"
-path = "./plugins/show-plugin/show_plugin.wasm"
+name = "saga"
+path = "./plugins/saga/saga.wasm"
 enabled = true
 
 [plugins.grants]
@@ -49,8 +49,8 @@ http_hosts = ["api.themoviedb.org", "skyhook.sonarr.tv", "api.tvmaze.com"]
 credentials = { tmdb = { secret_env = "TMDB_API_KEY" } }
 
 [[plugins]]
-name = "movie-plugin"
-path = "./plugins/movie-plugin/movie_plugin.wasm"
+name = "kino"
+path = "./plugins/kino/kino.wasm"
 enabled = true
 
 [plugins.grants]
@@ -58,8 +58,8 @@ http_hosts = ["api.themoviedb.org", "api.radarr.video"]
 credentials = { tmdb = { secret_env = "TMDB_API_KEY" } }
 
 [[plugins]]
-name = "tmdb-discover"
-path = "./plugins/tmdb-discover/tmdb_discover.wasm"
+name = "discovery"
+path = "./plugins/discovery/discovery.wasm"
 enabled = true
 
 [plugins.grants]

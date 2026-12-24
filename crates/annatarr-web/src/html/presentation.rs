@@ -15,6 +15,16 @@ pub(super) async fn settings_page(
     render_settings_page(&state, &sess, &query, None).await
 }
 
+fn plugin_type_label(kind: &annatarr_core::plugin::PluginType) -> String {
+    use annatarr_core::plugin::PluginType;
+    match kind {
+        PluginType::Media(label) => format!("Media ({})", escape_html(label)),
+        PluginType::Discovery => "Discovery".into(),
+        PluginType::Sidecar => "Sidecar".into(),
+        PluginType::Unknown => "Unknown".into(),
+    }
+}
+
 async fn plugin_panel(
     state: &WebState,
     sess: &SessionEntry,
@@ -91,104 +101,152 @@ async fn plugin_panel(
         <button type="submit">Check for updates</button></form>"#,
         escape_html(&sess.csrf_token)
     );
+    let loaded_statuses = state.api.plugins().await.unwrap_or_default();
+    let loaded_by_name: BTreeMap<&str, &annatarr_core::plugin::PluginStatus> = loaded_statuses
+        .iter()
+        .map(|s| (s.name.as_str(), s))
+        .collect();
+    let mut catalog_names = std::collections::BTreeSet::<String>::new();
+    let mut dialogs = String::new();
+    let mut table_rows = String::new();
     match state.api.plugin_updates().await {
         Ok(snapshot) if snapshot.checked_at.is_some() => {
             if let Some(ts) = snapshot.checked_at.as_deref() {
+                let escaped_ts = escape_html(ts);
                 let _ = write!(
                     body,
-                    r#"<p><small>Last checked: {}</small></p>"#,
-                    escape_html(ts)
+                    r#"<p><small>Last checked: <time datetime="{escaped_ts}">{escaped_ts}</time></small></p>"#
                 );
             }
-            if snapshot.plugins.is_empty() {
+            if snapshot.plugins.is_empty() && loaded_statuses.is_empty() {
                 body.push_str("<p>No plugins listed in the catalog.</p>");
-            } else {
-                if snapshot.plugins.iter().any(|p| p.can_update) {
-                    let _ = write!(
-                        body,
-                        r#"<form method="post" action="/settings/plugins/update-all">
-                        <input type="hidden" name="_csrf" value="{}">
-                        <button type="submit">Update all &amp; hot-reload</button></form>"#,
-                        escape_html(&sess.csrf_token)
-                    );
-                }
-                body.push_str(
-                    r#"<table><thead><tr><th>Plugin</th><th>Installed</th><th>Available</th><th>Status</th><th>Action</th></tr></thead><tbody>"#,
+            } else if snapshot.plugins.iter().any(|p| p.can_update) {
+                let _ = write!(
+                    body,
+                    r#"<form method="post" action="/settings/plugins/update-all">
+                    <input type="hidden" name="_csrf" value="{}">
+                    <button type="submit">Update all &amp; hot-reload</button></form>"#,
+                    escape_html(&sess.csrf_token)
                 );
-                for info in &snapshot.plugins {
-                    let installed = info.installed_version.as_deref().unwrap_or("—");
-                    let mut actions = Vec::new();
-                    if info.can_install {
-                        let mut form = format!(
-                            r#"<details><summary>Review &amp; install</summary><form method="post" action="/settings/plugins/{}/install"><input type="hidden" name="_csrf" value="{}">"#,
-                            escape_html(&info.name),
-                            escape_html(&sess.csrf_token)
-                        );
-                        if !info.description.is_empty() {
-                            let _ = write!(
-                                form,
-                                "<p><small>{}</small></p>",
-                                escape_html(&info.description)
-                            );
-                        }
-                        if info.requested_hosts.is_empty() {
-                            form.push_str("<p><small>No outbound hosts requested.</small></p>");
-                        } else {
-                            form.push_str("<p><small>Approve outbound HTTPS hosts:</small></p>");
-                            for host in &info.requested_hosts {
-                                let h = escape_html(host);
-                                let _ = write!(
-                                    form,
-                                    r#"<label class="switch"><input type="checkbox" name="host" value="{h}" checked> <code>{h}</code></label>"#
-                                );
-                            }
-                        }
-                        if !info.requested_credentials.is_empty() {
-                            let creds = info
-                                .requested_credentials
-                                .iter()
-                                .map(|c| escape_html(c))
-                                .collect::<Vec<_>>()
-                                .join(", ");
-                            let _ = write!(
-                                form,
-                                "<p><small>Optional credentials: {creds} (TMDB can be saved under Metadata).</small></p>"
-                            );
-                        }
-                        form.push_str(
-                            r#"<button type="submit">Install &amp; enable</button></form></details>"#,
-                        );
-                        actions.push(form);
-                    }
-                    if info.can_update {
-                        actions.push(format!(
-                            r#"<form method="post" action="/settings/plugins/{}/update"><input type="hidden" name="_csrf" value="{}"><button type="submit">Update &amp; hot-reload</button></form>"#,
-                            escape_html(&info.name),
-                            escape_html(&sess.csrf_token)
-                        ));
-                    }
-                    if info.can_disable {
-                        actions.push(format!(
-                            r#"<form method="post" action="/settings/plugins/{}/disable"><input type="hidden" name="_csrf" value="{}"><button class="secondary" type="submit">Disable</button></form>"#,
-                            escape_html(&info.name),
-                            escape_html(&sess.csrf_token)
-                        ));
-                    }
-                    let action = if actions.is_empty() {
-                        String::from("—")
+            }
+            for (idx, info) in snapshot.plugins.iter().enumerate() {
+                catalog_names.insert(info.name.clone());
+                let loaded = loaded_by_name.get(info.name.as_str()).copied();
+                let installed = info.installed_version.as_deref().unwrap_or("—");
+                let status = if loaded.is_some_and(|s| s.disabled_due_to_errors) {
+                    if info.status == "current" {
+                        String::from("disabled (errors)")
                     } else {
-                        actions.join(" ")
-                    };
+                        format!("{} — disabled (errors)", info.status)
+                    }
+                } else {
+                    info.status.clone()
+                };
+                let official_badge = if info.official {
+                    r#" <span class="badge">Official</span>"#
+                } else {
+                    ""
+                };
+                let mut actions = Vec::new();
+                if info.can_install {
+                    let name = escape_html(&info.name);
+                    let csrf = escape_html(&sess.csrf_token);
+                    actions.push(format!(
+                        r#"<button type="button" commandfor="install-plugin-{idx}" command="show-modal">Install</button>"#
+                    ));
                     let _ = write!(
-                        body,
-                        r#"<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td><td>{action}</td></tr>"#,
-                        escape_html(&info.name),
-                        escape_html(installed),
-                        escape_html(&info.available_version),
-                        escape_html(&info.status),
+                        dialogs,
+                        r#"<dialog class="plugin-install-dialog" id="install-plugin-{idx}" aria-labelledby="install-title-{idx}"><div class="dialog-bar"><h2 id="install-title-{idx}">Install <code>{name}</code>{official_badge}</h2><button type="button" commandfor="install-plugin-{idx}" command="close" aria-label="Close">×</button></div><form method="post" action="/settings/plugins/{name}/install"><input type="hidden" name="_csrf" value="{csrf}"><div class="dialog-body">"#
+                    );
+                    if !info.author.is_empty() {
+                        let _ = write!(
+                            dialogs,
+                            "<p><small>Author: {}</small></p>",
+                            escape_html(&info.author)
+                        );
+                    }
+                    if !info.description.is_empty() {
+                        let _ = write!(
+                            dialogs,
+                            "<p><small>{}</small></p>",
+                            escape_html(&info.description)
+                        );
+                    }
+                    if info.requested_hosts.is_empty() {
+                        dialogs.push_str("<p><small>No outbound hosts requested.</small></p>");
+                    } else {
+                        dialogs.push_str("<p><small>Approve outbound HTTPS hosts:</small></p>");
+                        for host in &info.requested_hosts {
+                            let h = escape_html(host);
+                            let _ = write!(
+                                dialogs,
+                                r#"<label class="switch"><input type="checkbox" name="host" value="{h}" checked> <code>{h}</code></label>"#
+                            );
+                        }
+                    }
+                    if !info.requested_credentials.is_empty() {
+                        let creds = info
+                            .requested_credentials
+                            .iter()
+                            .map(|c| escape_html(c))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let _ = write!(
+                            dialogs,
+                            "<p><small>Optional credentials: {creds} (TMDB can be saved under Metadata).</small></p>"
+                        );
+                    }
+                    if cfg!(debug_assertions) {
+                        dialogs.push_str(
+                            r#"<label class="switch"><input type="checkbox" name="force" value="true"> Force reinstall at same version (dev only)</label>"#,
+                        );
+                    }
+                    let _ = write!(
+                        dialogs,
+                        r#"</div><div class="dialog-buttons"><button type="button" class="secondary" commandfor="install-plugin-{idx}" command="close">Cancel</button><button type="submit">Install</button></div></form></dialog>"#
                     );
                 }
-                body.push_str("</tbody></table>");
+                if info.can_update {
+                    actions.push(format!(
+                        r#"<form method="post" action="/settings/plugins/{}/update"><input type="hidden" name="_csrf" value="{}"><button type="submit">Update &amp; hot-reload</button></form>"#,
+                        escape_html(&info.name),
+                        escape_html(&sess.csrf_token)
+                    ));
+                }
+                if loaded.is_some() {
+                    actions.push(format!(
+                        r#"<form method="post" action="/settings/plugins/{}/reload"><input type="hidden" name="_csrf" value="{}"><button class="secondary" type="submit">Reload</button></form>"#,
+                        escape_html(&info.name),
+                        escape_html(&sess.csrf_token)
+                    ));
+                }
+                if info.can_disable {
+                    actions.push(format!(
+                        r#"<form method="post" action="/settings/plugins/{}/disable"><input type="hidden" name="_csrf" value="{}"><button class="secondary" type="submit">Disable</button></form>"#,
+                        escape_html(&info.name),
+                        escape_html(&sess.csrf_token)
+                    ));
+                }
+                let action = if actions.is_empty() {
+                    String::from("—")
+                } else {
+                    format!(r#"<div class="plugin-actions">{}</div>"#, actions.join(""))
+                };
+                let author = if info.author.is_empty() {
+                    "—"
+                } else {
+                    info.author.as_str()
+                };
+                let _ = write!(
+                    table_rows,
+                    r#"<tr><td><code>{}</code>{official_badge}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{action}</td></tr>"#,
+                    escape_html(&info.name),
+                    escape_html(author),
+                    plugin_type_label(&info.plugin_type),
+                    escape_html(installed),
+                    escape_html(&info.available_version),
+                    escape_html(&status),
+                );
             }
         }
         Ok(_) => {
@@ -198,30 +256,39 @@ async fn plugin_panel(
             body.push_str("<p>Could not load cached plugin update status.</p>");
         }
     }
-    match state.api.plugins().await {
-        Ok(statuses) if !statuses.is_empty() => {
-            body.push_str(
-                r#"<h3>Loaded plugins</h3><table><thead><tr><th>Plugin</th><th>Health</th><th>Action</th></tr></thead><tbody>"#,
-            );
-            for status in &statuses {
-                let health = if status.disabled_due_to_errors {
-                    "disabled (errors)"
-                } else if status.enabled {
-                    "healthy"
-                } else {
-                    "disabled"
-                };
-                let _ = write!(
-                    body,
-                    r#"<tr><td><code>{}</code></td><td>{health}</td><td><form method="post" action="/settings/plugins/{}/reload"><input type="hidden" name="_csrf" value="{}"><button class="secondary" type="submit">Reload</button></form></td></tr>"#,
-                    escape_html(&status.name),
-                    escape_html(&status.name),
-                    escape_html(&sess.csrf_token),
-                );
-            }
-            body.push_str("</tbody></table>");
+    for status in &loaded_statuses {
+        if catalog_names.contains(status.name.as_str()) {
+            continue;
         }
-        _ => {}
+        let state_label = if status.disabled_due_to_errors {
+            "disabled (errors)"
+        } else if status.enabled {
+            "loaded"
+        } else {
+            "disabled"
+        };
+        let author = if status.author.is_empty() {
+            "—"
+        } else {
+            status.author.as_str()
+        };
+        let _ = write!(
+            table_rows,
+            r#"<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td>—</td><td>—</td><td>{state_label}</td><td><div class="plugin-actions"><form method="post" action="/settings/plugins/{}/reload"><input type="hidden" name="_csrf" value="{}"><button class="secondary" type="submit">Reload</button></form></div></td></tr>"#,
+            escape_html(&status.name),
+            escape_html(author),
+            plugin_type_label(&status.plugin_type),
+            escape_html(&status.name),
+            escape_html(&sess.csrf_token),
+        );
+    }
+    if !table_rows.is_empty() {
+        body.push_str(
+            r#"<table><thead><tr><th>Plugin</th><th>Author</th><th>Type</th><th>Installed</th><th>Available</th><th>Status</th><th>Action</th></tr></thead><tbody>"#,
+        );
+        body.push_str(&table_rows);
+        body.push_str("</tbody></table>");
+        body.push_str(&dialogs);
     }
     body.push_str("</section>");
     body
@@ -312,7 +379,7 @@ pub(super) async fn render_settings_page(
     }
     body.push_str(&plugin_panel(state, sess, query).await);
     body.push_str(
-        r#"<script defer src="/static/plugin-updates.js" integrity="sha256-aIlWCOf8wYkCye96F/TdxoMRIGcdxH5ca0YHZ9I7ODU="></script>"#,
+        r#"<script defer src="/static/plugin-updates.js" integrity="sha256-TSAooablPbRR7+993CEyfiWxElx7t6XdEtJLsuQjHJM="></script>"#,
     );
     body.push_str(
         "<h2>Plugin settings</h2><p>Changes apply to future plugin calls across this installation. An item's own quality cutoff takes priority.</p>",
@@ -571,11 +638,15 @@ pub(super) async fn install_plugin_action(
         .filter(|(k, _)| k == "host")
         .map(|(_, v)| v.clone())
         .collect();
+    let force = cfg!(debug_assertions) && form_value(&fields, "force").is_some();
     match state
         .api
         .install_plugin(
             &plugin,
-            &annatarr_core::api::service::InstallPluginRequest { approved_hosts },
+            &annatarr_core::api::service::InstallPluginRequest {
+                approved_hosts,
+                force,
+            },
         )
         .await
     {
@@ -722,6 +793,77 @@ pub(super) fn fields<'a>(schema: &'a MediaSchema, keys: &[String]) -> Vec<&'a Fi
         .collect()
 }
 
+fn genre_values(val: Option<&serde_json::Value>) -> Vec<String> {
+    match val {
+        Some(serde_json::Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        Some(serde_json::Value::String(s)) => s
+            .split([',', '·'])
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn initials(name: &str) -> String {
+    let mut parts = name.split_whitespace();
+    let Some(first) = parts.next() else {
+        return String::new();
+    };
+    let mut out = String::new();
+    if let Some(ch) = first.chars().next() {
+        out.extend(ch.to_uppercase());
+    }
+    if let Some(last) = parts.last()
+        && let Some(ch) = last.chars().next()
+    {
+        out.extend(ch.to_uppercase());
+    }
+    out
+}
+
+const MOVIE_OVERVIEW_FIELDS: &[&str] = &[
+    "release_date",
+    "runtime",
+    "quality_cutoff",
+    "overview",
+    "genres",
+];
+
+fn push_metadata_field(entries: &mut String, field: &FieldDef, props: &serde_json::Value) {
+    if field.name == "genres" {
+        let genres = genre_values(props.get(&field.name));
+        if !genres.is_empty() {
+            let pills: String = genres
+                .iter()
+                .map(|g| format!(r#"<span class="genre-pill">{}</span>"#, escape_html(g)))
+                .collect();
+            let _ = write!(
+                entries,
+                r#"<dt>{}</dt><dd class="genre-pills">{pills}</dd>"#,
+                escape_html(&field.label)
+            );
+        }
+        return;
+    }
+    let text = format_prop_for_display(props.get(&field.name));
+    if !text.is_empty() {
+        let _ = write!(
+            entries,
+            "<dt>{}</dt><dd>{}</dd>",
+            escape_html(&field.label),
+            escape_html(&text)
+        );
+    }
+}
+
 pub(super) fn metadata(schema: &MediaSchema, props: &serde_json::Value) -> String {
     let mut output = String::new();
     for panel in schema
@@ -731,15 +873,19 @@ pub(super) fn metadata(schema: &MediaSchema, props: &serde_json::Value) -> Strin
         .filter(|s| s.component == "metadata_panel")
     {
         let mut entries = String::new();
+        let mut seen = std::collections::HashSet::new();
         for field in fields(schema, &panel.fields) {
-            let text = format_prop_for_display(props.get(&field.name));
-            if !text.is_empty() {
-                let _ = write!(
-                    entries,
-                    "<dt>{}</dt><dd>{}</dd>",
-                    escape_html(&field.label),
-                    escape_html(&text)
-                );
+            seen.insert(field.name.as_str());
+            push_metadata_field(&mut entries, field, props);
+        }
+        if schema.media_type == "movie" {
+            for &key in MOVIE_OVERVIEW_FIELDS {
+                if seen.contains(key) {
+                    continue;
+                }
+                if let Some(field) = schema.fields.iter().find(|f| f.name == key) {
+                    push_metadata_field(&mut entries, field, props);
+                }
             }
         }
         if !entries.is_empty() {
@@ -809,6 +955,28 @@ pub(super) fn grid(
     html
 }
 
+fn validate_youtube_id(raw: &str) -> Option<&str> {
+    let id = raw.trim();
+    (id.len() == 11
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+    .then_some(id)
+}
+
+pub(super) fn trailer(props: &serde_json::Value, title: &str) -> String {
+    let raw = props["youtube_trailer_id"]
+        .as_str()
+        .or_else(|| props["trailer_id"].as_str());
+    let Some(id) = raw.and_then(validate_youtube_id) else {
+        return String::new();
+    };
+    format!(
+        r#"<section class="card trailer"><h2>Trailer</h2><div class="trailer-frame"><iframe src="https://www.youtube-nocookie.com/embed/{id}" title="{} trailer" loading="lazy" referrerpolicy="strict-origin-when-cross-origin" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowfullscreen></iframe></div></section>"#,
+        escape_html(title)
+    )
+}
+
 pub(super) fn backdrop(props: &serde_json::Value) -> String {
     let Some(path) = props["backdrop_path"].as_str() else {
         return String::new();
@@ -873,6 +1041,56 @@ fn review_content_and_backdrop_are_validated() {
     assert!(text.contains("&lt;script&gt;"));
 }
 
+fn parse_credits(props: &serde_json::Value) -> (Vec<(String, String, Option<String>, String)>, Vec<(String, String, Option<String>, String)>) {
+    let mut cast = Vec::new();
+    let mut crew = Vec::new();
+    for entry in props["tmdb_credits"].as_array().into_iter().flatten() {
+        type Credit = (String, String, Option<String>, Option<String>);
+        let Some((kind, name, role, photo)) = entry
+            .as_str()
+            .and_then(|s| serde_json::from_str::<Credit>(s).ok())
+        else {
+            continue;
+        };
+        let initial = initials(&name);
+        let role = role.unwrap_or_default();
+        let photo = photo.and_then(|path| {
+            path.strip_prefix('/')
+                .filter(|file| posters::validate_filename(file).is_some())
+                .map(str::to_owned)
+        });
+        match kind.as_str() {
+            "cast" => cast.push((name, role, photo, initial)),
+            "crew" => crew.push((name, role, photo, initial)),
+            _ => {}
+        }
+    }
+    (cast, crew)
+}
+
+pub(super) fn overview_credits(props: &serde_json::Value) -> String {
+    let (cast, crew) = parse_credits(props);
+    if cast.is_empty() && crew.is_empty() {
+        return String::new();
+    }
+    let cast_take = cast.len().min(4).max(6usize.saturating_sub(crew.len())).min(cast.len());
+    let crew_take = 6usize.saturating_sub(cast_take).min(crew.len());
+    let mut cards = String::new();
+    for (name, role, photo, initial) in cast.into_iter().take(cast_take).chain(crew.into_iter().take(crew_take)) {
+        let art = match photo {
+            Some(file) => format!(r#"<img src="/posters/{file}" loading="lazy" alt="">"#),
+            None => format!(r#"<span aria-hidden="true">{}</span>"#, escape_html(&initial)),
+        };
+        let _ = write!(
+            cards,
+            "<article>{art}<strong>{}</strong><small>{}</small></article>",
+            escape_html(&name),
+            escape_html(&role)
+        );
+    }
+    format!(r#"<section class="overview-credits"><h2>Cast &amp; crew</h2><div class="overview-people">{cards}</div></section>"#)
+}
+
 pub(super) fn credits(props: &serde_json::Value) -> String {
     struct Person {
         name: String,
@@ -889,34 +1107,27 @@ pub(super) fn credits(props: &serde_json::Value) -> String {
     struct Credits {
         groups: [Group; 2],
     }
-    let mut groups = ["Cast", "Crew"].map(|label| Group {
-        label,
-        people: Vec::new(),
-    });
-    for entry in props["tmdb_credits"].as_array().into_iter().flatten() {
-        type Credit = (String, String, Option<String>, Option<String>);
-        let Some((kind, name, role, photo)) = entry
-            .as_str()
-            .and_then(|s| serde_json::from_str::<Credit>(s).ok())
-        else {
-            continue;
-        };
-        let group = match kind.as_str() {
-            "cast" => &mut groups[0],
-            "crew" => &mut groups[1],
-            _ => continue,
-        };
-        group.people.push(Person {
-            initial: name.chars().take(1).collect(),
-            name,
-            role: role.unwrap_or_default(),
-            photo: photo.and_then(|path| {
-                path.strip_prefix('/')
-                    .filter(|file| posters::validate_filename(file).is_some())
-                    .map(str::to_owned)
-            }),
-        });
-    }
+    let (cast, crew) = parse_credits(props);
+    let to_people = |rows: Vec<(String, String, Option<String>, String)>| {
+        rows.into_iter()
+            .map(|(name, role, photo, initial)| Person {
+                name,
+                role,
+                photo,
+                initial,
+            })
+            .collect()
+    };
+    let groups = [
+        Group {
+            label: "Cast",
+            people: to_people(cast),
+        },
+        Group {
+            label: "Crew",
+            people: to_people(crew),
+        },
+    ];
     if groups.iter().all(|g| g.people.is_empty()) {
         return String::new();
     }
@@ -926,10 +1137,113 @@ pub(super) fn credits(props: &serde_json::Value) -> String {
 #[test]
 fn credits_escape_names_and_validate_images() {
     let html = credits(
-        &serde_json::json!({"tmdb_credits":[r#"["cast","A & B","Hero","/actor.jpg"]"#,r#"["crew","Director","Film","/../bad.jpg"]"#]}),
+        &serde_json::json!({"tmdb_credits":[r#"["cast","A & B","Hero","/actor.jpg"]"#,r#"["cast","Maya Lin","Clara",null]"#,r#"["cast","Cher","Self",null]"#,r#"["crew","Director","Film","/../bad.jpg"]"#]}),
     );
     assert!(html.contains("A &#38; B") && html.contains("/posters/actor.jpg"));
+    assert!(html.contains(">ML</span>"));
+    assert!(html.contains(">C</span>"));
     assert!(html.contains("Crew") && !html.contains("bad.jpg"));
     assert!(html.contains("data-island=\"carousel\""));
     assert!(credits(&serde_json::json!({})).is_empty());
+}
+
+#[test]
+fn metadata_renders_genre_pills() {
+    let schema = MediaSchema {
+        media_type: "movie".into(),
+        display_name: "Movies".into(),
+        fields: vec![
+            FieldDef {
+                name: "genres".into(),
+                label: "Genres".into(),
+                kind: "strings".into(),
+                required: false,
+                searchable: false,
+                group: None,
+                widget: None,
+            },
+            FieldDef {
+                name: "release_date".into(),
+                label: "Release Date".into(),
+                kind: "date".into(),
+                required: false,
+                searchable: false,
+                group: None,
+                widget: None,
+            },
+        ],
+        hierarchy: Vec::new(),
+        ui: annatarr_core::plugin::presentation::Ui {
+            icon: "film".into(),
+            library: Default::default(),
+            sections: vec![annatarr_core::plugin::presentation::Section {
+                component: "metadata_panel".into(),
+                fields: vec!["genres".into()],
+                entity: None,
+            }],
+        },
+        settings: Vec::new(),
+        values: Default::default(),
+        qualities: Vec::new(),
+    };
+    let arr_html = metadata(
+        &schema,
+        &serde_json::json!({"genres": ["Drama", "Mystery"], "release_date": "2025-10-17"}),
+    );
+    assert!(arr_html.contains(r#"<dd class="genre-pills">"#));
+    assert!(arr_html.contains(r#"<span class="genre-pill">Drama</span>"#));
+    assert!(arr_html.contains(r#"<span class="genre-pill">Mystery</span>"#));
+    assert!(arr_html.contains("<dt>Release Date</dt><dd>2025-10-17</dd>"));
+    let str_html = metadata(&schema, &serde_json::json!({"genres": "Drama · Thriller"}));
+    assert!(str_html.contains(r#"<span class="genre-pill">Thriller</span>"#));
+}
+
+#[test]
+fn overview_credits_caps_at_six_and_escapes() {
+    let html = overview_credits(&serde_json::json!({
+        "tmdb_credits": [
+            r#"["cast","Maya Lin","Clara",null]"#,
+            r#"["cast","Daniel Okafor","Thomas",null]"#,
+            r#"["cast","Sofia Lind","Helena",null]"#,
+            r#"["cast","Rafael Torres","Mateo",null]"#,
+            r#"["cast","Extra Actor","Extra",null]"#,
+            r#"["crew","Elena & Novak","Director","/dir.jpg"]"#,
+            r#"["crew","Kenji Sato","Cinematography","/../bad.jpg"]"#,
+            r#"["crew","Third Crew","Sound",null]"#
+        ]
+    }));
+    assert!(html.contains(r#"<section class="overview-credits"><h2>Cast &amp; crew</h2>"#));
+    assert_eq!(html.matches("<article>").count(), 6);
+    assert!(html.contains(">ML</span>"));
+    assert!(html.contains("Elena &amp; Novak"));
+    assert!(html.contains("/posters/dir.jpg"));
+    assert!(!html.contains("Extra Actor"));
+    assert!(!html.contains("bad.jpg"));
+    assert!(!html.contains("Third Crew"));
+    assert!(overview_credits(&serde_json::json!({})).is_empty());
+}
+
+#[test]
+fn trailer_validates_youtube_id_and_escapes_title() {
+    let valid = trailer(
+        &serde_json::json!({"youtube_trailer_id": "dQw4w9WgXcQ"}),
+        "A & <B>",
+    );
+    assert!(valid.contains(r#"src="https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ""#));
+    assert!(valid.contains(r#"title="A &amp; &lt;B&gt; trailer""#));
+
+    let fallback = trailer(&serde_json::json!({"trailer_id": " _aBc-123456 "}), "Film");
+    assert!(fallback.contains(r#"embed/_aBc-123456""#));
+
+    for bad in [
+        "",
+        "short",
+        "too-long-video-id",
+        "../bad12345",
+        "javascript:alert(1)",
+        "dQw4w9WgXc!",
+    ] {
+        assert!(trailer(&serde_json::json!({"youtube_trailer_id": bad}), "Film").is_empty());
+    }
+    assert!(trailer(&serde_json::json!({}), "Film").is_empty());
 }

@@ -334,6 +334,9 @@ pub struct ManifestPluginInfo {
     /// Short description.
     #[serde(default)]
     pub description: String,
+    /// Optional plugin author.
+    #[serde(default)]
+    pub author: String,
 }
 
 /// `[capabilities]` section of `plugin.toml`.
@@ -445,6 +448,9 @@ pub struct LoadedPlugin {
     pub name: String,
     /// Plugin version from manifest.
     pub version: String,
+    /// Optional plugin author from manifest.
+    #[serde(default)]
+    pub author: String,
     /// Path to `.wasm` binary.
     pub path: PathBuf,
     /// Validated schema returned by `describe()`.
@@ -459,11 +465,32 @@ pub struct LoadedPlugin {
     pub max_rounds: usize,
 }
 
+/// Role declared by a plugin, including the schema label for media plugins.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginType {
+    /// Library media type.
+    Media(String),
+    /// Discovery feed provider.
+    Discovery,
+    /// Sidecar file provider.
+    Sidecar,
+    /// Missing or unreadable manifest.
+    #[default]
+    Unknown,
+}
+
 /// Live health status of a registered plugin.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PluginStatus {
+    /// Role of the loaded plugin.
+    #[serde(default)]
+    pub plugin_type: PluginType,
     /// Plugin name.
     pub name: String,
+    /// Optional plugin author from manifest.
+    #[serde(default)]
+    pub author: String,
     /// Media type label from schema.
     pub media_type: String,
     /// Display name from schema.
@@ -1218,4 +1245,33 @@ fn check_str_cap(label: &str, value: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plugin_manifest_parses_optional_author() {
+        let with_author: PluginManifest = toml::from_str(
+            r#"[plugin]
+name = "kino"
+version = "0.1.0"
+api = "0.2"
+author = "A. R. R. Tolkien"
+"#,
+        )
+        .unwrap();
+        assert_eq!(with_author.plugin.author, "A. R. R. Tolkien");
+
+        let without_author: PluginManifest = toml::from_str(
+            r#"[plugin]
+name = "kino"
+version = "0.1.0"
+api = "0.2"
+"#,
+        )
+        .unwrap();
+        assert_eq!(without_author.plugin.author, "");
+    }
 }

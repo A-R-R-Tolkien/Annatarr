@@ -33,11 +33,15 @@ use crate::plugin::{
     LoadedPlugin, PluginManifest, PluginRuntime, PluginStatus, VerdictAction,
     validate_item_properties_json,
 };
+use crate::plugin::PluginType;
 use crate::secrets::SecretString;
 
 /// Per-plugin update status returned by plugin update endpoints.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PluginUpdateInfo {
+    /// Role advertised by the signed catalog.
+    #[serde(default)]
+    pub plugin_type: PluginType,
     /// Plugin name from the signed catalog.
     pub name: String,
     /// Whether this plugin appears in `config.toml`.
@@ -70,6 +74,12 @@ pub struct PluginUpdateInfo {
     /// Short description from the plugin's `plugin.toml`.
     #[serde(default)]
     pub description: String,
+    /// Optional author from the plugin's `plugin.toml`.
+    #[serde(default)]
+    pub author: String,
+    /// Whether this plugin comes from the official signed catalog key.
+    #[serde(default)]
+    pub official: bool,
 }
 
 /// Request payload for `POST /api/v1/plugins/{name}/install`.
@@ -78,6 +88,9 @@ pub struct InstallPluginRequest {
     /// Operator-approved subset of the manifest's requested outbound HTTP hostnames.
     #[serde(default)]
     pub approved_hosts: Vec<String>,
+    /// Allow reinstalling a plugin that differs at the same version (dev builds only).
+    #[serde(default)]
+    pub force: bool,
 }
 
 /// Cached or freshly checked signed plugin update snapshot.
@@ -1314,9 +1327,11 @@ impl ApiService {
         Ok(None)
     }
 
-    fn manifest_capabilities(manifest_toml: &str) -> (String, Vec<String>, Vec<String>) {
+    fn manifest_capabilities(
+        manifest_toml: &str,
+    ) -> (String, String, Vec<String>, Vec<String>, PluginType) {
         let Ok(manifest) = toml::from_str::<PluginManifest>(manifest_toml) else {
-            return (String::new(), Vec::new(), Vec::new());
+            return Default::default();
         };
         let mut hosts = std::collections::BTreeSet::new();
         if let Some(enrich) = &manifest.capabilities.enrich {
@@ -1334,22 +1349,34 @@ impl ApiService {
                 hosts.insert(h.clone());
             }
         }
+        let plugin_type = if manifest.capabilities.discover.is_some() {
+            PluginType::Discovery
+        } else if manifest.capabilities.sidecar.is_some() {
+            PluginType::Sidecar
+        } else if !manifest.plugin.media_type.is_empty() {
+            PluginType::Media(manifest.plugin.media_type)
+        } else {
+            PluginType::Unknown
+        };
         let creds = manifest.credentials.keys().cloned().collect();
         (
+            manifest.plugin.author,
             manifest.plugin.description,
             hosts.into_iter().collect(),
             creds,
+            plugin_type,
         )
     }
 
     /// Checks the signed plugin catalog against configured/managed/loaded plugins and caches the result.
     pub async fn check_plugin_updates(&self) -> Result<PluginUpdatesSnapshot> {
         let registry = annatarr_registry::Registry::open(self.plugin_source_path().as_deref())?;
+        let official = registry.is_official();
         let catalog = registry.catalog().await?;
         let managed_rows = self.db.list_managed_plugins().await?;
         let mut plugins = Vec::with_capacity(catalog.len());
         for pkg in catalog {
-            let (description, requested_hosts, requested_credentials) =
+            let (author, description, requested_hosts, requested_credentials, plugin_type) =
                 Self::manifest_capabilities(pkg.manifest());
             let cfg_entry = self.config.plugins.iter().find(|p| p.name == pkg.name);
             let managed_entry = managed_rows.iter().find(|m| m.name == pkg.name);
@@ -1418,6 +1445,7 @@ impl ApiService {
             let can_update =
                 configured && enabled && matches!(status.as_str(), "update available" | "missing");
             plugins.push(PluginUpdateInfo {
+                plugin_type,
                 name: pkg.name,
                 configured,
                 enabled,
@@ -1431,6 +1459,8 @@ impl ApiService {
                 requested_hosts,
                 requested_credentials,
                 description,
+                author,
+                official,
             });
         }
         let snapshot = PluginUpdatesSnapshot {
@@ -1484,6 +1514,9 @@ impl ApiService {
         req: InstallPluginRequest,
     ) -> Result<PluginUpdateResult> {
         let _guard = self.plugin_update_lock.lock().await;
+        if req.force && !cfg!(debug_assertions) {
+            bail!("force plugin reinstall is only allowed in dev builds");
+        }
         if self.config.plugins.iter().any(|p| p.name == name) {
             bail!("plugin '{name}' is configured in config.toml; manage it there");
         }
@@ -1493,7 +1526,7 @@ impl ApiService {
             .iter()
             .find(|p| p.name == name)
             .with_context(|| format!("plugin '{name}' not found in signed catalog"))?;
-        let (_, requested_hosts, _) = Self::manifest_capabilities(pkg.manifest());
+        let (_, _, requested_hosts, _, _) = Self::manifest_capabilities(pkg.manifest());
         let allowed_set: std::collections::BTreeSet<&str> =
             requested_hosts.iter().map(String::as_str).collect();
         let mut approved_hosts = Vec::new();
@@ -1519,7 +1552,9 @@ impl ApiService {
                 managed_root.display()
             )
         })?;
-        let installed_path = registry.install(name, &managed_root).await?;
+        let installed_path = registry
+            .install_with_force(name, &managed_root, req.force)
+            .await?;
         self.db
             .upsert_managed_plugin(
                 name,

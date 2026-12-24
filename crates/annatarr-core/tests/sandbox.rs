@@ -149,9 +149,9 @@ async fn discovery_is_independent_and_replays_tmdb() -> anyhow::Result<()> {
     use annatarr_core::plugin::{HttpResponse, discovery::DiscoveryStep};
     let runtime = WasmtimeRuntime::new()?;
     let mut cfg = sandbox_config();
-    cfg.name = "tmdb-discover".into();
+    cfg.name = "discovery".into();
     cfg.path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../plugins/tmdb-discover/tmdb_discover.wasm");
+        .join("../../plugins/discovery/discovery.wasm");
     cfg.grants.http_hosts.push("api.themoviedb.org".into());
     runtime.load_plugin(&cfg, &BTreeMap::new()).await?;
     assert!(runtime.list_loaded().is_empty());
@@ -168,9 +168,9 @@ async fn discovery_is_independent_and_replays_tmdb() -> anyhow::Result<()> {
         .await?;
     assert!(runtime.discovery_sources().is_empty());
     let mut movie = sandbox_config();
-    movie.name = "movie-plugin".into();
+    movie.name = "kino".into();
     movie.path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../plugins/movie-plugin/movie_plugin.wasm");
+        .join("../../plugins/kino/kino.wasm");
     runtime.load_plugin(&movie, &BTreeMap::new()).await?;
     assert_eq!(runtime.discovery_sources().len(), 4);
     assert_eq!(runtime.discovery_policy(&cfg.name).unwrap().max_rounds, 2);
