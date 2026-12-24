@@ -1,0 +1,8 @@
+<dialog class="file-detail" id="file-{{ file_id }}" aria-labelledby="file-title-{{ file_id }}">
+  <div class="dialog-bar"><h2 id="file-title-{{ file_id }}">{{ title }} · {{ location }}</h2>
+  <button commandfor="file-{{ file_id }}" command="close" aria-label="Close">×</button></div>
+  <dl class="metadata"><dt>Path</dt><dd><code>{{ path }}</code></dd>
+  <dt>Size</dt><dd>{{ size }}</dd><dt>Quality</dt><dd>{{ quality }}</dd>
+  <dt>Status</dt><dd>{{ kind }}</dd></dl>
+  <div class="dialog-buttons"><button commandfor="file-{{ file_id }}" command="close">Close</button></div>
+</dialog>

@@ -1,0 +1,22 @@
+<section class="card"><h1>Match movie</h1>
+{% if let Some(title) = updating_title %}<p>Updating <strong>{{ title }}</strong></p>{% endif %}
+{% for f in files %}<p class="match-path"><code>{{ f.0 }}</code> · {{ f.1 }}</p>{% endfor %}
+{{ search_form|safe }}
+{% match mode %}
+{% when MatchMode::Preview(preview) %}
+<h2>{{ preview.label }}</h2>
+{% if let Some(image) = preview.poster_html %}<span class="art preview-poster">{{ image|safe }}</span>{% endif %}
+{% if let Some(target) = preview.existing_title %}<p>Existing library entry · {{ target }}</p>{% endif %}
+{% if let Some(overview) = preview.overview %}<p>{{ overview }}</p>{% endif %}
+{% if let Some(minutes) = preview.runtime_only_minutes %}<p>Movie runtime · {{ minutes }} min</p>{% endif %}
+{% for comp in preview.comparisons %}{{ comp|safe }}{% endfor %}
+<form method="post" action="/movies/match"><input type="hidden" name="_csrf" value="{{ csrf }}"><p>{{ preview.action_label }}</p><button name="confirm" value="{{ preview.token }}">Confirm match</button></form>
+{% when MatchMode::Search { error, options, query } %}
+{% if let Some(msg) = error %}<p>Provider search unavailable. {{ msg }}</p>{% endif %}
+{% if options.is_empty() %}
+<p>No matches. Try a shorter title without the year.</p>
+{% else %}
+<form class="movie-search" method="post" action="/movies/match"><input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="plugin" value="{{ plugin }}">{% if let Some(id) = file %}<input type="hidden" name="file" value="{{ id }}">{% endif %}{% if let Some(id) = media %}<input type="hidden" name="media" value="{{ id }}">{% endif %}<input type="hidden" name="query" value="{{ query }}"><select name="choice" aria-label="Movie matches" required><option value="">Choose a movie…</option>{% for opt in options %}<option value="{{ opt.value }}">{{ opt.label }}</option>{% endfor %}</select><button>Preview match</button></form>
+{% endif %}
+{% endmatch %}
+<p><a href="{{ cancel_href }}">Cancel</a></p></section>

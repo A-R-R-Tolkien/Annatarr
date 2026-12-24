@@ -21,53 +21,65 @@ fn available(plugin: &LoadedPlugin, value: &str) -> bool {
             .any(|s| s.name == "metadata_provider" && s.options.iter().any(|v| v == value))
 }
 
-fn selector(plugin: &LoadedPlugin, csrf: &str) -> String {
-    let Some(pref) = plugin
+struct ProviderOption<'a> {
+    value: &'a str,
+    label: &'static str,
+    selected: bool,
+    available: bool,
+}
+
+struct ProviderForm<'a> {
+    plugin_name: &'a str,
+    display_name: &'a str,
+    enrich_enabled: bool,
+    options: Vec<ProviderOption<'a>>,
+}
+
+#[derive(Template)]
+#[template(path = "metadata.html")]
+struct MetadataPageTemplate<'a> {
+    message: &'a str,
+    csrf: &'a str,
+    providers: Vec<ProviderForm<'a>>,
+    state_label: &'static str,
+    consumers: String,
+    external: String,
+    saved: bool,
+}
+
+fn provider_form<'a>(plugin: &'a LoadedPlugin) -> Option<ProviderForm<'a>> {
+    let pref = plugin
         .schema
         .settings
         .iter()
-        .find(|s| s.name == "metadata_provider")
-    else {
-        return String::new();
-    };
+        .find(|s| s.name == "metadata_provider")?;
     let current = plugin
         .schema
         .values
         .get(&pref.name)
         .unwrap_or(&pref.initial);
-    let mut options = String::new();
-    for value in &pref.options {
-        let Some((label, _)) = provider(value) else {
-            continue;
-        };
-        let selected = if current == value { " selected" } else { "" };
-        let (disabled, note) = if available(plugin, value) {
-            ("", "")
-        } else {
-            (" disabled", " (not configured)")
-        };
-        let _ = write!(
-            options,
-            r#"<option value="{}"{selected}{disabled}>{label}{note}</option>"#,
-            escape_html(value)
-        );
-    }
+    let options: Vec<ProviderOption<'a>> = pref
+        .options
+        .iter()
+        .filter_map(|value| {
+            let (label, _) = provider(value)?;
+            Some(ProviderOption {
+                value: value.as_str(),
+                label,
+                selected: current == value,
+                available: available(plugin, value),
+            })
+        })
+        .collect();
     if options.is_empty() {
-        return String::new();
+        return None;
     }
-    format!(
-        r#"<form method="post" action="/metadata" class="provider-choice">
-    <input type="hidden" name="_csrf" value="{csrf}"><input type="hidden" name="plugin" value="{}">
-    <label>{}<select name="provider" required>{options}</select></label>
-    <button name="action" value="provider"{}>Save provider</button></form>"#,
-        escape_html(&plugin.name),
-        escape_html(&plugin.schema.display_name),
-        if plugin.enrich_enabled {
-            ""
-        } else {
-            " disabled"
-        }
-    )
+    Some(ProviderForm {
+        plugin_name: &plugin.name,
+        display_name: &plugin.schema.display_name,
+        enrich_enabled: plugin.enrich_enabled,
+        options,
+    })
 }
 
 pub(super) async fn page(
@@ -103,62 +115,21 @@ pub(super) async fn page(
     } else {
         "Not configured"
     };
-    let csrf = escape_html(&sess.csrf_token);
     let Ok(plugins) = state.api.schemas().await else {
         return action_failed();
     };
-    let mut body = String::from(
-        "<h1>Metadata</h1><p>Choose a source for each library. Changes apply on the next metadata refresh.</p>",
-    );
-    if !message.is_empty() {
-        let _ = write!(
-            body,
-            r#"<p class="provider-message" role="status">{message}</p>"#
-        );
+    let providers = plugins.iter().filter_map(provider_form).collect();
+    let body = MetadataPageTemplate {
+        message,
+        csrf: &sess.csrf_token,
+        providers,
+        state_label,
+        consumers: status.consumers.join(", "),
+        external: status.external.join(", "),
+        saved: status.saved,
     }
-    body.push_str(r#"<section id="providers" class="card provider"><h2>Metadata providers</h2>"#);
-    for plugin in &plugins {
-        body.push_str(&selector(plugin, &csrf));
-    }
-    body.push_str(r#"<p>TVMaze and the hosted Skyhook services use no API key. Skyhook is operated by Sonarr and Radarr. Check their usage terms before enabling it.</p>
-    <small>Custom proxies require an HTTPS <code>proxy_url</code> in the plugin grants.</small></section>"#);
-    let _ = write!(
-        body,
-        r#"<section class="card provider"><div class="section-head"><h2>TMDB Direct</h2><span class="badge">{state_label}</span></div>"#
-    );
-    if status.consumers.is_empty() {
-        body.push_str("<p>No plugins have a TMDB credential grant. The offline demo disables all network providers.</p>");
-    } else {
-        let _ = write!(
-            body,
-            r#"<p>Available to <strong>{}</strong>. Only TMDB Direct uses this credential.</p>"#,
-            escape_html(&status.consumers.join(", "))
-        );
-        if !status.external.is_empty() {
-            let _ = write!(
-                body,
-                "<p>A saved credential overrides external settings for {} until removed.</p>",
-                escape_html(&status.external.join(", "))
-            );
-        }
-        let _ = write!(
-            body,
-            r#"<form method="post" action="/metadata">
-        <input type="hidden" name="_csrf" value="{csrf}">
-        <label class="field-row">TMDB API key or API Read Access Token
-        <input type="password" name="credential" autocomplete="new-password" maxlength="4096" required placeholder="Paste a key or token">
-        <small>Stored in an owner-only file on the daemon host. <a href="https://www.themoviedb.org/settings/api" rel="noreferrer" target="_blank">Get a credential from TMDB ↗</a></small></label>
-        <button name="action" value="save">Test &amp; save</button></form>"#
-        );
-    }
-    if status.saved {
-        let _ = write!(
-            body,
-            r#"<form method="post" action="/metadata"><input type="hidden" name="_csrf" value="{csrf}">
-        <button class="danger" name="action" value="remove">Remove saved credential</button></form>"#
-        );
-    }
-    body.push_str("</section>");
+    .render()
+    .expect("render metadata page");
     let html = render_layout(&state, &sess, "Metadata", &body).await;
     security_headers_html(StatusCode::OK, html)
 }
@@ -172,7 +143,10 @@ pub(super) async fn save(
         return Redirect::to("/login").into_response();
     };
     if !verify_csrf(&fields, &sess.csrf_token) {
-        return security_headers_html(StatusCode::FORBIDDEN, "<h1>Invalid CSRF token</h1>".into());
+        return security_headers_html(
+            StatusCode::FORBIDDEN,
+            error_page("Invalid CSRF token", None, None),
+        );
     }
     let value = match form_value(&fields, "action").as_deref() {
         Some("provider") => {
@@ -187,7 +161,7 @@ pub(super) async fn save(
             else {
                 return security_headers_html(
                     StatusCode::BAD_REQUEST,
-                    "<h1>Provider unavailable for this plugin</h1>".into(),
+                    error_page("Provider unavailable for this plugin", None, None),
                 );
             };
             let mut values = plugin.schema.values;

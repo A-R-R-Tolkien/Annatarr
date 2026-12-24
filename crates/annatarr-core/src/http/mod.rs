@@ -74,6 +74,7 @@ struct RawHttpResponse {
     status: u16,
     location: Option<String>,
     content_length: Option<u64>,
+    headers: Vec<(String, String)>,
     body: Vec<u8>,
 }
 
@@ -137,6 +138,16 @@ impl HttpTransport for ReqwestTransport {
             .get(LOCATION)
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_owned());
+        let headers = resp
+            .headers()
+            .iter()
+            .take(64)
+            .filter_map(|(k, v)| {
+                v.to_str()
+                    .ok()
+                    .map(|val| (k.as_str().to_ascii_lowercase(), val.to_owned()))
+            })
+            .collect();
         let content_length = resp.content_length();
         if let Some(len) = content_length
             && len as usize > max_bytes
@@ -162,6 +173,7 @@ impl HttpTransport for ReqwestTransport {
             status,
             location,
             content_length,
+            headers,
             body,
         })
     }
@@ -170,6 +182,7 @@ impl HttpTransport for ReqwestTransport {
 #[derive(Clone)]
 struct CachedEntry {
     status: u16,
+    headers: Vec<(String, String)>,
     body: Vec<u8>,
     expires_at: Instant,
 }
@@ -378,6 +391,9 @@ impl SafeHttpFetcher {
             headers: vec![],
             body: None,
             credential: Some("tmdb".into()),
+            extra_credentials: vec![],
+            session_bearer: None,
+            cookies: vec![],
         };
         let response = self.execute_plugin_request(&policy, req, false).await;
         if response.status == 200
@@ -408,6 +424,7 @@ impl SafeHttpFetcher {
                 return HttpResponse {
                     id: req.id,
                     status: 0,
+                    headers: vec![],
                     body: Vec::new(),
                     error: Some(FetchError::Blocked),
                 };
@@ -425,6 +442,7 @@ impl SafeHttpFetcher {
             HttpResponse {
                 id: req.id,
                 status: 0,
+                headers: vec![],
                 body: vec![],
                 error: Some(FetchError::Blocked),
             }
@@ -501,6 +519,7 @@ impl SafeHttpFetcher {
                 return HttpResponse {
                     id: req.id,
                     status: 0,
+                    headers: vec![],
                     body: Vec::new(),
                     error: Some(FetchError::Blocked),
                 };
@@ -515,6 +534,7 @@ impl SafeHttpFetcher {
                 return HttpResponse {
                     id: req.id,
                     status: 0,
+                    headers: vec![],
                     body: Vec::new(),
                     error: Some(FetchError::Blocked),
                 };
@@ -529,6 +549,7 @@ impl SafeHttpFetcher {
                 return HttpResponse {
                     id: req.id,
                     status: 0,
+                    headers: vec![],
                     body: Vec::new(),
                     error: Some(FetchError::Blocked),
                 };
@@ -537,7 +558,31 @@ impl SafeHttpFetcher {
         }
 
         let mut final_url = parsed_url;
-        if let Some(cred_name) = &req.credential {
+        let mut req_body = req.body;
+        let mut cred_names: Vec<String> = Vec::new();
+        if let Some(primary) = &req.credential {
+            cred_names.push(primary.clone());
+        }
+        for extra in &req.extra_credentials {
+            if !cred_names.contains(extra) {
+                cred_names.push(extra.clone());
+            }
+        }
+        if cred_names.len() > 8 {
+            return blocked("too many credentials on request");
+        }
+
+        let mut auth_marker: Option<String> = req.credential.clone();
+        for cred_name in &cred_names {
+            if (cred_name == "proxy"
+                && !policy.allow_hosts.contains(crate::metadata::PROXY)
+                && final_url.host_str() != policy.proxy_url.as_ref().and_then(|u| u.host_str()))
+                || (cred_name == "tmdb"
+                    && (final_url.host_str() != Some(crate::metadata::HOST)
+                        || final_url.port().is_some()))
+            {
+                return blocked("credential scope violation");
+            }
             let Some(cred) = policy.credentials.get(cred_name) else {
                 tracing::warn!(
                     plugin = %policy.plugin_name,
@@ -547,10 +592,14 @@ impl SafeHttpFetcher {
                 return HttpResponse {
                     id: req.id,
                     status: 0,
+                    headers: vec![],
                     body: Vec::new(),
                     error: Some(FetchError::Blocked),
                 };
             };
+            if auth_marker.is_none() {
+                auth_marker = Some(cred_name.clone());
+            }
             self.register_secret(&cred.secret);
             match &cred.attach {
                 CredentialAttachment::Bearer => {
@@ -561,6 +610,7 @@ impl SafeHttpFetcher {
                         return HttpResponse {
                             id: req.id,
                             status: 0,
+                            headers: vec![],
                             body: Vec::new(),
                             error: Some(FetchError::Blocked),
                         };
@@ -583,12 +633,108 @@ impl SafeHttpFetcher {
                         return HttpResponse {
                             id: req.id,
                             status: 0,
+                            headers: vec![],
                             body: Vec::new(),
                             error: Some(FetchError::Blocked),
                         };
                     }
                 }
+                CredentialAttachment::JsonField(key) => {
+                    if req.method != HttpMethod::Post {
+                        return blocked("json-field credential requires POST");
+                    }
+                    use_cache = false;
+                    let mut obj = match req_body.take() {
+                        None => serde_json::Map::new(),
+                        Some(bytes) if bytes.is_empty() => serde_json::Map::new(),
+                        Some(bytes) => {
+                            let Ok(serde_json::Value::Object(map)) =
+                                serde_json::from_slice::<serde_json::Value>(&bytes)
+                            else {
+                                return blocked("json-field credential requires JSON object body");
+                            };
+                            map
+                        }
+                    };
+                    obj.insert(
+                        key.clone(),
+                        serde_json::Value::String(cred.secret.expose().to_owned()),
+                    );
+                    let Ok(encoded) = serde_json::to_vec(&obj) else {
+                        return blocked("failed to encode JSON body with credential");
+                    };
+                    if encoded.len() > MAX_POST_BODY_BYTES {
+                        return blocked("POST body with credential exceeds size limit");
+                    }
+                    req_body = Some(encoded);
+                }
+                CredentialAttachment::FormField(key) => {
+                    if req.method != HttpMethod::Post {
+                        return blocked("form-field credential requires POST");
+                    }
+                    use_cache = false;
+                    let existing = req_body.take().unwrap_or_default();
+                    let Ok(mut form_str) = String::from_utf8(existing) else {
+                        return blocked("form-field credential requires UTF-8 body");
+                    };
+                    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+                    serializer.append_pair(key, cred.secret.expose());
+                    let pair = serializer.finish();
+                    if !form_str.is_empty() && !form_str.ends_with('&') {
+                        form_str.push('&');
+                    }
+                    form_str.push_str(&pair);
+                    let encoded = form_str.into_bytes();
+                    if encoded.len() > MAX_POST_BODY_BYTES {
+                        return blocked("POST body with credential exceeds size limit");
+                    }
+                    req_body = Some(encoded);
+                }
             }
+        }
+
+        if let Some(tok) = &req.session_bearer {
+            if tok.is_empty() || tok.len() > 4096 || tok.contains('\r') || tok.contains('\n') {
+                return blocked("invalid session bearer token");
+            }
+            use_cache = false;
+            auth_marker.get_or_insert_with(|| "session-bearer".into());
+            self.register_secret(&SecretString::new(tok.clone()));
+            let val = format!("Bearer {tok}");
+            let Ok(hv) = HeaderValue::from_str(&val) else {
+                return blocked("invalid session bearer header value");
+            };
+            header_map.insert(AUTHORIZATION, hv);
+        }
+
+        if !req.cookies.is_empty() {
+            if req.cookies.len() > 32 {
+                return blocked("too many cookies on request");
+            }
+            use_cache = false;
+            auth_marker.get_or_insert_with(|| "cookies".into());
+            let mut pairs = Vec::with_capacity(req.cookies.len());
+            for (k, v) in &req.cookies {
+                if k.is_empty()
+                    || k.len() > 256
+                    || v.len() > 4096
+                    || k.contains('\r')
+                    || k.contains('\n')
+                    || k.contains(';')
+                    || k.contains('=')
+                    || v.contains('\r')
+                    || v.contains('\n')
+                    || v.contains(';')
+                {
+                    return blocked("invalid cookie name or value");
+                }
+                pairs.push(format!("{k}={v}"));
+            }
+            let cookie_val = pairs.join("; ");
+            let Ok(hv) = HeaderValue::from_str(&cookie_val) else {
+                return blocked("invalid cookie header value");
+            };
+            header_map.insert(reqwest::header::COOKIE, hv);
         }
 
         let mut resp = self
@@ -598,8 +744,8 @@ impl SafeHttpFetcher {
                 final_url,
                 Some(policy),
                 header_map,
-                req.body,
-                req.credential,
+                req_body,
+                auth_marker,
                 policy.max_response_bytes,
                 use_cache,
             )
@@ -676,6 +822,7 @@ impl SafeHttpFetcher {
                     return HttpResponse {
                         id: 0,
                         status: entry.status,
+                        headers: entry.headers.clone(),
                         body: entry.body.clone(),
                         error: None,
                     };
@@ -709,6 +856,7 @@ impl SafeHttpFetcher {
                     return HttpResponse {
                         id: 0,
                         status: 0,
+                        headers: vec![],
                         body: Vec::new(),
                         error: Some(FetchError::Blocked),
                     };
@@ -779,6 +927,7 @@ impl SafeHttpFetcher {
                     return HttpResponse {
                         id: 0,
                         status: 0,
+                        headers: vec![],
                         body: Vec::new(),
                         error: Some(fetch_err),
                     };
@@ -798,6 +947,7 @@ impl SafeHttpFetcher {
                 return HttpResponse {
                     id: 0,
                     status: raw.status,
+                    headers: vec![],
                     body: Vec::new(),
                     error: Some(FetchError::TooLarge),
                 };
@@ -814,6 +964,7 @@ impl SafeHttpFetcher {
                     return HttpResponse {
                         id: 0,
                         status: raw.status,
+                        headers: vec![],
                         body: Vec::new(),
                         error: Some(FetchError::Blocked),
                     };
@@ -828,6 +979,7 @@ impl SafeHttpFetcher {
                     return HttpResponse {
                         id: 0,
                         status: 0,
+                        headers: vec![],
                         body: Vec::new(),
                         error: Some(FetchError::Blocked),
                     };
@@ -842,6 +994,7 @@ impl SafeHttpFetcher {
                     return HttpResponse {
                         id: 0,
                         status: 0,
+                        headers: vec![],
                         body: vec![],
                         error: Some(FetchError::Blocked),
                     };
@@ -865,6 +1018,7 @@ impl SafeHttpFetcher {
                                 return HttpResponse {
                                     id: 0,
                                     status: 0,
+                                    headers: vec![],
                                     body: vec![],
                                     error: Some(FetchError::Blocked),
                                 };
@@ -908,6 +1062,7 @@ impl SafeHttpFetcher {
                     cache_key,
                     CachedEntry {
                         status: raw.status,
+                        headers: raw.headers.clone(),
                         body: raw.body.clone(),
                         expires_at: Instant::now() + self.cache_ttl,
                     },
@@ -926,6 +1081,7 @@ impl SafeHttpFetcher {
             return HttpResponse {
                 id: 0,
                 status: raw.status,
+                headers: raw.headers,
                 body: raw.body,
                 error: None,
             };
@@ -940,6 +1096,7 @@ impl SafeHttpFetcher {
         HttpResponse {
             id: 0,
             status: 0,
+            headers: vec![],
             body: Vec::new(),
             error: Some(FetchError::Blocked),
         }
@@ -1396,6 +1553,7 @@ mod tests {
                         status: 200,
                         location: None,
                         content_length: None,
+                        headers: vec![],
                         body: xml.to_vec(),
                     })
                 })
@@ -1456,12 +1614,14 @@ mod tests {
                 status: 302,
                 location: Some("https://api.tvmaze.com/shows/1".into()),
                 content_length: None,
+                headers: vec![],
                 body: vec![],
             }),
             Ok(RawHttpResponse {
                 status: 200,
                 location: None,
                 content_length: None,
+                headers: vec![],
                 body: vec![],
             }),
         ]));
@@ -1484,6 +1644,9 @@ mod tests {
             headers: vec![],
             body: None,
             credential: credential.map(str::to_owned),
+            extra_credentials: vec![],
+            session_bearer: None,
+            cookies: vec![],
         };
         let results = fetcher
             .execute_all(
@@ -1539,6 +1702,7 @@ mod tests {
             status: 200,
             location: None,
             content_length: None,
+            headers: vec![],
             body: br#"{"results":[{"id":3,"title":"Three"},{"id":3,"title":"Three"}],"total_pages":1}"#.to_vec(),
         })]));
         let fetcher = Arc::new(test_fetcher(resolver, transport.clone()).await);
@@ -1559,6 +1723,103 @@ mod tests {
         let calls = transport.calls.lock().unwrap();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].headers["authorization"], "Bearer test-token");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn discovery_gates_movie_and_show_feeds_independently() -> anyhow::Result<()> {
+        use crate::{
+            api::service::ApiService,
+            config::{Config, PluginConfig},
+            daemon::AppContext,
+            plugin::discovery::{Page, Source},
+        };
+        let dir = tempfile::tempdir()?;
+        let mut config = Config::from_toml_str(include_str!("../../../../config.example.toml"))?;
+        config.app.data_dir = dir.path().into();
+        config.clients = Default::default();
+        config.indexers.clear();
+        config.library.clear();
+        config.feeds.clear();
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut movie: PluginConfig = config.plugins.iter().find(|p| p.name == "kino").unwrap().clone();
+        movie.path = root.join(&movie.path);
+        let mut show: PluginConfig = config.plugins.iter().find(|p| p.name == "saga").unwrap().clone();
+        show.path = root.join(&show.path);
+        config.plugins.retain(|p| p.name == "discovery");
+        let provider = &mut config.plugins[0];
+        provider.path = root.join(&provider.path);
+        let secret = dir.path().join("credential");
+        std::fs::write(&secret, "test-token")?;
+        provider.grants.credentials.insert(
+            "tmdb".into(),
+            crate::config::CredentialGrantConfig {
+                secret_file: Some(secret),
+                ..Default::default()
+            },
+        );
+        let resolver = Arc::new(ScriptedResolver::new(vec![(
+            "api.themoviedb.org",
+            vec![public_addr()],
+        )]));
+        let transport = Arc::new(ScriptedTransport::new(vec![
+            Ok(RawHttpResponse {
+                status: 200,
+                location: None,
+                content_length: None,
+                headers: vec![],
+                body: br#"{"results":[{"id":3,"title":"Movie Three"}],"total_pages":1}"#.to_vec(),
+            }),
+            Ok(RawHttpResponse {
+                status: 200,
+                location: None,
+                content_length: None,
+                headers: vec![],
+                body: br#"{"results":[{"id":9,"name":"Show Nine","first_air_date":"2024-01-01"}],"total_pages":1}"#.to_vec(),
+            }),
+        ]));
+        let fetcher = Arc::new(test_fetcher(resolver, transport.clone()).await);
+        let ctx = AppContext::with_database(config.clone(), fetcher.db.clone()).await?;
+        let api = ApiService::new(
+            config,
+            ctx.db,
+            ctx.runtime.clone(),
+            fetcher,
+            ctx.grabber,
+            ctx.pipeline,
+            vec![],
+            Default::default(),
+        );
+        let movie_path = "/api/v1/discovery?plugin=discovery&feed=popular";
+        let show_path = "/api/v1/discovery?plugin=discovery&feed=tv-popular";
+
+        // Neither movie nor show plugin loaded.
+        assert!(!api.library_summary().await?.has_discovery);
+        let feeds: Vec<Source> = serde_json::from_slice(&api.dispatch("GET", "/api/v1/discovery/feeds", &[]).await.body)?;
+        assert!(feeds.is_empty());
+        assert_eq!(api.dispatch("GET", movie_path, &[]).await.status, 404);
+        assert_eq!(api.dispatch("GET", show_path, &[]).await.status, 404);
+
+        // Only movie plugin loaded.
+        ctx.runtime.load_plugin(&movie, &BTreeMap::new()).await?;
+        let feeds: Vec<Source> = serde_json::from_slice(&api.dispatch("GET", "/api/v1/discovery/feeds", &[]).await.body)?;
+        assert!(!feeds.is_empty());
+        assert!(feeds.iter().all(|s| s.feed.media_type == "movie"));
+        assert_eq!(api.dispatch("GET", movie_path, &[]).await.status, 200);
+        assert_eq!(api.dispatch("GET", show_path, &[]).await.status, 404);
+
+        // Only show plugin loaded.
+        ctx.runtime.unload_plugin("kino");
+        ctx.runtime.load_plugin(&show, &BTreeMap::new()).await?;
+        let feeds: Vec<Source> = serde_json::from_slice(&api.dispatch("GET", "/api/v1/discovery/feeds", &[]).await.body)?;
+        assert!(!feeds.is_empty());
+        assert!(feeds.iter().all(|s| s.feed.media_type == "show"));
+        assert_eq!(api.dispatch("GET", movie_path, &[]).await.status, 404);
+        let resp = api.dispatch("GET", show_path, &[]).await;
+        assert_eq!(resp.status, 200);
+        let page: Page = serde_json::from_slice(&resp.body)?;
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].title, "Show Nine");
         Ok(())
     }
 
@@ -1610,6 +1871,7 @@ mod tests {
                         status,
                         location: None,
                         content_length: None,
+                        headers: vec![],
                         body: br#"{"success":true}"#.to_vec(),
                     })
                 })
@@ -1695,6 +1957,7 @@ mod tests {
                         status: 200,
                         location: None,
                         content_length: None,
+                        headers: vec![],
                         body: body.as_bytes().to_vec(),
                     })
                 })
@@ -1761,6 +2024,7 @@ mod tests {
                         status: 200,
                         location: None,
                         content_length: None,
+                        headers: vec![],
                         body: body.as_bytes().to_vec(),
                     })
                 })
@@ -1873,6 +2137,9 @@ mod tests {
                     headers: vec![],
                     body: None,
                     credential: None,
+                    extra_credentials: vec![],
+                    session_bearer: None,
+                    cookies: vec![],
                 }],
             )
             .await;
@@ -1889,6 +2156,9 @@ mod tests {
                     headers: vec![],
                     body: None,
                     credential: None,
+                    extra_credentials: vec![],
+                    session_bearer: None,
+                    cookies: vec![],
                 }],
             )
             .await;
@@ -1905,6 +2175,9 @@ mod tests {
                     headers: vec![("Authorization".to_owned(), "Bearer hijacked".to_owned())],
                     body: None,
                     credential: None,
+                    extra_credentials: vec![],
+                    session_bearer: None,
+                    cookies: vec![],
                 }],
             )
             .await;
@@ -1928,6 +2201,7 @@ mod tests {
             status: 302,
             location: Some("https://169.254.169.254/latest/meta-data".to_owned()),
             content_length: Some(0),
+            headers: vec![],
             body: Vec::new(),
         })]));
         let fetcher = test_fetcher(resolver.clone(), transport.clone()).await;
@@ -1943,6 +2217,9 @@ mod tests {
                     headers: vec![],
                     body: None,
                     credential: None,
+                    extra_credentials: vec![],
+                    session_bearer: None,
+                    cookies: vec![],
                 }],
             )
             .await;
@@ -1962,6 +2239,7 @@ mod tests {
             status: 302,
             location: Some("/internal".to_owned()),
             content_length: Some(0),
+            headers: vec![],
             body: Vec::new(),
         })]));
         let fetcher2 = test_fetcher(resolver2, transport2.clone()).await;
@@ -1975,6 +2253,9 @@ mod tests {
                     headers: vec![],
                     body: None,
                     credential: None,
+                    extra_credentials: vec![],
+                    session_bearer: None,
+                    cookies: vec![],
                 }],
             )
             .await;
@@ -1993,12 +2274,14 @@ mod tests {
                 status: 200,
                 location: None,
                 content_length: Some(2048),
+                headers: vec![],
                 body: vec![b'a'; 2048], // exceeds policy.max_response_bytes = 1024
             }),
             Ok(RawHttpResponse {
                 status: 200,
                 location: None,
                 content_length: Some(15),
+                headers: vec![],
                 body: br#"{"id":438631}"#.to_vec(),
             }),
         ]));
@@ -2016,6 +2299,9 @@ mod tests {
                     headers: vec![],
                     body: None,
                     credential: Some("tmdb".to_owned()),
+                    extra_credentials: vec![],
+                    session_bearer: None,
+                    cookies: vec![],
                 }],
             )
             .await;
@@ -2032,6 +2318,9 @@ mod tests {
                     headers: vec![],
                     body: None,
                     credential: Some("tmdb".to_owned()),
+                    extra_credentials: vec![],
+                    session_bearer: None,
+                    cookies: vec![],
                 }],
             )
             .await;
@@ -2049,6 +2338,9 @@ mod tests {
                     headers: vec![],
                     body: None,
                     credential: Some("tmdb".to_owned()),
+                    extra_credentials: vec![],
+                    session_bearer: None,
+                    cookies: vec![],
                 }],
             )
             .await;
@@ -2095,12 +2387,14 @@ mod tests {
                 status: 200,
                 location: None,
                 content_length: Some(10),
+                headers: vec![],
                 body: b"{\"ok\":true}".to_vec(),
             }),
             Ok(RawHttpResponse {
                 status: 200,
                 location: None,
                 content_length: Some(10),
+                headers: vec![],
                 body: b"{\"ok\":true}".to_vec(),
             }),
         ]));
@@ -2125,6 +2419,9 @@ mod tests {
                     headers: vec![],
                     body: Some(b"illegal".to_vec()),
                     credential: None,
+                    extra_credentials: vec![],
+                    session_bearer: None,
+                    cookies: vec![],
                 }],
             )
             .await;
@@ -2141,6 +2438,9 @@ mod tests {
                     headers: vec![("Api-Key".into(), "spoof".into())],
                     body: Some(br#"{"file_id":1}"#.to_vec()),
                     credential: None,
+                    extra_credentials: vec![],
+                    session_bearer: None,
+                    cookies: vec![],
                 }],
             )
             .await;
@@ -2156,6 +2456,9 @@ mod tests {
                     headers: vec![("Proxy-Connection".into(), "keep-alive".into())],
                     body: Some(br#"{"file_id":1}"#.to_vec()),
                     credential: None,
+                    extra_credentials: vec![],
+                    session_bearer: None,
+                    cookies: vec![],
                 }],
             )
             .await;
@@ -2173,6 +2476,9 @@ mod tests {
             ],
             body: Some(br#"{"file_id":42}"#.to_vec()),
             credential: Some("opensubtitles".into()),
+            extra_credentials: vec![],
+            session_bearer: None,
+            cookies: vec![],
         };
         let r1 = fetcher.execute_all(&policy, vec![post_req(4)]).await;
         let r2 = fetcher.execute_all(&policy, vec![post_req(5)]).await;
@@ -2289,6 +2595,7 @@ mod tests {
                 status: 200,
                 location: None,
                 content_length: None,
+                headers: vec![],
                 body: serde_json::json!({
                     "data": [{
                         "attributes": {
@@ -2308,6 +2615,7 @@ mod tests {
                 status: 200,
                 location: None,
                 content_length: None,
+                headers: vec![],
                 body: serde_json::json!({
                     "link": "https://dl.opensubtitles.com/en/download/777.srt"
                 })
@@ -2318,6 +2626,7 @@ mod tests {
                 status: 200,
                 location: None,
                 content_length: Some(srt_bytes.len() as u64),
+                headers: vec![],
                 body: srt_bytes.to_vec(),
             }),
         ]));
@@ -2363,5 +2672,154 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn supports_multi_credentials_json_form_session_bearer_cookies_and_resp_headers() {
+        let resolver = Arc::new(ScriptedResolver::new(vec![(
+            "api.example.org",
+            vec![public_addr()],
+        )]));
+        let transport = Arc::new(ScriptedTransport::new(vec![
+            Ok(RawHttpResponse {
+                status: 200,
+                location: None,
+                content_length: None,
+                headers: vec![("set-cookie".into(), "sid=abc123; HttpOnly".into())],
+                body: br#"{"token":"jwt-xyz"}"#.to_vec(),
+            }),
+            Ok(RawHttpResponse {
+                status: 200,
+                location: None,
+                content_length: None,
+                headers: vec![("content-type".into(), "text/plain".into())],
+                body: b"ok".to_vec(),
+            }),
+            Ok(RawHttpResponse {
+                status: 200,
+                location: None,
+                content_length: None,
+                headers: vec![],
+                body: b"form-ok".to_vec(),
+            }),
+        ]));
+        let fetcher = test_fetcher(resolver, transport.clone()).await;
+        let mut policy = test_policy("api.example.org");
+        policy.credentials.insert(
+            "api_key".into(),
+            EffectiveCredential {
+                attach: CredentialAttachment::Header("Api-Key".into()),
+                secret: SecretString::new("k-1"),
+            },
+        );
+        policy.credentials.insert(
+            "user".into(),
+            EffectiveCredential {
+                attach: CredentialAttachment::JsonField("username".into()),
+                secret: SecretString::new("alice"),
+            },
+        );
+        policy.credentials.insert(
+            "pass".into(),
+            EffectiveCredential {
+                attach: CredentialAttachment::JsonField("password".into()),
+                secret: SecretString::new("s3cr3t"),
+            },
+        );
+        policy.credentials.insert(
+            "form_pass".into(),
+            EffectiveCredential {
+                attach: CredentialAttachment::FormField("p".into()),
+                secret: SecretString::new("a&b"),
+            },
+        );
+
+        let r1 = fetcher
+            .execute_all(
+                &policy,
+                vec![HttpRequest {
+                    id: 1,
+                    method: HttpMethod::Post,
+                    url: "https://api.example.org/login".into(),
+                    headers: vec![("Content-Type".into(), "application/json".into())],
+                    body: Some(br#"{"extra":1}"#.to_vec()),
+                    credential: Some("api_key".into()),
+                    extra_credentials: vec!["user".into(), "pass".into()],
+                    session_bearer: None,
+                    cookies: vec![],
+                }],
+            )
+            .await;
+        assert_eq!(r1[0].status, 200);
+        assert_eq!(
+            r1[0].headers,
+            vec![("set-cookie".into(), "sid=abc123; HttpOnly".into())]
+        );
+
+        let r2 = fetcher
+            .execute_all(
+                &policy,
+                vec![HttpRequest {
+                    id: 2,
+                    method: HttpMethod::Get,
+                    url: "https://api.example.org/download".into(),
+                    headers: vec![],
+                    body: None,
+                    credential: None,
+                    extra_credentials: vec![],
+                    session_bearer: Some("jwt-xyz".into()),
+                    cookies: vec![("sid".into(), "abc123".into())],
+                }],
+            )
+            .await;
+        assert_eq!(r2[0].status, 200);
+
+        let r3 = fetcher
+            .execute_all(
+                &policy,
+                vec![HttpRequest {
+                    id: 3,
+                    method: HttpMethod::Post,
+                    url: "https://api.example.org/form".into(),
+                    headers: vec![],
+                    body: Some(b"u=bob".to_vec()),
+                    credential: Some("form_pass".into()),
+                    extra_credentials: vec![],
+                    session_bearer: None,
+                    cookies: vec![],
+                }],
+            )
+            .await;
+        assert_eq!(r3[0].status, 200);
+
+        let bad_cookie = fetcher
+            .execute_all(
+                &policy,
+                vec![HttpRequest {
+                    id: 4,
+                    method: HttpMethod::Get,
+                    url: "https://api.example.org/bad".into(),
+                    headers: vec![],
+                    body: None,
+                    credential: None,
+                    extra_credentials: vec![],
+                    session_bearer: None,
+                    cookies: vec![("sid".into(), "bad\r\nEvil: 1".into())],
+                }],
+            )
+            .await;
+        assert_eq!(bad_cookie[0].error, Some(FetchError::Blocked));
+
+        let calls = transport.calls.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        let login_json: serde_json::Value =
+            serde_json::from_slice(calls[0].body.as_deref().unwrap()).unwrap();
+        assert_eq!(login_json["extra"], 1);
+        assert_eq!(login_json["username"], "alice");
+        assert_eq!(login_json["password"], "s3cr3t");
+        assert_eq!(calls[0].headers["api-key"], "k-1");
+        assert_eq!(calls[1].headers[AUTHORIZATION], "Bearer jwt-xyz");
+        assert_eq!(calls[1].headers[reqwest::header::COOKIE], "sid=abc123");
+        assert_eq!(calls[2].body.as_deref(), Some(b"u=bob&p=a%26b".as_slice()));
     }
 }

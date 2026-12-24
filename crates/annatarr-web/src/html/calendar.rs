@@ -6,7 +6,37 @@ pub(super) struct CalendarQuery {
     month: Option<String>,
 }
 
-type Events = BTreeMap<NaiveDate, Vec<String>>;
+struct CalendarEvent {
+    href: String,
+    title: String,
+    label: String,
+}
+
+type Events = BTreeMap<NaiveDate, Vec<CalendarEvent>>;
+
+struct CalendarNavLink {
+    label: &'static str,
+    month: String,
+}
+
+struct CalendarDay<'a> {
+    datetime: String,
+    weekday: String,
+    day: u32,
+    is_today: bool,
+    events: &'a [CalendarEvent],
+}
+
+#[derive(Template)]
+#[template(path = "calendar.html")]
+struct CalendarTemplate<'a> {
+    month_label: String,
+    nav_links: Vec<CalendarNavLink>,
+    incomplete: bool,
+    empty: bool,
+    leading_blanks: u32,
+    days: Vec<CalendarDay<'a>>,
+}
 
 fn parse_date(value: &str) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(value.get(..10)?, "%Y-%m-%d").ok()
@@ -28,7 +58,7 @@ pub(super) async fn page(
             _ => {
                 return security_headers_html(
                     StatusCode::BAD_REQUEST,
-                    r#"<p>Use YYYY-MM. <a href="/calendar">Return to Calendar</a></p>"#.into(),
+                    error_page("Calendar", Some("Use YYYY-MM."), Some(("/calendar", "Return to Calendar"))),
                 );
             }
         },
@@ -44,7 +74,7 @@ pub(super) async fn page(
                 &state,
                 &sess,
                 "Calendar",
-                "<h1>Calendar</h1><p>Library unavailable.</p>",
+                &error_page("Calendar", Some("Library unavailable."), None),
             )
             .await,
         );
@@ -89,12 +119,11 @@ pub(super) async fn page(
         }
         for (date, labels) in dates.range(month..month + Months::new(1)) {
             for label in labels {
-                events.entry(*date).or_default().push(format!(
-                    r#"<a href="{}"><strong>{}</strong><small>{}</small></a>"#,
-                    escape_html(&paths[&item.id]),
-                    escape_html(&item.title),
-                    escape_html(label)
-                ));
+                events.entry(*date).or_default().push(CalendarEvent {
+                    href: paths[&item.id].clone(),
+                    title: item.title.clone(),
+                    label: label.clone(),
+                });
             }
         }
     }
@@ -106,58 +135,39 @@ pub(super) async fn page(
 }
 
 fn render(month: NaiveDate, today: NaiveDate, events: &Events, incomplete: bool) -> String {
-    let mut body = format!(
-        r#"<h1>Calendar</h1><div class="section-head calendar-head"><h2>{}</h2><div class="actions">"#,
-        month.format("%B %Y")
-    );
-    for (label, target) in [
+    let nav_links = [
         ("Previous", month - Months::new(1)),
         ("Today", today),
         ("Next", month + Months::new(1)),
-    ] {
-        if (1..=9999).contains(&target.year()) {
-            let _ = write!(
-                body,
-                r#"<a class="add-link" href="/calendar?month={}">{label}</a>"#,
-                target.format("%Y-%m")
-            );
-        }
+    ]
+    .into_iter()
+    .filter(|(_, target)| (1..=9999).contains(&target.year()))
+    .map(|(label, target)| CalendarNavLink {
+        label,
+        month: target.format("%Y-%m").to_string(),
+    })
+    .collect();
+    let days = month
+        .iter_days()
+        .take_while(|d| d.month() == month.month())
+        .map(|date| CalendarDay {
+            datetime: date.to_string(),
+            weekday: date.format("%a").to_string(),
+            day: date.day(),
+            is_today: date == today,
+            events: events.get(&date).map(Vec::as_slice).unwrap_or_default(),
+        })
+        .collect();
+    CalendarTemplate {
+        month_label: month.format("%B %Y").to_string(),
+        nav_links,
+        incomplete,
+        empty: events.is_empty(),
+        leading_blanks: month.weekday().num_days_from_monday(),
+        days,
     }
-    body.push_str("</div></div>");
-    if incomplete {
-        body.push_str("<p>Some library dates could not be loaded.</p>");
-    }
-    if events.is_empty() {
-        body.push_str("<p>No dates for monitored titles this month.</p>");
-    }
-    body.push_str(r#"<div class="calendar">"#);
-    for day in ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"] {
-        let _ = write!(body, "<strong>{day}</strong>");
-    }
-    for _ in 0..month.weekday().num_days_from_monday() {
-        body.push_str("<i></i>");
-    }
-    for date in month.iter_days().take_while(|d| d.month() == month.month()) {
-        let current = if date == today {
-            r#" aria-current="date""#
-        } else {
-            ""
-        };
-        let _ = write!(
-            body,
-            r#"<div{current}><time datetime="{date}"><span>{} </span>{}</time>"#,
-            date.format("%a"),
-            date.day()
-        );
-        if let Some(entries) = events.get(&date) {
-            for entry in entries {
-                body.push_str(entry);
-            }
-        }
-        body.push_str("</div>");
-    }
-    body.push_str("</div>");
-    body
+    .render()
+    .expect("render calendar")
 }
 
 #[test]

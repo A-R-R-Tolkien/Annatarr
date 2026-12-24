@@ -7,8 +7,5 @@ tmdb.secret
 connections.secret
 target
 
-# First-party plugins built and staged from annatar-plugins
-/plugins/saga/
-/plugins/kino/
-/plugins/discovery/
-/plugins/babel/
+# Staged WASM plugins (built from annatar-plugins and crates/sandbox-test-plugin)
+/plugins/

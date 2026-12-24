@@ -65,3 +65,48 @@ enabled = true
 [plugins.grants]
 http_hosts = ["api.themoviedb.org"]
 credentials = { tmdb = { secret_env = "TMDB_API_KEY" } }
+
+# Only feeds for granted hosts are exposed. Optional extra discovery hosts/credentials:
+#   http_hosts = [
+#       "api.themoviedb.org",
+#       "api.tvmaze.com",                  # no API key required
+#       "popular-movies-data.stevenlu.com", # no API key required
+#       "api.trakt.tv",                    # requires trakt credential
+#       "api.mdblist.com",                 # requires mdblist credential
+#   ]
+#   credentials = {
+#       tmdb = { secret_env = "TMDB_API_KEY" },
+#       trakt = { secret_env = "TRAKT_CLIENT_ID" },
+#       mdblist = { secret_env = "MDBLIST_API_KEY" },
+#   }
+#
+# Optional multi-provider subtitle sidecar plugin (only grant hosts/credentials you use):
+# [[plugins]]
+# name = "babel"
+# path = "./plugins/babel/babel.wasm"
+# enabled = true
+# [plugins.grants]
+# http_hosts = [
+#     "api.opensubtitles.com", "dl.opensubtitles.com",
+#     "api.subdl.com", "dl.subdl.com",
+#     "api.subsource.net",
+#     "api.gestdown.info",
+#     "jimaku.cc",
+#     "feed.animetosho.org", "storage.animetosho.org",
+#     "api.bsplayer-subtitles.com",
+#     "api.assrt.net",
+#     "wizdom.xyz",
+#     "napiprojekt.pl",
+#     "www.shooter.cn",
+# ]
+# credentials = {
+#     opensubtitles = { secret_env = "OPENSUBTITLES_API_KEY" },
+#     # Optional OpenSubtitles VIP login:
+#     # opensubtitles_username = { secret_env = "OPENSUBTITLES_USERNAME" },
+#     # opensubtitles_password = { secret_env = "OPENSUBTITLES_PASSWORD" },
+#     # Optional additional API-key providers:
+#     # subdl = { secret_env = "SUBDL_API_KEY" },
+#     # subsource = { secret_env = "SUBSOURCE_API_KEY" },
+#     # jimaku = { secret_env = "JIMAKU_API_KEY" },
+#     # assrt = { secret_env = "ASSRT_API_KEY" },
+# }

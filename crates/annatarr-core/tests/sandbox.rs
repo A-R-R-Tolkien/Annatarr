@@ -185,7 +185,7 @@ async fn discovery_is_independent_and_replays_tmdb() -> anyhow::Result<()> {
         "https://api.themoviedb.org/3/trending/movie/week?page=2"
     );
     assert_eq!(n.requests[0].credential.as_deref(), Some("tmdb"));
-    let response=HttpResponse{id:1,status:200,error:None,body:br#"{"results":[{"id":42,"title":"Test","release_date":"2000-01-02"},{"id":99,"title":"Hidden","adult":true}],"total_pages":3}"#.to_vec()};
+    let response=HttpResponse{id:1,status:200,headers:vec![],error:None,body:br#"{"results":[{"id":42,"title":"Test","release_date":"2000-01-02"},{"id":99,"title":"Hidden","adult":true}],"total_pages":3}"#.to_vec()};
     let DiscoveryStep::Done(page) = runtime
         .discover(&cfg.name, "trending", 2, vec![response], n.state)
         .await?

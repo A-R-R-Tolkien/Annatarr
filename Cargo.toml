@@ -6,7 +6,7 @@ members = [
     "crates/annatarr",
     "crates/annatarr-plugin-sdk",
     "crates/annatarr-web",
-    "plugins/sandbox-test-plugin",
+    "crates/sandbox-test-plugin",
 ]
 
 [workspace.package]

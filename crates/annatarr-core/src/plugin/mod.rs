@@ -2,6 +2,8 @@
 //! output validation, and the runtime-agnostic [`PluginRuntime`] trait.
 
 pub mod discovery;
+pub mod file_hashes;
+pub mod mkv_subtitles;
 pub mod presentation;
 pub mod sidecar;
 pub mod wasmtime_runtime;
@@ -257,6 +259,15 @@ pub struct HttpRequest {
     pub body: Option<Vec<u8>>,
     /// Optional host-managed credential name.
     pub credential: Option<String>,
+    /// Additional host-managed credential names (e.g. multi-field login).
+    #[serde(default)]
+    pub extra_credentials: Vec<String>,
+    /// Optional dynamic session bearer token returned by a prior login step.
+    #[serde(default)]
+    pub session_bearer: Option<String>,
+    /// Optional dynamic cookie pairs returned by a prior Set-Cookie header.
+    #[serde(default)]
+    pub cookies: Vec<(String, String)>,
 }
 
 /// Error classification returned to a plugin in `HttpResponse`.
@@ -280,6 +291,9 @@ pub struct HttpResponse {
     pub id: u32,
     /// HTTP status code (0 on transport/policy error).
     pub status: u16,
+    /// Lowercased UTF-8 response headers (bounded).
+    #[serde(default)]
+    pub headers: Vec<(String, String)>,
     /// Response body bytes.
     pub body: Vec<u8>,
     /// Optional fetch error classification.
@@ -384,7 +398,8 @@ fn default_max_response_bytes() -> usize {
 /// `[credentials.<name>]` section of `plugin.toml`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ManifestCredential {
-    /// Attachment strategy: `bearer`, `query:<param>`, or `header:<name>`.
+    /// Attachment strategy: `bearer`, `query:<param>`, `header:<name>`,
+    /// `json-field:<key>`, or `form-field:<key>`.
     pub attach: String,
 }
 
@@ -397,6 +412,10 @@ pub enum CredentialAttachment {
     QueryParam(String),
     /// Set custom header `<name>: <secret>`.
     Header(String),
+    /// Inject `<key>: <secret>` into a JSON POST request body.
+    JsonField(String),
+    /// Append URL-encoded `<key>=<secret>` to a form POST request body.
+    FormField(String),
 }
 
 /// Resolved credential held strictly by the host.
@@ -710,8 +729,20 @@ pub fn parse_credential_attachment(spec: &str) -> Result<CredentialAttachment> {
         }
         return Ok(CredentialAttachment::Header(header.trim().to_owned()));
     }
+    if let Some(key) = spec.strip_prefix("json-field:") {
+        if key.trim().is_empty() {
+            bail!("json-field credential attachment requires key name after 'json-field:'");
+        }
+        return Ok(CredentialAttachment::JsonField(key.trim().to_owned()));
+    }
+    if let Some(key) = spec.strip_prefix("form-field:") {
+        if key.trim().is_empty() {
+            bail!("form-field credential attachment requires key name after 'form-field:'");
+        }
+        return Ok(CredentialAttachment::FormField(key.trim().to_owned()));
+    }
     bail!(
-        "unsupported attach directive '{spec}'; expected 'bearer', 'query:<param>', or 'header:<name>'"
+        "unsupported attach directive '{spec}'; expected 'bearer', 'query:<param>', 'header:<name>', 'json-field:<key>', or 'form-field:<key>'"
     )
 }
 

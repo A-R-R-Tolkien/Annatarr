@@ -1,0 +1,8 @@
+<details class="card"><summary>Indexer definitions</summary>
+<form method="post" action="/indexers/reload"><input type="hidden" name="_csrf" value="{{ csrf }}"><button type="submit">Reload Definitions</button></form>
+<table><thead><tr><th>Name</th><th>Kind</th><th>Version</th><th>Previous</th><th>SHA-256</th><th>Installed</th></tr></thead>
+<tbody>
+{% for row in rows %}
+<tr><td>{{ row.name }}</td><td>{{ row.kind }}</td><td>{{ row.version }}</td><td>{{ row.previous_version }}</td><td><code>{{ row.sha256_prefix }}</code></td><td>{{ row.installed_at }}</td></tr>
+{% endfor %}
+</tbody></table></details>

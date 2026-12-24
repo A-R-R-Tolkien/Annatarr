@@ -1,0 +1,3 @@
+<section id="system" class="card"><div class="section-head"><h1>System status</h1>
+<form method="post" action="/feeds/poll"><input type="hidden" name="_csrf" value="{{ csrf }}"><button>Poll feeds now</button></form></div>
+<p>{{ mode }} · {{ active }} active plugins</p><table><thead><tr><th>Plugin</th><th>Section</th><th>Media type</th><th>State</th><th>Effective hosts</th></tr></thead><tbody>{% for row in rows %}<tr><td>{{ row.name }}</td><td>{{ row.display_name }}</td><td>{{ row.media_type }}</td><td>{% if row.enabled %}Enabled{% else %}Disabled{% endif %}</td><td>{{ row.hosts }}</td></tr>{% endfor %}</tbody></table></section>

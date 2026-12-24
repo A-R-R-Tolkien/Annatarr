@@ -2,7 +2,6 @@
 
 pub mod connections;
 pub mod search;
-#[path = "../../../../plugins/seerr/service.rs"]
 pub mod seerr;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -682,7 +681,7 @@ impl ApiService {
                 Err(e) => ApiResponse::err(500, e.to_string()),
             },
             ("GET", "/api/v1/discovery/feeds") => {
-                ApiResponse::json(200, &self.runtime.discovery_sources())
+                ApiResponse::json(200, &self.eligible_discovery_sources())
             }
             ("GET", "/api/v1/sidecars/providers") => {
                 ApiResponse::json(200, &self.runtime.sidecar_providers())
@@ -691,8 +690,7 @@ impl ApiService {
                 let provider = query_param(query, "plugin").unwrap_or_default();
                 let feed = query_param(query, "feed").unwrap_or_default();
                 let Some(source) = self
-                    .runtime
-                    .discovery_sources()
+                    .eligible_discovery_sources()
                     .into_iter()
                     .find(|s| s.plugin == provider && s.feed.id == feed)
                 else {
@@ -1882,6 +1880,19 @@ impl ApiService {
         self.runtime.list_loaded()
     }
 
+    fn eligible_discovery_sources(&self) -> Vec<crate::plugin::discovery::Source> {
+        let loaded = self.runtime.list_loaded();
+        let active_types: std::collections::BTreeSet<&str> = loaded
+            .iter()
+            .map(|p| p.schema.media_type.as_str())
+            .collect();
+        self.runtime
+            .discovery_sources()
+            .into_iter()
+            .filter(|s| active_types.contains(s.feed.media_type.as_str()))
+            .collect()
+    }
+
     pub async fn library_summary(&self) -> Result<LibrarySummary> {
         let counts = sqlx::query_as::<_, (String, i64)>(
             "SELECT library_slug,COUNT(*) FROM catalog_media GROUP BY library_slug",
@@ -1899,7 +1910,7 @@ impl ApiService {
         Ok(LibrarySummary {
             catalogs: self.db.catalogs(&self.runtime.list_loaded()).await?,
             has_seerr: self.seerr.is_some(),
-            has_discovery: !self.runtime.discovery_sources().is_empty(),
+            has_discovery: !self.eligible_discovery_sources().is_empty(),
             counts,
             bytes,
             downloads,

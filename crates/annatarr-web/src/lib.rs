@@ -403,6 +403,7 @@ pub struct WebState {
     sessions: Arc<RwLock<HashMap<String, SessionEntry>>>,
     posters: Arc<posters::PosterCache>,
     backdrops: Arc<posters::PosterCache>,
+    tvmaze_posters: Arc<posters::PosterCache>,
 }
 
 impl WebState {
@@ -414,12 +415,14 @@ impl WebState {
             sessions: Arc::new(RwLock::new(HashMap::new())),
             posters: Arc::new(posters::PosterCache::new(None)),
             backdrops: Arc::new(posters::PosterCache::backdrops(None)),
+            tvmaze_posters: Arc::new(posters::PosterCache::tvmaze(None)),
         }
     }
 
-    /// Configures a disk directory for caching proxied TMDB poster images.
+    /// Configures a disk directory for caching proxied TMDB and TVmaze poster images.
     pub fn with_poster_cache_dir(mut self, dir: std::path::PathBuf) -> Self {
         self.backdrops = Arc::new(posters::PosterCache::backdrops(Some(dir.join("w1280"))));
+        self.tvmaze_posters = Arc::new(posters::PosterCache::tvmaze(Some(dir.join("tvmaze"))));
         self.posters = Arc::new(posters::PosterCache::new(Some(dir)));
         self
     }
@@ -465,6 +468,7 @@ impl WebState {
 /// Builds the Axum router for `annatarr-web`.
 pub fn build_router(state: WebState) -> Router {
     html::routes()
+        .route("/posters/tvmaze/{*path}", get(posters::serve_tvmaze))
         .route("/posters/{file}", get(posters::serve::<false>))
         .route("/backdrops/{file}", get(posters::serve::<true>))
         .route("/api/v1/{*rest}", axum::routing::any(api_keys::proxy_api))
@@ -611,16 +615,52 @@ mod tests {
             }
         }
         async fn discovery_sources(&self) -> Result<Vec<Source>> {
-            Ok(vec![Source {
-                plugin: "test".into(),
-                feed: annatarr_core::plugin::discovery::Feed {
-                    id: "trending".into(),
-                    title: "Trending <today>".into(),
-                    media_type: "movie".into(),
+            Ok(vec![
+                Source {
+                    plugin: "test".into(),
+                    feed: annatarr_core::plugin::discovery::Feed {
+                        id: "trending".into(),
+                        title: "Trending <today>".into(),
+                        media_type: "movie".into(),
+                    },
                 },
-            }])
+                Source {
+                    plugin: "tvmaze".into(),
+                    feed: annatarr_core::plugin::discovery::Feed {
+                        id: "schedule".into(),
+                        title: "Airing today".into(),
+                        media_type: "show".into(),
+                    },
+                },
+                Source {
+                    plugin: "music-feed".into(),
+                    feed: annatarr_core::plugin::discovery::Feed {
+                        id: "top-albums".into(),
+                        title: "Top albums".into(),
+                        media_type: "music".into(),
+                    },
+                },
+            ])
         }
-        async fn discover(&self, _: &Source, page: u32) -> Result<Page> {
+        async fn discover(&self, source: &Source, page: u32) -> Result<Page> {
+            if source.feed.media_type == "show" {
+                return Ok(Page {
+                    items: vec![annatarr_core::plugin::discovery::Recommendation {
+                        title: "Severance".into(),
+                        year: Some(2022),
+                        overview: "Macrodata refinement.".into(),
+                        poster: Some(
+                            "https://static.tvmaze.com/uploads/images/medium_portrait/1/2.jpg"
+                                .into(),
+                        ),
+                        external_ids: vec![
+                            ("tvmaze_id".into(), "44933".into()),
+                            ("tvdb_id".into(), "371980".into()),
+                        ],
+                    }],
+                    next_page: None,
+                });
+            }
             Ok(Page {
                 items: vec![annatarr_core::plugin::discovery::Recommendation {
                     title: "Dune".into(),
@@ -1190,8 +1230,8 @@ mod tests {
         let html = String::from_utf8(response.into_body().collect().await?.to_bytes().to_vec())?;
         for expected in [
             "discover-banner",
-            "Trending &lt;today&gt;",
-            "&lt;Arrakis&gt;",
+            "Trending &#60;today&#62;",
+            "&#60;Arrakis&#62;",
             "/movies/match",
             "438631",
             "page=2",
@@ -1200,6 +1240,36 @@ mod tests {
             assert!(html.contains(expected), "missing {expected}");
         }
         assert!(!html.contains("untrusted.invalid"));
+        assert!(!html.contains("Top albums"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn discovery_show_feed_renders_tvmaze_poster_and_add_form() -> anyhow::Result<()> {
+        let app = setup_web_app().await;
+        let (cookie, csrf) = login_and_get_cookie_and_csrf(&app, "/").await;
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/discover?plugin=tvmaze&feed=schedule")
+                    .header(COOKIE, cookie)
+                    .body(axum::body::Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(response.into_body().collect().await?.to_bytes().to_vec())?;
+        for expected in [
+            "Severance",
+            r#"src="/posters/tvmaze/medium_portrait/1/2.jpg""#,
+            r#"action="/library/tv-shows/add""#,
+            r#"name="prop_tvmaze_id" value="44933""#,
+            r#"name="prop_tvdb_id" value="371980""#,
+            "Add to library",
+            &csrf,
+        ] {
+            assert!(html.contains(expected), "missing {expected}");
+        }
+        assert!(!html.contains("Top albums"));
         Ok(())
     }
 
@@ -1423,7 +1493,7 @@ mod tests {
         .unwrap();
         assert!(html.contains("October 2021"));
         assert!(html.contains("Release Date"));
-        assert!(html.contains("&lt;script&gt;"));
+        assert!(html.contains("&#60;script&#62;"));
         assert!(!html.contains("<script>"));
 
         // Fetch kino and saga pages and inspect rendered HTML + CSP
@@ -1469,7 +1539,7 @@ mod tests {
             assert!(html.contains("Movies"));
             assert!(!html.contains("<script>alert"));
             if path == "/library/movies" {
-                assert!(html.contains("&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;"));
+                assert!(html.contains("&#60;script&#62;alert(&#34;xss&#34;)&#60;/script&#62;"));
                 assert!(html.contains("collection posters"));
                 assert!(!html.contains("/delete\""));
                 assert!(!html.contains("/enrich\""));
@@ -1742,7 +1812,7 @@ mod tests {
             percent_encoding::NON_ALPHANUMERIC,
         );
         let preview = read(post(&format!("choice={choice}")).await.unwrap()).await;
-        assert!(preview.contains("155 min") && preview.contains("&lt;Arrakis&gt;"));
+        assert!(preview.contains("155 min") && preview.contains("&#60;Arrakis&#62;"));
         let token = preview
             .split_once(r#"name="confirm" value=""#)
             .unwrap()
@@ -2196,7 +2266,7 @@ mod tests {
             Some("no-store")
         );
         let html = String::from_utf8(resp.into_body().collect().await?.to_bytes().to_vec())?;
-        assert!(html.contains("Reader &lt;script&gt;"));
+        assert!(html.contains("Reader &#60;script&#62;"));
         assert!(!html.contains("<script>"));
         assert!(html.contains("Copy it now"));
 
@@ -2708,6 +2778,124 @@ mod tests {
             assert_eq!(resp.status(), StatusCode::OK);
             assert_eq!(hits.load(Ordering::SeqCst), 3);
         }
+
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tvmaze_poster_route_auth_validation_caching_and_404() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let payload = b"fake-tvmaze-jpeg".to_vec();
+        let payload_clone = payload.clone();
+        let upstream = Router::new().route(
+            "/{*path}",
+            get(move |Path(path): Path<String>| {
+                let hits = Arc::clone(&hits_clone);
+                let payload = payload_clone.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    if path.ends_with("missing.jpg") {
+                        return StatusCode::NOT_FOUND.into_response();
+                    }
+                    (StatusCode::OK, [(CONTENT_TYPE, "image/jpeg")], payload).into_response()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, upstream).await;
+        });
+
+        let dir = tempfile::tempdir()?;
+        let mut state = WebState::new(
+            Arc::new(UnixApiClient::new(dir.path().join("unused.sock"))),
+            WebAuthConfig {
+                username: "admin".to_owned(),
+                password: "test-password".to_owned(),
+                cookie_secure: false,
+            },
+        );
+        state.tvmaze_posters = Arc::new(posters::PosterCache::with_upstream(
+            format!("http://{addr}"),
+            Some(dir.path().join("tvmaze")),
+        ));
+        let app = build_router(state);
+
+        // Unauthenticated returns 401.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/posters/tvmaze/medium_portrait/1/2.jpg")
+                    .body(axum::body::Body::empty())?,
+            )
+            .await?;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        let (cookie, _) = login_and_get_cookie_and_csrf(&app, "/").await;
+
+        // Invalid extension and traversal return 400.
+        for bad in [
+            "/posters/tvmaze/medium_portrait/1/bad.svg",
+            "/posters/tvmaze/..%2Fsecret.jpg",
+            "/posters/tvmaze/medium_portrait/../1/2.jpg",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(bad)
+                        .header(COOKIE, &cookie)
+                        .body(axum::body::Body::empty())?,
+                )
+                .await?;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "path {bad}");
+        }
+
+        // Valid request fetches once and caches flat on disk.
+        for _ in 0..2 {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/posters/tvmaze/medium_portrait/1/2.jpg")
+                        .header(COOKIE, &cookie)
+                        .body(axum::body::Body::empty())?,
+                )
+                .await?;
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(
+                resp.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+                Some("image/jpeg")
+            );
+            assert_eq!(
+                resp.headers()
+                    .get("X-Content-Type-Options")
+                    .and_then(|v| v.to_str().ok()),
+                Some("nosniff")
+            );
+            let body = resp.into_body().collect().await?.to_bytes();
+            assert_eq!(body.as_ref(), payload.as_slice());
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+        }
+
+        // Upstream 404 returns 404.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/posters/tvmaze/medium_portrait/1/missing.jpg")
+                    .header(COOKIE, &cookie)
+                    .body(axum::body::Body::empty())?,
+            )
+            .await?;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
 
         server.abort();
         Ok(())

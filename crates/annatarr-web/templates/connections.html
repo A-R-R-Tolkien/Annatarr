@@ -1,0 +1,14 @@
+<h1>{{ title }}</h1>
+{% if let Some(msg) = status_message %}<p role="status">{{ msg }}</p>{% endif %}
+{% if clients_page %}
+<p>Enter the URL as seen by the Annatarr daemon. Include any reverse proxy path. Use HTTPS for remote servers.</p>
+{% if dry_run %}<p><strong>Dry run is on.</strong> You can test connections. Disable Dry run in <a href="/settings">Settings</a> to send downloads.</p>{% endif %}
+{% if !add_links.is_empty() %}<nav class="connection-actions">{% for link in add_links %}<a href="{{ link.0 }}">{{ link.1 }}</a>{% endfor %}</nav>{% endif %}
+{% else %}
+<p>Annatarr tests enabled indexers and RSS feeds when you save. Search is available without a media plugin.</p>
+<nav class="connection-actions"><a href="/indexers?add=nzbgeek">+ NZBGeek</a><a href="/indexers?add=newznab">+ Newznab</a><a href="/indexers?add=torznab">+ Torznab</a><a href="/indexers?add=rss">+ RSS / Atom feed</a></nav>
+{% endif %}
+{% for ext in external %}<p><strong>{{ ext.0 }}</strong> · {{ ext.1 }} · Managed in the configuration file</p>{% endfor %}
+{% if let Some(preset) = preset_editor %}<section class="card"><h2>Add {{ preset.0 }}</h2>{{ preset.1|safe }}</section>{% endif %}
+{% for item in managed %}<details class="card"><summary><strong>{{ item.name }}</strong> · {{ item.kind }} · {% if item.enabled %}Enabled{% else %}Disabled{% endif %}</summary>{{ item.editor_html|safe }}</details>{% endfor %}
+{% if let Some(defs) = definitions_html %}{{ defs|safe }}{% endif %}

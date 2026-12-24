@@ -8,6 +8,70 @@ fn is_client(kind: &str) -> bool {
     matches!(kind, "sabnzbd" | "qbittorrent")
 }
 
+struct SelectOption<'a> {
+    value: &'a str,
+    label: &'a str,
+    selected: bool,
+}
+
+#[derive(Template)]
+#[template(path = "connection-editor.html")]
+struct ConnectionEditorTemplate<'a> {
+    path: &'a str,
+    csrf: &'a str,
+    kind: &'a str,
+    editing: bool,
+    name: &'a str,
+    readonly: bool,
+    url_label: &'a str,
+    placeholder: &'a str,
+    url: &'a str,
+    is_qbit: bool,
+    username: &'a str,
+    is_rss: bool,
+    key_label: &'a str,
+    key_required: bool,
+    key_hint: &'a str,
+    cat_label: &'a str,
+    category: &'a str,
+    interval: u32,
+    is_client: bool,
+    method_options: Vec<SelectOption<'a>>,
+    cleanup_options: Vec<SelectOption<'a>>,
+    priority: u8,
+    enabled: bool,
+}
+
+struct ManagedConnectionView<'a> {
+    name: &'a str,
+    kind: &'a str,
+    enabled: bool,
+    editor_html: String,
+}
+
+#[derive(Template)]
+#[template(path = "connections.html")]
+struct ConnectionsPageTemplate<'a> {
+    title: &'a str,
+    status_message: Option<&'a str>,
+    clients_page: bool,
+    dry_run: bool,
+    add_links: Vec<(&'a str, &'a str)>,
+    external: Vec<(String, String)>,
+    preset_editor: Option<(String, String)>,
+    managed: Vec<ManagedConnectionView<'a>>,
+    definitions_html: Option<String>,
+}
+
+#[derive(Template)]
+#[template(path = "connection-result.html")]
+struct ConnectionResultTemplate<'a> {
+    message: &'a str,
+    path: &'a str,
+    categories: Vec<(String, String)>,
+    editor_html: Option<String>,
+}
+
 fn editor(s: &Spec, editing: bool, csrf: &str) -> String {
     let sab = s.kind == "sabnzbd";
     let qbit = s.kind == "qbittorrent";
@@ -18,145 +82,105 @@ fn editor(s: &Spec, editing: bool, csrf: &str) -> String {
     } else {
         "/indexers"
     };
-    let name = escape_html(&s.name);
-    let url = escape_html(&s.url);
-    let username = escape_html(&s.username);
-    let category = escape_html(&s.category);
-    let kind = escape_html(&s.kind);
-    let checked = if s.enabled { " checked" } else { "" };
-    let readonly = if editing || client { " readonly" } else { "" };
-    let label = if client {
+    let url_label = if client {
         "Base URL"
     } else if rss {
         "HTTPS feed URL"
     } else {
         "HTTPS API endpoint"
     };
-    let placeholder = if sab {
-        "http://localhost:8080"
-    } else if qbit {
+    let placeholder = if sab || qbit {
         "http://localhost:8080"
     } else if rss {
         "https://example.org/rss"
     } else {
         "https://example.org/api"
     };
-    let mut form = format!(
-        r#"<form class="connection" method="post" action="{path}">
-        <input type="hidden" name="_csrf" value="{csrf}">
-        <input type="hidden" name="kind" value="{kind}">
-        <input type="hidden" name="editing" value="{editing}">
-        <label>Name<input name="name" required maxlength="100" value="{name}"{readonly}></label>
-        <label>{label}<input name="url" type="url" required placeholder="{placeholder}" value="{url}"></label>"#
-    );
-    if qbit {
-        let _ = write!(
-            form,
-            r#"<label>Username<input name="username" required maxlength="128" value="{username}"></label>"#
-        );
-    }
-    if !rss {
-        let key_label = if qbit { "Password" } else { "API key" };
-        let hint = if editing {
-            if qbit {
-                "Leave blank to keep the saved password."
-            } else {
-                "Leave blank to keep the saved key."
-            }
-        } else if sab {
-            "Use the full API Key from SABnzbd → Config → General."
-        } else if qbit {
-            "qBittorrent WebUI password."
+    let key_label = if qbit { "Password" } else { "API key" };
+    let key_hint = if editing {
+        if qbit {
+            "Leave blank to keep the saved password."
         } else {
-            "Leave blank for public indexers."
-        };
-        let required = if client && !editing { " required" } else { "" };
-        let _ = write!(
-            form,
-            r#"<label>{key_label}<input type="password" name="key" autocomplete="new-password"{required}><small>{hint}</small></label>"#
-        );
-    }
-    if !qbit && !rss {
-        let cat = if sab {
-            "SABnzbd category (optional)"
-        } else {
-            "Category IDs (optional, comma-separated)"
-        };
-        let _ = write!(
-            form,
-            r#"<label>{cat}<input name="category" maxlength="128" value="{category}"></label>"#
-        );
-    }
-    let _ = write!(
-        form,
-        r#"<label>Poll interval in seconds<input name="interval" type="number" min="1" max="86400" required value="{}"></label>"#,
-        s.interval
-    );
-    if client {
-        let auto_label = if qbit {
-            "Automatic (hardlink)"
-        } else {
-            "Automatic (move)"
-        };
-        form.push_str(r#"<details><summary>Advanced import settings</summary><small>Applies when imports are enabled in Settings and imports.download_root is set in config.toml.</small><label>Method<select name="import_method">"#);
-        for (value, label, method) in [
+            "Leave blank to keep the saved key."
+        }
+    } else if sab {
+        "Use the full API Key from SABnzbd → Config → General."
+    } else if qbit {
+        "qBittorrent WebUI password."
+    } else {
+        "Leave blank for public indexers."
+    };
+    let cat_label = if sab {
+        "SABnzbd category (optional)"
+    } else {
+        "Category IDs (optional, comma-separated)"
+    };
+    let auto_label = if qbit {
+        "Automatic (hardlink)"
+    } else {
+        "Automatic (move)"
+    };
+    let method_options = if client {
+        [
             ("", "Use configuration (automatic by default)", None),
             ("auto", auto_label, Some(Method::Auto)),
             ("move", "Move", Some(Method::Move)),
             ("hardlink", "Hardlink", Some(Method::Hardlink)),
             ("copy", "Copy", Some(Method::Copy)),
-        ] {
-            let selected = if s.import_options.method == method {
-                " selected"
-            } else {
-                ""
-            };
-            let _ = write!(
-                form,
-                r#"<option value="{value}"{selected}>{label}</option>"#
-            );
-        }
-        form.push_str(r#"</select></label><label>After import<select name="import_cleanup">"#);
-        for (value, label, cleanup) in [
+        ]
+        .into_iter()
+        .map(|(value, label, method)| SelectOption {
+            value,
+            label,
+            selected: s.import_options.method == method,
+        })
+        .collect()
+    } else {
+        Vec::new()
+    };
+    let cleanup_options = if client {
+        [
             ("", "Use configuration or method default", None),
             ("false", "Keep originals", Some(false)),
             ("true", "Remove verified originals", Some(true)),
-        ] {
-            let selected = if s.import_options.cleanup == cleanup {
-                " selected"
-            } else {
-                ""
-            };
-            let _ = write!(
-                form,
-                r#"<option value="{value}"{selected}>{label}</option>"#
-            );
-        }
-        form.push_str("</select></label></details>");
-    } else if rss {
-        form.push_str(r#"<input type="hidden" name="priority" value="10">"#);
+        ]
+        .into_iter()
+        .map(|(value, label, cleanup)| SelectOption {
+            value,
+            label,
+            selected: s.import_options.cleanup == cleanup,
+        })
+        .collect()
     } else {
-        let _ = write!(
-            form,
-            r#"<label>Priority (lowest first)<input type="number" min="1" max="255" name="priority" required value="{}"></label>"#,
-            s.priority
-        );
+        Vec::new()
+    };
+    ConnectionEditorTemplate {
+        path,
+        csrf,
+        kind: &s.kind,
+        editing,
+        name: &s.name,
+        readonly: editing || client,
+        url_label,
+        placeholder,
+        url: &s.url,
+        is_qbit: qbit,
+        username: &s.username,
+        is_rss: rss,
+        key_label,
+        key_required: client && !editing,
+        key_hint,
+        cat_label,
+        category: &s.category,
+        interval: s.interval,
+        is_client: client,
+        method_options,
+        cleanup_options,
+        priority: s.priority,
+        enabled: s.enabled,
     }
-    let _ = write!(
-        form,
-        r#"<label class="switch"><input type="checkbox" name="enabled"{checked}> Enabled</label>
-        <div class="connection-actions"><button name="action" value="save">Save</button>
-        <button name="action" value="test" class="secondary">Test connection</button></div></form>"#
-    );
-    if editing {
-        let _ = write!(
-            form,
-            r#"<details><summary>Remove connection</summary><form method="post" action="{path}">
-        <input type="hidden" name="_csrf" value="{csrf}"><input type="hidden" name="name" value="{name}"><input type="hidden" name="kind" value="{kind}">
-        <button class="danger" name="action" value="remove">Remove {name} and saved credentials</button></form></details>"#
-        );
-    }
-    form
+    .render()
+    .expect("render connection editor")
 }
 
 pub(super) async fn page(
@@ -177,13 +201,11 @@ pub(super) async fn page(
     } else {
         "Indexers"
     };
-    let csrf = escape_html(&sess.csrf_token);
-    let mut html = format!("<h1>{title}</h1>");
-    match q.get("result").map(String::as_str) {
-        Some("saved") => html += "<p role=status>Connection saved.</p>",
-        Some("removed") => html += "<p role=status>Connection removed.</p>",
-        _ => {}
-    }
+    let status_message = match q.get("result").map(String::as_str) {
+        Some("saved") => Some("Connection saved."),
+        Some("removed") => Some("Connection removed."),
+        _ => None,
+    };
     let mut has_sab = false;
     let mut has_qbit = false;
     for (_, kind) in &list.external {
@@ -196,36 +218,24 @@ pub(super) async fn page(
     has_sab |= list.managed.iter().any(|s| s.kind == "sabnzbd");
     has_qbit |= list.managed.iter().any(|s| s.kind == "qbittorrent");
 
-    if clients_page {
-        html += "<p>Enter the URL as seen by the Annatarr daemon. Include any reverse proxy path. Use HTTPS for remote servers.</p>";
-        if state.api.health().await.is_ok_and(|h| h.dry_run) {
-            html += r#"<p><strong>Dry run is on.</strong> You can test connections. Disable Dry run in <a href="/settings">Settings</a> to send downloads.</p>"#;
-        }
-        let mut add_links = String::new();
+    let (dry_run, add_links) = if clients_page {
+        let dry_run = state.api.health().await.is_ok_and(|h| h.dry_run);
+        let mut links = Vec::new();
         if !has_sab {
-            add_links += r#"<a href="/download-clients?add=sabnzbd">+ SABnzbd</a>"#;
+            links.push(("/download-clients?add=sabnzbd", "+ SABnzbd"));
         }
         if !has_qbit {
-            add_links += r#"<a href="/download-clients?add=qbittorrent">+ qBittorrent</a>"#;
+            links.push(("/download-clients?add=qbittorrent", "+ qBittorrent"));
         }
-        if !add_links.is_empty() {
-            let _ = write!(html, r#"<nav class="connection-actions">{add_links}</nav>"#);
-        }
+        (dry_run, links)
     } else {
-        html += r#"<p>Annatarr tests enabled indexers and RSS feeds when you save. Search is available without a media plugin.</p>
-        <nav class="connection-actions"><a href="/indexers?add=nzbgeek">+ NZBGeek</a><a href="/indexers?add=newznab">+ Newznab</a><a href="/indexers?add=torznab">+ Torznab</a><a href="/indexers?add=rss">+ RSS / Atom feed</a></nav>"#;
-    }
-    for (name, kind) in list.external {
-        if clients_page != is_client(&kind) {
-            continue;
-        }
-        let _ = write!(
-            html,
-            "<p><strong>{}</strong> · {} · Managed in the configuration file</p>",
-            escape_html(&name),
-            escape_html(&kind)
-        );
-    }
+        (false, Vec::new())
+    };
+    let external = list
+        .external
+        .into_iter()
+        .filter(|(_, kind)| clients_page == is_client(kind))
+        .collect();
     let preset = q.get("add").map(String::as_str).or_else(|| {
         if clients_page && !has_sab {
             Some("sabnzbd")
@@ -233,8 +243,9 @@ pub(super) async fn page(
             None
         }
     });
-    if let Some(p @ ("nzbgeek" | "newznab" | "torznab" | "rss" | "sabnzbd" | "qbittorrent")) =
-        preset
+    let preset_editor = if let Some(
+        p @ ("nzbgeek" | "newznab" | "torznab" | "rss" | "sabnzbd" | "qbittorrent"),
+    ) = preset
         && (clients_page == is_client(p))
         && !(p == "sabnzbd" && has_sab)
         && !(p == "qbittorrent" && has_qbit)
@@ -256,26 +267,40 @@ pub(super) async fn page(
             category: String::new(),
             enabled: true,
         };
-        let _ = write!(
-            html,
-            r#"<section class="card"><h2>Add {}</h2>{}</section>"#,
-            if name.is_empty() { kind } else { name },
-            editor(&s, false, &csrf)
-        );
+        let heading = if name.is_empty() { kind } else { name };
+        Some((heading.to_owned(), editor(&s, false, &sess.csrf_token)))
+    } else {
+        None
+    };
+    let managed = list
+        .managed
+        .iter()
+        .filter(|s| clients_page == is_client(&s.kind))
+        .map(|s| ManagedConnectionView {
+            name: &s.name,
+            kind: &s.kind,
+            enabled: s.enabled,
+            editor_html: editor(s, true, &sess.csrf_token),
+        })
+        .collect();
+    let definitions_html = if !clients_page {
+        Some(definitions_panel(&state, &sess).await)
+    } else {
+        None
+    };
+    let html = ConnectionsPageTemplate {
+        title,
+        status_message,
+        clients_page,
+        dry_run,
+        add_links,
+        external,
+        preset_editor,
+        managed,
+        definitions_html,
     }
-    for s in list.managed.iter().filter(|s| clients_page == is_client(&s.kind)) {
-        let _ = write!(
-            html,
-            r#"<details class="card"><summary><strong>{}</strong> · {} · {}</summary>{}</details>"#,
-            escape_html(&s.name),
-            escape_html(&s.kind),
-            if s.enabled { "Enabled" } else { "Disabled" },
-            editor(s, true, &csrf)
-        );
-    }
-    if !clients_page {
-        html += &definitions_panel(&state, &sess).await;
-    }
+    .render()
+    .expect("render connections page");
     security_headers_html(
         StatusCode::OK,
         render_layout(&state, &sess, title, &html).await,
@@ -364,28 +389,14 @@ pub(super) async fn save(
         ))
         .into_response();
     }
-    let mut html = format!(
-        r#"<section class="card"><h2 role="status">{}</h2><p><a href="{}">Back to settings</a></p>"#,
-        escape_html(&reply.message),
-        uri.path()
-    );
-    if !reply.categories.is_empty() {
-        html += "<details><summary>Available categories</summary><ul>";
-        for (id, name) in reply.categories {
-            let _ = write!(
-                html,
-                "<li>{} · {}</li>",
-                escape_html(&id),
-                escape_html(&name)
-            );
-        }
-        html += "</ul></details>";
+    let html = ConnectionResultTemplate {
+        message: &reply.message,
+        path: uri.path(),
+        categories: reply.categories,
+        editor_html: (action != "remove").then(|| editor(&spec, editing, &sess.csrf_token)),
     }
-    if action != "remove" {
-        html += "<p>Re-enter any new credentials before saving. Saved credentials stay hidden.</p>";
-        html += &editor(&spec, editing, &escape_html(&sess.csrf_token));
-    }
-    html += "</section>";
+    .render()
+    .expect("render connection result");
     security_headers_html(
         if reply.success {
             StatusCode::OK

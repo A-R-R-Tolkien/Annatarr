@@ -1,0 +1,9 @@
+<section class="card"><h1>Missing</h1><p>Monitored titles with no matching files in scanned libraries. Partially collected titles are excluded.</p><table><thead><tr><th>Title</th><th>Library</th></tr></thead><tbody>
+{% if rows.is_empty() %}
+<tr><td colspan="2">No missing titles.</td></tr>
+{% else %}
+{% for row in rows %}
+<tr><td><a href="{{ row.href }}">{{ row.title }}</a></td><td>{{ row.library_slug }}</td></tr>
+{% endfor %}
+{% endif %}
+</tbody></table></section>

@@ -1,0 +1,31 @@
+<form class="connection" method="post" action="{{ path }}">
+  <input type="hidden" name="_csrf" value="{{ csrf }}">
+  <input type="hidden" name="kind" value="{{ kind }}">
+  <input type="hidden" name="editing" value="{{ editing }}">
+  <label>Name<input name="name" required maxlength="100" value="{{ name }}"{% if readonly %} readonly{% endif %}></label>
+  <label>{{ url_label }}<input name="url" type="url" required placeholder="{{ placeholder }}" value="{{ url }}"></label>
+  {% if is_qbit %}
+  <label>Username<input name="username" required maxlength="128" value="{{ username }}"></label>
+  {% endif %}
+  {% if !is_rss %}
+  <label>{{ key_label }}<input type="password" name="key" autocomplete="new-password"{% if key_required %} required{% endif %}><small>{{ key_hint }}</small></label>
+  {% endif %}
+  {% if !is_qbit && !is_rss %}
+  <label>{{ cat_label }}<input name="category" maxlength="128" value="{{ category }}"></label>
+  {% endif %}
+  <label>Poll interval in seconds<input name="interval" type="number" min="1" max="86400" required value="{{ interval }}"></label>
+  {% if is_client %}
+  <details><summary>Advanced import settings</summary><small>Applies when imports are enabled in Settings and imports.download_root is set in config.toml.</small><label>Method<select name="import_method">{% for opt in method_options %}<option value="{{ opt.value }}"{% if opt.selected %} selected{% endif %}>{{ opt.label }}</option>{% endfor %}</select></label><label>After import<select name="import_cleanup">{% for opt in cleanup_options %}<option value="{{ opt.value }}"{% if opt.selected %} selected{% endif %}>{{ opt.label }}</option>{% endfor %}</select></label></details>
+  {% else if is_rss %}
+  <input type="hidden" name="priority" value="10">
+  {% else %}
+  <label>Priority (lowest first)<input type="number" min="1" max="255" name="priority" required value="{{ priority }}"></label>
+  {% endif %}
+  <label class="switch"><input type="checkbox" name="enabled"{% if enabled %} checked{% endif %}> Enabled</label>
+  <div class="connection-actions"><button name="action" value="save">Save</button>
+  <button name="action" value="test" class="secondary">Test connection</button></div></form>
+{% if editing %}
+<details><summary>Remove connection</summary><form method="post" action="{{ path }}">
+  <input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="name" value="{{ name }}"><input type="hidden" name="kind" value="{{ kind }}">
+  <button class="danger" name="action" value="remove">Remove {{ name }} and saved credentials</button></form></details>
+{% endif %}

@@ -7,10 +7,12 @@ build: build-plugins
 	$(CARGO) build --workspace
 
 build-plugins:
-	$(CARGO) build -p sandbox-test-plugin --target wasm32-wasip2 --release
+	RUSTFLAGS="--remap-path-prefix=$(HOME)=/build/runner" $(CARGO) build -p sandbox-test-plugin --target wasm32-wasip2 --release
+	mkdir -p plugins/sandbox-test-plugin
+	cp crates/sandbox-test-plugin/plugin.toml plugins/sandbox-test-plugin/plugin.toml
 	cp target/wasm32-wasip2/release/sandbox_test_plugin.wasm plugins/sandbox-test-plugin/sandbox_test_plugin.wasm
 	@test -f "$(ANNATARR_PLUGINS_DIR)/Cargo.toml" || { echo "Missing annatar-plugins checkout at '$(ANNATARR_PLUGINS_DIR)' (set ANNATARR_PLUGINS_DIR to override)." >&2; exit 1; }
-	$(CARGO) build --manifest-path "$(ANNATARR_PLUGINS_DIR)/Cargo.toml" -p saga -p kino -p discovery --target wasm32-wasip2 --release
+	RUSTFLAGS="--remap-path-prefix=$(HOME)=/build/runner" $(CARGO) build --manifest-path "$(ANNATARR_PLUGINS_DIR)/Cargo.toml" -p saga -p kino -p discovery --target wasm32-wasip2 --release
 	@for plugin in saga kino discovery; do \
 		wasm="$${plugin//-/_}.wasm"; \
 		mkdir -p "plugins/$$plugin"; \

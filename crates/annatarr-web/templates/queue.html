@@ -1,0 +1,7 @@
+<div class="card"><h1>Download Queue &amp; History</h1>
+<table><thead><tr><th>Client</th><th>Title</th><th>State</th><th>Progress</th><th>Ref</th></tr></thead>
+<tbody>
+{% for row in rows %}
+<tr><td>{{ row.client_type }}</td><td>{{ row.title }}</td><td>{{ row.state }}</td><td>{{ row.progress }}%</td><td>{{ row.client_ref }}</td></tr>
+{% endfor %}
+</tbody></table></div>

@@ -1,0 +1,7 @@
+<div class="card"><h1>Grabs</h1>
+<table><thead><tr><th>Release</th><th>Media</th><th>Client</th><th>Ref</th><th>State</th><th>Dry Run</th><th>Updated</th></tr></thead>
+<tbody>
+{% for row in rows %}
+<tr><td>{{ row.release_title }}</td><td>{{ row.media_title }}</td><td>{{ row.client_type }}</td><td>{{ row.client_ref }}</td><td>{{ row.state }}</td><td>{% if row.dry_run %}yes{% else %}no{% endif %}</td><td>{{ row.updated_at }}</td></tr>
+{% endfor %}
+</tbody></table></div>

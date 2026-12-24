@@ -42,91 +42,88 @@ pub(super) async fn legacy(state: &WebState, key: &str) -> Option<String> {
         .map(|c| c.slug)
 }
 
-fn options(choices: &[(&str, &str)], current: &str) -> String {
-    choices
-        .iter()
-        .map(|(value, label)| {
-            let selected = if *value == current { " selected" } else { "" };
-            format!(
-                r#"<option value="{}"{selected}>{}</option>"#,
-                escape_html(value),
-                escape_html(label)
-            )
-        })
-        .collect()
+struct SelectOption<'a> {
+    value: &'a str,
+    label: &'a str,
+    selected: bool,
+}
+
+struct CatalogEditorRow<'a> {
+    id: i64,
+    name: &'a str,
+    slug: &'a str,
+    plugin_name: &'a str,
+    layout_options: Vec<SelectOption<'a>>,
+    quality_options: Vec<SelectOption<'a>>,
+    monitored: bool,
+    metadata_enabled: bool,
+    is_default: bool,
+}
+
+#[derive(Template)]
+#[template(path = "catalog-settings.html")]
+struct CatalogSettingsTemplate<'a> {
+    csrf: &'a str,
+    rows: Vec<CatalogEditorRow<'a>>,
+    plugin_options: Vec<SelectOption<'a>>,
 }
 
 pub(super) fn settings(rows: &[Catalog], plugins: &[LoadedPlugin], csrf: &str) -> String {
-    let mut html = String::from(
-        r#"<section class="card"><h1>Libraries</h1><p>Each library has its own titles, folders and defaults. Renaming a library keeps its URL.</p>"#,
-    );
-    for c in rows {
-        let Some(p) = plugins.iter().find(|p| p.name == c.plugin_name) else {
-            continue;
-        };
-        let name = escape_html(&c.name);
-        let slug = escape_html(&c.slug);
-        let id = c.id;
-        let layout = options(
-            &[
+    let editor_rows = rows
+        .iter()
+        .filter_map(|c| {
+            let p = plugins.iter().find(|p| p.name == c.plugin_name)?;
+            let layout_options = [
                 ("", "Plugin default"),
                 ("poster_grid", "Posters"),
                 ("cover_grid", "Covers"),
                 ("data_table", "Table"),
-            ],
-            &c.layout,
-        );
-        let mut qualities = vec![("", "Plugin default")];
-        qualities.extend(
-            p.schema
-                .qualities
-                .iter()
-                .map(|q| (q.label.as_str(), q.label.as_str())),
-        );
-        let quality = options(&qualities, &c.quality);
-        let checked = |b| if b { " checked" } else { "" };
-        let _ = write!(
-            html,
-            r#"<details class="library-editor"><summary>{name} · /library/{slug}</summary>
-        <form method="post" action="/libraries/manage">
-        <input type="hidden" name="_csrf" value="{csrf}"><input type="hidden" name="id" value="{id}">
-        <input type="hidden" name="plugin" value="{}">
-        <label>Library name<input name="name" value="{name}" maxlength="80" required></label>
-        <label>Default view<select name="layout">{layout}</select></label>
-        <label>Quality cutoff for new titles<select name="quality">{quality}</select></label>
-        <label><input type="checkbox" name="monitored"{}> Monitor new titles</label>
-        <label><input type="checkbox" name="metadata"{}> Enable metadata refresh</label>
-        <button>Save changes</button></form>"#,
-            escape_html(&c.plugin_name),
-            checked(c.monitored),
-            checked(c.metadata_enabled)
-        );
-        if !c.is_default {
-            let _ = write!(
-                html,
-                r#"<details><summary>Remove library</summary><form method="post" action="/libraries/manage">
-            <input type="hidden" name="_csrf" value="{csrf}"><input type="hidden" name="id" value="{id}">
-            <label>Only empty libraries can be removed. Files stay on disk. Type {name} to confirm.<input name="confirmation" required></label>
-            <button class="danger">Remove library</button></form></details>"#
-            );
-        }
-        html.push_str("</details>");
-    }
-    let choices = plugins
+            ]
+            .into_iter()
+            .map(|(value, label)| SelectOption {
+                value,
+                label,
+                selected: value == c.layout,
+            })
+            .collect();
+            let mut quality_options = vec![SelectOption {
+                value: "",
+                label: "Plugin default",
+                selected: c.quality.is_empty(),
+            }];
+            quality_options.extend(p.schema.qualities.iter().map(|q| SelectOption {
+                value: q.label.as_str(),
+                label: q.label.as_str(),
+                selected: q.label == c.quality,
+            }));
+            Some(CatalogEditorRow {
+                id: c.id,
+                name: &c.name,
+                slug: &c.slug,
+                plugin_name: &c.plugin_name,
+                layout_options,
+                quality_options,
+                monitored: c.monitored,
+                metadata_enabled: c.metadata_enabled,
+                is_default: c.is_default,
+            })
+        })
+        .collect();
+    let plugin_options = plugins
         .iter()
-        .map(|p| (p.name.as_str(), p.schema.display_name.as_str()))
-        .collect::<Vec<_>>();
-    let _ = write!(
-        html,
-        r#"<form id="new-library" class="library-editor" method="post" action="/libraries/manage">
-    <h2>Add library</h2><input type="hidden" name="_csrf" value="{csrf}">
-    <label>Name<input name="name" placeholder="Kids Movies" maxlength="80" required></label>
-    <label>Media plugin<select name="plugin">{}</select></label>
-    <input type="hidden" name="monitored" value="on"><input type="hidden" name="metadata" value="on">
-    <button>Create library</button></form></section>"#,
-        options(&choices, "")
-    );
-    html
+        .map(|p| SelectOption {
+            value: p.name.as_str(),
+            label: p.schema.display_name.as_str(),
+            selected: false,
+        })
+        .collect();
+    CatalogSettingsTemplate {
+        csrf,
+        rows: editor_rows,
+        plugin_options,
+    }
+    .render()
+    .expect("render catalog settings")
 }
 
 pub(super) async fn manage(

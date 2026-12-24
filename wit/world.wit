@@ -165,11 +165,22 @@ world discovery-plugin {
     export discover: func(feed-id: string, number: u32, responses: list<http-response>, state: list<u8>) -> discovery-step;
 }
 
+// Optional additive export for multi-provider discovery plugins.
+world filtered-discovery-plugin {
+    include discovery-plugin;
+    record filtered-feed {
+        id: string,
+        title: string,
+        media-type: string,
+    }
+    export list-feeds-for-hosts: func(allowed-hosts: list<string>) -> list<filtered-feed>;
+}
+
 // Standalone sidecar/asset providers (subtitles first; extensible for artwork/.nfo).
 // Never mutate media item properties or touch the filesystem directly.
 world sidecar-plugin {
     use types.{media-item};
-    use enrich.{http-response};
+    use enrich.{fetch-error};
 
     enum asset-kind {
         subtitle,
@@ -195,6 +206,11 @@ world sidecar-plugin {
         file-name: string,
         size-bytes: u64,
         opensubtitles-hash: option<string>,
+        napiprojekt-hash: option<string>,
+        shooter-hash: option<string>,
+        ed2k-hash: option<string>,
+        allowed-hosts: list<string>,
+        available-credentials: list<string>,
         existing: list<existing-sidecar>,
         requested-languages: list<string>,
         requested-kinds: list<asset-kind>,
@@ -205,7 +221,16 @@ world sidecar-plugin {
         url: string,                             // https only
         headers: list<tuple<string, string>>,    // host rejects auth-related headers
         body: option<list<u8>>,                  // POST only, bounded by host
-        credential: option<string>,              // name of a host-held secret
+        credentials: list<string>,               // names of host-held secrets
+        session-bearer: option<string>,          // dynamic JWT/bearer from a login round
+        cookies: list<tuple<string, string>>,    // dynamic cookies from Set-Cookie
+    }
+    record sidecar-http-response {
+        id: u32,
+        status: u16,
+        headers: list<tuple<string, string>>,
+        body: list<u8>,
+        error: option<fetch-error>,
     }
     record sidecar-need-more {
         requests: list<sidecar-http-request>,
@@ -227,7 +252,7 @@ world sidecar-plugin {
     export describe-sidecar: func() -> sidecar-capability;
     export fetch-sidecars: func(
         target: sidecar-target,
-        responses: list<http-response>,
+        responses: list<sidecar-http-response>,
         state: list<u8>,
     ) -> sidecar-step;
 }

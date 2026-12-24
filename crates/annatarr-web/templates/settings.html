@@ -1,0 +1,56 @@
+<h1>Settings</h1>
+{% if saved %}<p role="status">Settings saved.</p>{% endif %}
+{% if key_revoked %}<p role="status">API key revoked.</p>{% endif %}
+{% if key_deleted %}<p role="status">API key deleted.</p>{% endif %}
+{% if deleted %}<p role="status">Retained plugin data deleted.</p>{% endif %}
+{% if let Some(rt) = general %}
+<section class="card"><h2>General &amp; Imports</h2>
+<p>Changes apply live without restarting Annatarr. Security policy (<code>data_dir</code>, <code>api</code>, plugin grants, and <code>imports.download_root</code>) stays read-only in <code>config.toml</code>.</p>
+<form method="post" action="/settings/general">
+<input type="hidden" name="_csrf" value="{{ csrf }}">
+<label class="switch"><input type="checkbox" name="dry_run"{% if rt.dry_run %} checked{% endif %}> Dry run (evaluate candidates without sending grabs)</label>
+<label class="field-row">Max grabs per cycle<input name="max_grabs_per_cycle" type="number" min="1" max="1000" required value="{{ rt.max_grabs_per_cycle }}"></label>
+<label class="switch"><input type="checkbox" name="imports_enabled"{% if rt.imports_enabled %} checked{% endif %}> Enable completed download imports</label>
+<p><small>{% if let Some(root) = rt.download_root %}Read-only host download root: <code>{{ root }}</code> (change in <code>config.toml</code>).{% else %}Read-only host policy: set an absolute <code>imports.download_root</code> in <code>config.toml</code> and restart Annatarr before enabling imports.{% endif %}</small></p>
+<label class="field-row">Default import method<select name="imports_method">{% for opt in rt.method_options %}<option value="{{ opt.value }}"{% if opt.selected %} selected{% endif %}>{{ opt.label }}</option>{% endfor %}</select></label>
+<label class="switch"><input type="checkbox" name="imports_fallback_to_copy"{% if rt.imports_fallback_to_copy %} checked{% endif %}> Fall back to copy if hardlink/move fails</label>
+<button type="submit">Save general settings</button></form></section>
+{% else %}
+<p>Could not load general settings.</p>
+{% endif %}
+{{ plugin_panel|safe }}
+<script defer src="/static/plugin-updates.js" integrity="sha256-TSAooablPbRR7+993CEyfiWxElx7t6XdEtJLsuQjHJM="></script>
+<h2>Plugin settings</h2><p>Changes apply to future plugin calls across this installation. An item's own quality cutoff takes priority.</p>
+{% if no_plugins %}<p>No plugins are active. Enable a plugin in the configuration and restart Annatarr to use its library.</p>{% endif %}
+{% for card in plugin_cards %}
+<section class="card"><h2>{{ card.display_name }}</h2><form method="post" action="/settings/{{ card.plugin_name }}">
+<input type="hidden" name="_csrf" value="{{ csrf }}">
+{% for pref in card.prefs %}
+{% match pref %}
+{% when PluginPref::MetadataProviderLink(value) %}
+<input type="hidden" name="metadata_provider" value="{{ value }}"><a href="/metadata">Manage metadata providers</a>
+{% when PluginPref::Select { name, label, help, options } %}
+<label class="field-row">{{ label }}<select name="{{ name }}">{% for opt in options %}<option value="{{ opt.value }}"{% if opt.selected %} selected{% endif %}>{{ opt.label }}</option>{% endfor %}</select><small>{{ help }}</small></label>
+{% endmatch %}
+{% endfor %}
+<button type="submit">Save settings</button> <button class="secondary" name="_reset" value="true">Restore defaults</button></form></section>
+{% endfor %}
+{% match dormant %}
+{% when DormantState::Loaded(names) %}
+{% if !names.is_empty() %}
+<section class="card"><h2>Retained plugin data</h2><p>Keep this data to resume where you left off when you enable the plugin again.</p>
+{% for name in names %}
+<details><summary>{{ name }} · Review deletion</summary>
+<p><strong>Warning! This cannot be undone.</strong> Deleting data for {{ name }} permanently removes tracked titles, monitoring choices, library folder and file records, candidates, grab history and saved preferences. Back up the database first.</p>
+<p>Media files, configuration, shared releases and logs stay intact. Downloads already sent to a client will continue.</p>
+<form method="post" action="/settings/data/purge">
+<input type="hidden" name="_csrf" value="{{ csrf }}">
+<input type="hidden" name="name" value="{{ name }}">
+<label>Type <code>{{ name }}</code> to confirm <input name="confirmation" required autocomplete="off"></label>
+<button class="danger" type="submit">Permanently delete data for {{ name }}</button></form></details>
+{% endfor %}
+</section>
+{% endif %}
+{% when DormantState::Error %}<p>Could not load retained plugin data.</p>
+{% endmatch %}
+{{ api_keys_section|safe }}

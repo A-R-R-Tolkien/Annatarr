@@ -1,0 +1,10 @@
+<div class="card"><h1>Candidates</h1><p>To retry a failed download, check the client queue first, then choose Approve again.</p>
+<table><thead><tr><th>Release</th><th>Indexer</th><th>Plugin</th><th>Matched</th><th>Action</th><th>Reason</th><th>Parsed Details</th><th>Review</th></tr></thead>
+<tbody>
+{% for row in rows %}
+<tr><td>{{ row.release_title }}</td><td>{{ row.release_indexer }}</td><td>{{ row.plugin_name }}</td><td>{{ row.media_title }}</td><td><span class="badge">{{ row.action }}</span></td><td>{{ row.reason }}</td><td>{{ row.parsed_detail }}</td><td>
+  <form class="inline" method="post" action="/candidates/{{ row.id }}/approve"><input type="hidden" name="_csrf" value="{{ csrf }}"><button type="submit">Approve</button></form>
+  <form class="inline" method="post" action="/candidates/{{ row.id }}/reject"><input type="hidden" name="_csrf" value="{{ csrf }}"><button class="danger" type="submit">Reject</button></form>
+</td></tr>
+{% endfor %}
+</tbody></table></div>

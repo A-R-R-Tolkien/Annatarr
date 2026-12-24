@@ -143,10 +143,42 @@ pub fn validate_requests(plugin: &str, need: &SidecarNeedMore) -> Result<()> {
                 "plugin '{plugin}' sidecar request header exceeds bounds"
             );
         }
-        if let Some(cred) = &req.credential {
+        ensure!(
+            req.credentials.len() <= 8,
+            "plugin '{plugin}' sidecar request has too many credentials"
+        );
+        for cred in &req.credentials {
             ensure!(
                 !cred.is_empty() && cred.len() <= 128,
                 "plugin '{plugin}' sidecar request has invalid credential name"
+            );
+        }
+        if let Some(tok) = &req.session_bearer {
+            ensure!(
+                !tok.is_empty()
+                    && tok.len() <= 4096
+                    && !tok.contains('\r')
+                    && !tok.contains('\n'),
+                "plugin '{plugin}' sidecar request has invalid session bearer token"
+            );
+        }
+        ensure!(
+            req.cookies.len() <= 32,
+            "plugin '{plugin}' sidecar request has too many cookies"
+        );
+        for (k, v) in &req.cookies {
+            ensure!(
+                !k.is_empty()
+                    && k.len() <= 256
+                    && v.len() <= 4096
+                    && !k.contains('\r')
+                    && !k.contains('\n')
+                    && !k.contains(';')
+                    && !k.contains('=')
+                    && !v.contains('\r')
+                    && !v.contains('\n')
+                    && !v.contains(';'),
+                "plugin '{plugin}' sidecar request has invalid cookie"
             );
         }
     }
@@ -494,13 +526,19 @@ pub async fn fetch(
                         "POST" => HttpMethod::Post,
                         other => bail!("unsupported HTTP method '{other}'"),
                     };
+                    let mut creds_iter = r.credentials.into_iter();
+                    let credential = creds_iter.next();
+                    let extra_credentials = creds_iter.collect();
                     requests.push(HttpRequest {
                         id: r.id,
                         method,
                         url: r.url,
                         headers: r.headers,
                         body: r.body,
-                        credential: r.credential,
+                        credential,
+                        extra_credentials,
+                        session_bearer: r.session_bearer,
+                        cookies: r.cookies,
                     });
                 }
                 responses = fetcher.execute_all(&policy, requests).await;
@@ -525,16 +563,22 @@ pub async fn fetch_for_library_file(
         .await?
         .with_context(|| format!("library file {file_id} not found or not linked to media"))?;
 
-    let providers: Vec<Provider> = runtime
-        .sidecar_providers()
-        .into_iter()
-        .filter(|p| {
-            plugin_filter.is_none_or(|f| p.plugin == f)
-                && p.capability.media_types.contains(&ctx.media.media_type)
-                && p.capability.kinds.contains(&AssetKind::Subtitle)
-        })
-        .collect();
+    let want_embedded = plugin_filter.is_none() || plugin_filter == Some("embedded");
+    let providers: Vec<Provider> = if plugin_filter == Some("embedded") {
+        Vec::new()
+    } else {
+        runtime
+            .sidecar_providers()
+            .into_iter()
+            .filter(|p| {
+                plugin_filter.is_none_or(|f| p.plugin == f)
+                    && p.capability.media_types.contains(&ctx.media.media_type)
+                    && p.capability.kinds.contains(&AssetKind::Subtitle)
+            })
+            .collect()
+    };
     if let Some(filter) = plugin_filter
+        && filter != "embedded"
         && providers.is_empty()
     {
         bail!(
@@ -542,20 +586,75 @@ pub async fn fetch_for_library_file(
             ctx.media.media_type
         );
     }
-    if providers.is_empty() {
+    if providers.is_empty() && !want_embedded {
         return Ok(Vec::new());
     }
 
     let video_path = PathBuf::from(&ctx.file.file_path);
     let library_root = PathBuf::from(&ctx.file.library_path);
     let scan_path = video_path.clone();
-    let (hash, existing) = tokio::task::spawn_blocking(move || -> Result<_> {
-        let hash = compute_opensubtitles_hash(&scan_path)?;
+    let req_langs_for_mkv = requested_languages.to_vec();
+    let (hashes, mut existing, embedded_files) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let hashes = super::file_hashes::compute_file_hashes(&scan_path)?;
         let existing = scan_existing_sidecars(&scan_path)?;
-        Ok((hash, existing))
+        let embedded = if want_embedded {
+            super::mkv_subtitles::extract_embedded_subtitles(
+                &scan_path,
+                &req_langs_for_mkv,
+                &existing,
+            )?
+        } else {
+            Vec::new()
+        };
+        Ok((hashes, existing, embedded))
     })
     .await
     .context("sidecar local file inspection panicked")??;
+
+    let mut reports = Vec::with_capacity(providers.len() + usize::from(!embedded_files.is_empty()));
+    if !embedded_files.is_empty() {
+        let root = library_root.clone();
+        let vpath = video_path.clone();
+        let files_for_write = embedded_files.clone();
+        let written = tokio::task::spawn_blocking(move || {
+            write_sidecar_files(&root, &vpath, &files_for_write)
+        })
+        .await
+        .context("embedded sidecar write task panicked")??;
+        let mut written_paths = Vec::with_capacity(written.len());
+        for (sf, path) in embedded_files.iter().zip(written.iter()) {
+            let path_str = path.to_string_lossy().into_owned();
+            let _ = db
+                .upsert_sidecar_fetch(
+                    file_id,
+                    "embedded",
+                    asset_kind_str(sf.kind),
+                    sf.language.as_deref().unwrap_or(""),
+                    Some(&path_str),
+                    "downloaded",
+                    None,
+                )
+                .await;
+            existing.push(ExistingSidecar {
+                kind: sf.kind,
+                language: sf.language.clone(),
+                extension: sf.extension.clone(),
+                qualifiers: sf.qualifiers.clone(),
+            });
+            written_paths.push(path_str);
+        }
+        reports.push(SidecarFetchReport {
+            file_id,
+            file_path: ctx.file.file_path.clone(),
+            plugin: "embedded".into(),
+            status: "downloaded".into(),
+            written_paths,
+            error: None,
+        });
+    }
+    if providers.is_empty() {
+        return Ok(reports);
+    }
 
     let file_name = video_path
         .file_name()
@@ -565,7 +664,7 @@ pub async fn fetch_for_library_file(
     let props_val: serde_json::Value =
         serde_json::from_str(&ctx.media.properties_json).unwrap_or_else(|_| serde_json::json!({}));
 
-    let target = SidecarTarget {
+    let base_target = SidecarTarget {
         media_type: ctx.media.media_type.clone(),
         item: WitMediaItem {
             id: ctx.media.id as u64,
@@ -576,14 +675,23 @@ pub async fn fetch_for_library_file(
         entity_path: ctx.entity_path,
         file_name,
         size_bytes: ctx.file.size_bytes.max(0) as u64,
-        opensubtitles_hash: hash,
+        opensubtitles_hash: hashes.opensubtitles,
+        napiprojekt_hash: hashes.napiprojekt,
+        shooter_hash: hashes.shooter,
+        ed2k_hash: hashes.ed2k,
+        allowed_hosts: Vec::new(),
+        available_credentials: Vec::new(),
         existing,
         requested_languages: requested_languages.to_vec(),
         requested_kinds: vec![AssetKind::Subtitle],
     };
 
-    let mut reports = Vec::with_capacity(providers.len());
     for provider in providers {
+        let mut target = base_target.clone();
+        if let Some(policy) = runtime.sidecar_policy(&provider.plugin) {
+            target.allowed_hosts = policy.allow_hosts.into_iter().collect();
+            target.available_credentials = policy.credentials.into_keys().collect();
+        }
         match fetch(runtime, fetcher, &provider.plugin, &target).await {
             Ok(files) if files.is_empty() => {
                 let lang_key = requested_languages

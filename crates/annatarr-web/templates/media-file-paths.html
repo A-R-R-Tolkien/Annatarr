@@ -1,0 +1,1 @@
+<section class="card"><h2>File paths</h2><table><thead><tr><th>Path</th><th>Status</th><th>Video length</th><th>File details</th></tr></thead><tbody>{% for row in rows %}<tr><td><code>{{ row.path }}</code></td><td>Linked</td><td>{{ row.duration }}</td><td>{{ row.button_html|safe }}</td></tr>{% endfor %}</tbody></table></section>

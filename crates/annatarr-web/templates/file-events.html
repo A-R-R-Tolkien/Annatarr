@@ -1,0 +1,7 @@
+<div class="card"><h1>Observed File Events</h1>
+<table><thead><tr><th>Event</th><th>Path</th><th>Size</th><th>Detected</th></tr></thead>
+<tbody>
+{% for row in rows %}
+<tr><td>{{ row.event_type }}</td><td>{{ row.path }}</td><td>{{ row.size }}</td><td>{{ row.detected_at }}</td></tr>
+{% endfor %}
+</tbody></table></div>

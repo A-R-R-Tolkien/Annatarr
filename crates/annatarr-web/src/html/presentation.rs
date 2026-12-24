@@ -18,11 +18,74 @@ pub(super) async fn settings_page(
 fn plugin_type_label(kind: &annatarr_core::plugin::PluginType) -> String {
     use annatarr_core::plugin::PluginType;
     match kind {
-        PluginType::Media(label) => format!("Media ({})", escape_html(label)),
+        PluginType::Media(label) => format!("Media ({label})"),
         PluginType::Discovery => "Discovery".into(),
         PluginType::Sidecar => "Sidecar".into(),
         PluginType::Unknown => "Unknown".into(),
     }
+}
+
+struct UpdatedNotice<'a> {
+    name: &'a str,
+    version: Option<&'a str>,
+    config_path_differs: bool,
+}
+
+struct UpdatedAllNotice<'a> {
+    count: &'a str,
+    failed: usize,
+    config_path_differs: bool,
+}
+
+enum SnapshotState<'a> {
+    Checked {
+        checked_at: Option<&'a str>,
+        empty: bool,
+        can_update_all: bool,
+    },
+    Unchecked,
+    Error,
+}
+
+struct PluginRow {
+    name: String,
+    official: bool,
+    author: String,
+    plugin_type: String,
+    installed: String,
+    available: String,
+    status: String,
+    install_dialog_idx: Option<usize>,
+    can_update: bool,
+    can_reload: bool,
+    can_disable: bool,
+    has_actions: bool,
+}
+
+struct InstallDialog {
+    idx: usize,
+    name: String,
+    official: bool,
+    author: String,
+    description: String,
+    requested_hosts: Vec<String>,
+    requested_credentials: String,
+}
+
+#[derive(Template)]
+#[template(path = "plugin-panel.html")]
+struct PluginPanelTemplate<'a> {
+    checked: bool,
+    updated: Option<UpdatedNotice<'a>>,
+    updated_all: Option<UpdatedAllNotice<'a>>,
+    reloaded: Option<&'a str>,
+    installed: Option<&'a str>,
+    disabled: Option<&'a str>,
+    csrf: &'a str,
+    snapshot_state: SnapshotState<'a>,
+    rows: Vec<PluginRow>,
+    dialogs: Vec<InstallDialog>,
+    debug_assertions: bool,
 }
 
 async fn plugin_panel(
@@ -30,109 +93,21 @@ async fn plugin_panel(
     sess: &SessionEntry,
     query: &BTreeMap<String, String>,
 ) -> String {
-    let mut body = String::from(
-        r#"<section class="card" id="plugin-updates"><h2>Plugin updates</h2><div role="status">"#,
-    );
-    if query.contains_key("checked") {
-        body.push_str(r#"<p>Checked signed plugin catalog for updates.</p>"#);
-    }
-    if let Some(updated) = query.get("updated") {
-        let ver = query
-            .get("version")
-            .map(|v| format!(" {}", escape_html(v)))
-            .unwrap_or_default();
-        let path_note = if query.contains_key("config_path_differs") {
-            " Update its path in <code>config.toml</code> to the managed directory to keep this version across restarts."
-        } else {
-            ""
-        };
-        let _ = write!(
-            body,
-            r#"<p>Updated and hot-reloaded <code>{}</code>{ver}.{path_note}</p>"#,
-            escape_html(updated)
-        );
-    }
-    if let Some(updated_count) = query.get("updated_all") {
-        let failed_note = match query
-            .get("failed_all")
-            .and_then(|v| v.parse::<usize>().ok())
-        {
-            Some(n) if n > 0 => format!(" {n} plugin(s) failed to update."),
-            _ => String::new(),
-        };
-        let path_note = if query.contains_key("config_path_differs") {
-            " Update their paths in <code>config.toml</code> to the managed directory to keep these versions across restarts."
-        } else {
-            ""
-        };
-        let _ = write!(
-            body,
-            r#"<p>Updated and hot-reloaded {} plugin(s).{failed_note}{path_note}</p>"#,
-            escape_html(updated_count)
-        );
-    }
-    if let Some(reloaded) = query.get("reloaded") {
-        let _ = write!(
-            body,
-            r#"<p>Hot-reloaded <code>{}</code> from disk.</p>"#,
-            escape_html(reloaded)
-        );
-    }
-    if let Some(installed) = query.get("installed") {
-        let _ = write!(
-            body,
-            r#"<p>Installed and enabled <code>{}</code>.</p>"#,
-            escape_html(installed)
-        );
-    }
-    if let Some(disabled) = query.get("disabled") {
-        let _ = write!(
-            body,
-            r#"<p>Disabled and unloaded <code>{}</code>.</p>"#,
-            escape_html(disabled)
-        );
-    }
-    body.push_str("</div>");
-    let _ = write!(
-        body,
-        r#"<p>Check the signed plugin repository for newer versions and hot-reload updated plugins without restarting Annatarr.</p>
-        <form method="post" action="/settings/plugins/check-updates">
-        <input type="hidden" name="_csrf" value="{}">
-        <button type="submit">Check for updates</button></form>"#,
-        escape_html(&sess.csrf_token)
-    );
     let loaded_statuses = state.api.plugins().await.unwrap_or_default();
     let loaded_by_name: BTreeMap<&str, &annatarr_core::plugin::PluginStatus> = loaded_statuses
         .iter()
         .map(|s| (s.name.as_str(), s))
         .collect();
     let mut catalog_names = std::collections::BTreeSet::<String>::new();
-    let mut dialogs = String::new();
-    let mut table_rows = String::new();
-    match state.api.plugin_updates().await {
+    let mut rows = Vec::new();
+    let mut dialogs = Vec::new();
+    let snapshot_res = state.api.plugin_updates().await;
+    let snapshot_state = match &snapshot_res {
         Ok(snapshot) if snapshot.checked_at.is_some() => {
-            if let Some(ts) = snapshot.checked_at.as_deref() {
-                let escaped_ts = escape_html(ts);
-                let _ = write!(
-                    body,
-                    r#"<p><small>Last checked: <time datetime="{escaped_ts}">{escaped_ts}</time></small></p>"#
-                );
-            }
-            if snapshot.plugins.is_empty() && loaded_statuses.is_empty() {
-                body.push_str("<p>No plugins listed in the catalog.</p>");
-            } else if snapshot.plugins.iter().any(|p| p.can_update) {
-                let _ = write!(
-                    body,
-                    r#"<form method="post" action="/settings/plugins/update-all">
-                    <input type="hidden" name="_csrf" value="{}">
-                    <button type="submit">Update all &amp; hot-reload</button></form>"#,
-                    escape_html(&sess.csrf_token)
-                );
-            }
             for (idx, info) in snapshot.plugins.iter().enumerate() {
                 catalog_names.insert(info.name.clone());
                 let loaded = loaded_by_name.get(info.name.as_str()).copied();
-                let installed = info.installed_version.as_deref().unwrap_or("—");
+                let installed = info.installed_version.as_deref().unwrap_or("—").to_owned();
                 let status = if loaded.is_some_and(|s| s.disabled_due_to_errors) {
                     if info.status == "current" {
                         String::from("disabled (errors)")
@@ -142,120 +117,50 @@ async fn plugin_panel(
                 } else {
                     info.status.clone()
                 };
-                let official_badge = if info.official {
-                    r#" <span class="badge">Official</span>"#
+                let install_dialog_idx = if info.can_install {
+                    dialogs.push(InstallDialog {
+                        idx,
+                        name: info.name.clone(),
+                        official: info.official,
+                        author: info.author.clone(),
+                        description: info.description.clone(),
+                        requested_hosts: info.requested_hosts.clone(),
+                        requested_credentials: info.requested_credentials.join(", "),
+                    });
+                    Some(idx)
                 } else {
-                    ""
+                    None
                 };
-                let mut actions = Vec::new();
-                if info.can_install {
-                    let name = escape_html(&info.name);
-                    let csrf = escape_html(&sess.csrf_token);
-                    actions.push(format!(
-                        r#"<button type="button" commandfor="install-plugin-{idx}" command="show-modal">Install</button>"#
-                    ));
-                    let _ = write!(
-                        dialogs,
-                        r#"<dialog class="plugin-install-dialog" id="install-plugin-{idx}" aria-labelledby="install-title-{idx}"><div class="dialog-bar"><h2 id="install-title-{idx}">Install <code>{name}</code>{official_badge}</h2><button type="button" commandfor="install-plugin-{idx}" command="close" aria-label="Close">×</button></div><form method="post" action="/settings/plugins/{name}/install"><input type="hidden" name="_csrf" value="{csrf}"><div class="dialog-body">"#
-                    );
-                    if !info.author.is_empty() {
-                        let _ = write!(
-                            dialogs,
-                            "<p><small>Author: {}</small></p>",
-                            escape_html(&info.author)
-                        );
-                    }
-                    if !info.description.is_empty() {
-                        let _ = write!(
-                            dialogs,
-                            "<p><small>{}</small></p>",
-                            escape_html(&info.description)
-                        );
-                    }
-                    if info.requested_hosts.is_empty() {
-                        dialogs.push_str("<p><small>No outbound hosts requested.</small></p>");
+                let can_reload = loaded.is_some();
+                let has_actions = info.can_install || info.can_update || can_reload || info.can_disable;
+                rows.push(PluginRow {
+                    name: info.name.clone(),
+                    official: info.official,
+                    author: if info.author.is_empty() {
+                        "—".into()
                     } else {
-                        dialogs.push_str("<p><small>Approve outbound HTTPS hosts:</small></p>");
-                        for host in &info.requested_hosts {
-                            let h = escape_html(host);
-                            let _ = write!(
-                                dialogs,
-                                r#"<label class="switch"><input type="checkbox" name="host" value="{h}" checked> <code>{h}</code></label>"#
-                            );
-                        }
-                    }
-                    if !info.requested_credentials.is_empty() {
-                        let creds = info
-                            .requested_credentials
-                            .iter()
-                            .map(|c| escape_html(c))
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        let _ = write!(
-                            dialogs,
-                            "<p><small>Optional credentials: {creds} (TMDB can be saved under Metadata).</small></p>"
-                        );
-                    }
-                    if cfg!(debug_assertions) {
-                        dialogs.push_str(
-                            r#"<label class="switch"><input type="checkbox" name="force" value="true"> Force reinstall at same version (dev only)</label>"#,
-                        );
-                    }
-                    let _ = write!(
-                        dialogs,
-                        r#"</div><div class="dialog-buttons"><button type="button" class="secondary" commandfor="install-plugin-{idx}" command="close">Cancel</button><button type="submit">Install</button></div></form></dialog>"#
-                    );
-                }
-                if info.can_update {
-                    actions.push(format!(
-                        r#"<form method="post" action="/settings/plugins/{}/update"><input type="hidden" name="_csrf" value="{}"><button type="submit">Update &amp; hot-reload</button></form>"#,
-                        escape_html(&info.name),
-                        escape_html(&sess.csrf_token)
-                    ));
-                }
-                if loaded.is_some() {
-                    actions.push(format!(
-                        r#"<form method="post" action="/settings/plugins/{}/reload"><input type="hidden" name="_csrf" value="{}"><button class="secondary" type="submit">Reload</button></form>"#,
-                        escape_html(&info.name),
-                        escape_html(&sess.csrf_token)
-                    ));
-                }
-                if info.can_disable {
-                    actions.push(format!(
-                        r#"<form method="post" action="/settings/plugins/{}/disable"><input type="hidden" name="_csrf" value="{}"><button class="secondary" type="submit">Disable</button></form>"#,
-                        escape_html(&info.name),
-                        escape_html(&sess.csrf_token)
-                    ));
-                }
-                let action = if actions.is_empty() {
-                    String::from("—")
-                } else {
-                    format!(r#"<div class="plugin-actions">{}</div>"#, actions.join(""))
-                };
-                let author = if info.author.is_empty() {
-                    "—"
-                } else {
-                    info.author.as_str()
-                };
-                let _ = write!(
-                    table_rows,
-                    r#"<tr><td><code>{}</code>{official_badge}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{action}</td></tr>"#,
-                    escape_html(&info.name),
-                    escape_html(author),
-                    plugin_type_label(&info.plugin_type),
-                    escape_html(installed),
-                    escape_html(&info.available_version),
-                    escape_html(&status),
-                );
+                        info.author.clone()
+                    },
+                    plugin_type: plugin_type_label(&info.plugin_type),
+                    installed,
+                    available: info.available_version.clone(),
+                    status,
+                    install_dialog_idx,
+                    can_update: info.can_update,
+                    can_reload,
+                    can_disable: info.can_disable,
+                    has_actions,
+                });
+            }
+            SnapshotState::Checked {
+                checked_at: snapshot.checked_at.as_deref(),
+                empty: snapshot.plugins.is_empty() && loaded_statuses.is_empty(),
+                can_update_all: snapshot.plugins.iter().any(|p| p.can_update),
             }
         }
-        Ok(_) => {
-            body.push_str("<p><small>No update check run yet in this session.</small></p>");
-        }
-        Err(_) => {
-            body.push_str("<p>Could not load cached plugin update status.</p>");
-        }
-    }
+        Ok(_) => SnapshotState::Unchecked,
+        Err(_) => SnapshotState::Error,
+    };
     for status in &loaded_statuses {
         if catalog_names.contains(status.name.as_str()) {
             continue;
@@ -267,31 +172,103 @@ async fn plugin_panel(
         } else {
             "disabled"
         };
-        let author = if status.author.is_empty() {
-            "—"
-        } else {
-            status.author.as_str()
-        };
-        let _ = write!(
-            table_rows,
-            r#"<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td>—</td><td>—</td><td>{state_label}</td><td><div class="plugin-actions"><form method="post" action="/settings/plugins/{}/reload"><input type="hidden" name="_csrf" value="{}"><button class="secondary" type="submit">Reload</button></form></div></td></tr>"#,
-            escape_html(&status.name),
-            escape_html(author),
-            plugin_type_label(&status.plugin_type),
-            escape_html(&status.name),
-            escape_html(&sess.csrf_token),
-        );
+        rows.push(PluginRow {
+            name: status.name.clone(),
+            official: false,
+            author: if status.author.is_empty() {
+                "—".into()
+            } else {
+                status.author.clone()
+            },
+            plugin_type: plugin_type_label(&status.plugin_type),
+            installed: "—".into(),
+            available: "—".into(),
+            status: state_label.into(),
+            install_dialog_idx: None,
+            can_update: false,
+            can_reload: true,
+            can_disable: false,
+            has_actions: true,
+        });
     }
-    if !table_rows.is_empty() {
-        body.push_str(
-            r#"<table><thead><tr><th>Plugin</th><th>Author</th><th>Type</th><th>Installed</th><th>Available</th><th>Status</th><th>Action</th></tr></thead><tbody>"#,
-        );
-        body.push_str(&table_rows);
-        body.push_str("</tbody></table>");
-        body.push_str(&dialogs);
+    PluginPanelTemplate {
+        checked: query.contains_key("checked"),
+        updated: query.get("updated").map(|name| UpdatedNotice {
+            name: name.as_str(),
+            version: query.get("version").map(String::as_str),
+            config_path_differs: query.contains_key("config_path_differs"),
+        }),
+        updated_all: query.get("updated_all").map(|count| UpdatedAllNotice {
+            count: count.as_str(),
+            failed: query
+                .get("failed_all")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(0),
+            config_path_differs: query.contains_key("config_path_differs"),
+        }),
+        reloaded: query.get("reloaded").map(String::as_str),
+        installed: query.get("installed").map(String::as_str),
+        disabled: query.get("disabled").map(String::as_str),
+        csrf: &sess.csrf_token,
+        snapshot_state,
+        rows,
+        dialogs,
+        debug_assertions: cfg!(debug_assertions),
     }
-    body.push_str("</section>");
-    body
+    .render()
+    .expect("render plugin panel")
+}
+
+struct SelectOption<'a> {
+    value: &'a str,
+    label: &'a str,
+    selected: bool,
+}
+
+struct GeneralSettingsView<'a> {
+    dry_run: bool,
+    max_grabs_per_cycle: usize,
+    imports_enabled: bool,
+    download_root: Option<&'a str>,
+    method_options: Vec<SelectOption<'a>>,
+    imports_fallback_to_copy: bool,
+}
+
+enum PluginPref<'a> {
+    MetadataProviderLink(&'a str),
+    Select {
+        name: &'a str,
+        label: &'a str,
+        help: &'a str,
+        options: Vec<SelectOption<'a>>,
+    },
+}
+
+struct PluginSettingsCard<'a> {
+    display_name: &'a str,
+    plugin_name: &'a str,
+    prefs: Vec<PluginPref<'a>>,
+}
+
+enum DormantState {
+    Loaded(Vec<String>),
+    Error,
+}
+
+#[derive(Template)]
+#[template(path = "settings.html")]
+struct SettingsPageTemplate<'a> {
+    saved: bool,
+    key_revoked: bool,
+    key_deleted: bool,
+    deleted: bool,
+    csrf: &'a str,
+    general: Option<GeneralSettingsView<'a>>,
+    plugin_panel: String,
+    no_plugins: bool,
+    plugin_cards: Vec<PluginSettingsCard<'a>>,
+    dormant: DormantState,
+    api_keys_section: String,
 }
 
 pub(super) async fn render_settings_page(
@@ -303,172 +280,118 @@ pub(super) async fn render_settings_page(
     let Ok(plugins) = state.api.schemas().await else {
         return action_failed();
     };
-    let mut body = String::from("<h1>Settings</h1>");
-    if query.contains_key("saved") {
-        body.push_str("<p role=\"status\">Settings saved.</p>");
-    }
-    if query.contains_key("key_revoked") {
-        body.push_str("<p role=\"status\">API key revoked.</p>");
-    }
-    if query.contains_key("key_deleted") {
-        body.push_str("<p role=\"status\">API key deleted.</p>");
-    }
-    if query.contains_key("deleted") {
-        body.push_str(r#"<p role="status">Retained plugin data deleted.</p>"#);
-    }
-    match state.api.runtime_settings().await {
-        Ok(view) => {
-            let rt = &view.settings;
-            let dry_checked = if rt.dry_run { " checked" } else { "" };
-            let imp_checked = if rt.imports_enabled { " checked" } else { "" };
-            let fb_checked = if rt.imports_fallback_to_copy {
-                " checked"
-            } else {
-                ""
-            };
-            let root_note = match view.download_root.as_deref() {
-                Some(root) if view.download_root_configured => format!(
-                    "Read-only host download root: <code>{}</code> (change in <code>config.toml</code>).",
-                    escape_html(root)
-                ),
-                _ => "Read-only host policy: set an absolute <code>imports.download_root</code> in <code>config.toml</code> and restart Annatarr before enabling imports.".into(),
-            };
-            let _ = write!(
-                body,
-                r#"<section class="card"><h2>General &amp; Imports</h2>
-                <p>Changes apply live without restarting Annatarr. Security policy (<code>data_dir</code>, <code>api</code>, plugin grants, and <code>imports.download_root</code>) stays read-only in <code>config.toml</code>.</p>
-                <form method="post" action="/settings/general">
-                <input type="hidden" name="_csrf" value="{}">
-                <label class="switch"><input type="checkbox" name="dry_run"{dry_checked}> Dry run (evaluate candidates without sending grabs)</label>
-                <label class="field-row">Max grabs per cycle<input name="max_grabs_per_cycle" type="number" min="1" max="1000" required value="{}"></label>
-                <label class="switch"><input type="checkbox" name="imports_enabled"{imp_checked}> Enable completed download imports</label>
-                <p><small>{root_note}</small></p>
-                <label class="field-row">Default import method<select name="imports_method">"#,
-                escape_html(&sess.csrf_token),
-                rt.max_grabs_per_cycle
-            );
-            for (val, label, method) in [
-                (
-                    "auto",
-                    "Automatic (hardlink for torrents, move for NZBs)",
-                    annatarr_core::importer::Method::Auto,
-                ),
-                (
-                    "hardlink",
-                    "Hardlink",
-                    annatarr_core::importer::Method::Hardlink,
-                ),
-                ("move", "Move", annatarr_core::importer::Method::Move),
-                ("copy", "Copy", annatarr_core::importer::Method::Copy),
-            ] {
-                let selected = if rt.imports_method == method {
-                    " selected"
-                } else {
-                    ""
-                };
-                let _ = write!(body, r#"<option value="{val}"{selected}>{label}</option>"#);
-            }
-            let _ = write!(
-                body,
-                r#"</select></label>
-                <label class="switch"><input type="checkbox" name="imports_fallback_to_copy"{fb_checked}> Fall back to copy if hardlink/move fails</label>
-                <button type="submit">Save general settings</button></form></section>"#
-            );
+    let runtime_view = state.api.runtime_settings().await.ok();
+    let general = runtime_view.as_ref().map(|view| {
+        let rt = &view.settings;
+        let method_options = [
+            (
+                "auto",
+                "Automatic (hardlink for torrents, move for NZBs)",
+                annatarr_core::importer::Method::Auto,
+            ),
+            (
+                "hardlink",
+                "Hardlink",
+                annatarr_core::importer::Method::Hardlink,
+            ),
+            ("move", "Move", annatarr_core::importer::Method::Move),
+            ("copy", "Copy", annatarr_core::importer::Method::Copy),
+        ]
+        .into_iter()
+        .map(|(value, label, method)| SelectOption {
+            value,
+            label,
+            selected: rt.imports_method == method,
+        })
+        .collect();
+        GeneralSettingsView {
+            dry_run: rt.dry_run,
+            max_grabs_per_cycle: rt.max_grabs_per_cycle,
+            imports_enabled: rt.imports_enabled,
+            download_root: view
+                .download_root
+                .as_deref()
+                .filter(|_| view.download_root_configured),
+            method_options,
+            imports_fallback_to_copy: rt.imports_fallback_to_copy,
         }
-        Err(_) => body.push_str("<p>Could not load general settings.</p>"),
-    }
-    body.push_str(&plugin_panel(state, sess, query).await);
-    body.push_str(
-        r#"<script defer src="/static/plugin-updates.js" integrity="sha256-TSAooablPbRR7+993CEyfiWxElx7t6XdEtJLsuQjHJM="></script>"#,
-    );
-    body.push_str(
-        "<h2>Plugin settings</h2><p>Changes apply to future plugin calls across this installation. An item's own quality cutoff takes priority.</p>",
-    );
-    if plugins.is_empty() {
-        body.push_str("<p>No plugins are active. Enable a plugin in the configuration and restart Annatarr to use its library.</p>");
-    }
-    for plugin in plugins {
-        let schema = &plugin.schema;
-        if schema.settings.is_empty() {
-            continue;
-        }
-        let _ = write!(
-            body,
-            r#"<section class="card"><h2>{}</h2><form method="post" action="/settings/{}">
-            <input type="hidden" name="_csrf" value="{}">"#,
-            escape_html(&schema.display_name),
-            escape_html(&plugin.name),
-            escape_html(&sess.csrf_token)
-        );
-        for pref in &schema.settings {
-            let current = schema.values.get(&pref.name).unwrap_or(&pref.initial);
-            if pref.name == "metadata_provider" {
-                let _ = write!(
-                    body,
-                    r#"<input type="hidden" name="metadata_provider" value="{}"><a href="/metadata">Manage metadata providers</a>"#,
-                    escape_html(current)
-                );
-                continue;
+    });
+    let panel_html = plugin_panel(state, sess, query).await;
+    let no_plugins = plugins.is_empty();
+    let plugin_cards = plugins
+        .iter()
+        .filter(|p| !p.schema.settings.is_empty())
+        .map(|plugin| {
+            let schema = &plugin.schema;
+            let prefs = schema
+                .settings
+                .iter()
+                .map(|pref| {
+                    let current = schema
+                        .values
+                        .get(&pref.name)
+                        .unwrap_or(&pref.initial);
+                    if pref.name == "metadata_provider" {
+                        PluginPref::MetadataProviderLink(current.as_str())
+                    } else {
+                        let opts: Vec<&str> = if pref.kind == "toggle" {
+                            vec!["true", "false"]
+                        } else {
+                            pref.options.iter().map(String::as_str).collect()
+                        };
+                        let options = opts
+                            .into_iter()
+                            .map(|value| {
+                                let label = match value {
+                                    "true" => "Enabled",
+                                    "false" => "Disabled",
+                                    "none" => "None",
+                                    "provider" => "Provider default",
+                                    _ => value,
+                                };
+                                SelectOption {
+                                    value,
+                                    label,
+                                    selected: current == value,
+                                }
+                            })
+                            .collect();
+                        PluginPref::Select {
+                            name: &pref.name,
+                            label: &pref.label,
+                            help: &pref.help,
+                            options,
+                        }
+                    }
+                })
+                .collect();
+            PluginSettingsCard {
+                display_name: &schema.display_name,
+                plugin_name: &plugin.name,
+                prefs,
             }
-            let _ = write!(
-                body,
-                r#"<label class="field-row">{}<select name="{}">"#,
-                escape_html(&pref.label),
-                escape_html(&pref.name)
-            );
-            let options: Vec<&str> = if pref.kind == "toggle" {
-                vec!["true", "false"]
-            } else {
-                pref.options.iter().map(String::as_str).collect()
-            };
-            for value in options {
-                let label = match value {
-                    "true" => "Enabled",
-                    "false" => "Disabled",
-                    "none" => "None",
-                    "provider" => "Provider default",
-                    _ => value,
-                };
-                let _ = write!(
-                    body,
-                    r#"<option value="{}"{}>{}</option>"#,
-                    escape_html(value),
-                    if current == value { " selected" } else { "" },
-                    escape_html(label)
-                );
-            }
-            let _ = write!(
-                body,
-                "</select><small>{}</small></label>",
-                escape_html(&pref.help)
-            );
-        }
-        body.push_str(r#"<button type="submit">Save settings</button> <button class="secondary" name="_reset" value="true">Restore defaults</button></form></section>"#);
+        })
+        .collect();
+    let dormant = match state.api.dormant_plugins().await {
+        Ok(names) => DormantState::Loaded(names),
+        Err(_) => DormantState::Error,
+    };
+    let api_keys_section = api_keys::render_section(state, &sess.csrf_token, newly_created_key).await;
+    let body = SettingsPageTemplate {
+        saved: query.contains_key("saved"),
+        key_revoked: query.contains_key("key_revoked"),
+        key_deleted: query.contains_key("key_deleted"),
+        deleted: query.contains_key("deleted"),
+        csrf: &sess.csrf_token,
+        general,
+        plugin_panel: panel_html,
+        no_plugins,
+        plugin_cards,
+        dormant,
+        api_keys_section,
     }
-    match state.api.dormant_plugins().await {
-        Ok(names) if !names.is_empty() => {
-            body.push_str(r#"<section class="card"><h2>Retained plugin data</h2><p>Keep this data to resume where you left off when you enable the plugin again.</p>"#);
-            for name in names {
-                let name = escape_html(&name);
-                let _ = write!(
-                    body,
-                    r#"<details><summary>{name} · Review deletion</summary>
-                <p><strong>Warning! This cannot be undone.</strong> Deleting data for {name} permanently removes tracked titles, monitoring choices, library folder and file records, candidates, grab history and saved preferences. Back up the database first.</p>
-                <p>Media files, configuration, shared releases and logs stay intact. Downloads already sent to a client will continue.</p>
-                <form method="post" action="/settings/data/purge">
-                <input type="hidden" name="_csrf" value="{}">
-                <input type="hidden" name="name" value="{name}">
-                <label>Type <code>{name}</code> to confirm <input name="confirmation" required autocomplete="off"></label>
-                <button class="danger" type="submit">Permanently delete data for {name}</button></form></details>"#,
-                    escape_html(&sess.csrf_token)
-                );
-            }
-            body.push_str("</section>");
-        }
-        Err(_) => body.push_str("<p>Could not load retained plugin data.</p>"),
-        _ => {}
-    }
-    body.push_str(&api_keys::render_section(state, &sess.csrf_token, newly_created_key).await);
+    .render()
+    .expect("render settings");
     let page = render_layout(state, sess, "Plugin settings", &body).await;
     let mut resp = security_headers_html(StatusCode::OK, page);
     if newly_created_key.is_some() {
@@ -489,7 +412,10 @@ pub(super) async fn general_settings_action(
         return Redirect::to("/login").into_response();
     };
     if !verify_csrf(&fields, &sess.csrf_token) {
-        return security_headers_html(StatusCode::FORBIDDEN, "<h1>Invalid CSRF token</h1>".into());
+        return security_headers_html(
+            StatusCode::FORBIDDEN,
+            error_page("Invalid CSRF token", None, None),
+        );
     }
     let max_grabs_per_cycle = form_value(&fields, "max_grabs_per_cycle")
         .and_then(|v| v.trim().parse::<usize>().ok())
@@ -502,7 +428,11 @@ pub(super) async fn general_settings_action(
         _ => {
             return security_headers_html(
                 StatusCode::BAD_REQUEST,
-                r#"<h1>Invalid import method</h1><a href="/settings">Back to settings</a>"#.into(),
+                error_page(
+                    "Invalid import method",
+                    None,
+                    Some(("/settings", "Back to settings")),
+                ),
             );
         }
     };
@@ -514,11 +444,13 @@ pub(super) async fn general_settings_action(
         imports_fallback_to_copy: form_value(&fields, "imports_fallback_to_copy").is_some(),
     };
     if let Err(err) = state.api.save_runtime_settings(&next).await {
-        let msg = escape_html(&err.to_string());
+        let msg = err.to_string();
         return security_headers_html(
             StatusCode::BAD_REQUEST,
-            format!(
-                r#"<h1>Settings could not be saved</h1><p>{msg}</p><a href="/settings">Back to settings</a>"#
+            error_page(
+                "Settings could not be saved",
+                Some(&msg),
+                Some(("/settings", "Back to settings")),
             ),
         );
     }
@@ -534,14 +466,19 @@ pub(super) async fn check_plugin_updates_action(
         return Redirect::to("/login").into_response();
     };
     if !verify_csrf(&fields, &sess.csrf_token) {
-        return security_headers_html(StatusCode::FORBIDDEN, "<h1>Invalid CSRF token</h1>".into());
+        return security_headers_html(
+            StatusCode::FORBIDDEN,
+            error_page("Invalid CSRF token", None, None),
+        );
     }
     if let Err(err) = state.api.check_plugin_updates().await {
-        let msg = escape_html(&err.to_string());
+        let msg = err.to_string();
         return security_headers_html(
             StatusCode::BAD_GATEWAY,
-            format!(
-                r#"<h1>Could not check plugin updates</h1><p>{msg}</p><a href="/settings">Back to settings</a>"#
+            error_page(
+                "Could not check plugin updates",
+                Some(&msg),
+                Some(("/settings", "Back to settings")),
             ),
         );
     }
@@ -558,7 +495,10 @@ pub(super) async fn update_plugin_action(
         return Redirect::to("/login").into_response();
     };
     if !verify_csrf(&fields, &sess.csrf_token) {
-        return security_headers_html(StatusCode::FORBIDDEN, "<h1>Invalid CSRF token</h1>".into());
+        return security_headers_html(
+            StatusCode::FORBIDDEN,
+            error_page("Invalid CSRF token", None, None),
+        );
     }
     match state.api.update_plugin(&plugin).await {
         Ok(res) => {
@@ -576,11 +516,13 @@ pub(super) async fn update_plugin_action(
             .into_response()
         }
         Err(err) => {
-            let msg = escape_html(&err.to_string());
+            let msg = err.to_string();
             security_headers_html(
                 StatusCode::BAD_REQUEST,
-                format!(
-                    r#"<h1>Plugin update failed</h1><p>{msg}</p><a href="/settings">Back to settings</a>"#
+                error_page(
+                    "Plugin update failed",
+                    Some(&msg),
+                    Some(("/settings", "Back to settings")),
                 ),
             )
         }
@@ -596,7 +538,10 @@ pub(super) async fn update_all_plugins_action(
         return Redirect::to("/login").into_response();
     };
     if !verify_csrf(&fields, &sess.csrf_token) {
-        return security_headers_html(StatusCode::FORBIDDEN, "<h1>Invalid CSRF token</h1>".into());
+        return security_headers_html(
+            StatusCode::FORBIDDEN,
+            error_page("Invalid CSRF token", None, None),
+        );
     }
     match state.api.update_all_plugins().await {
         Ok(res) => {
@@ -610,11 +555,13 @@ pub(super) async fn update_all_plugins_action(
             Redirect::to(&url).into_response()
         }
         Err(err) => {
-            let msg = escape_html(&err.to_string());
+            let msg = err.to_string();
             security_headers_html(
                 StatusCode::BAD_GATEWAY,
-                format!(
-                    r#"<h1>Plugin update failed</h1><p>{msg}</p><a href="/settings">Back to settings</a>"#
+                error_page(
+                    "Plugin update failed",
+                    Some(&msg),
+                    Some(("/settings", "Back to settings")),
                 ),
             )
         }
@@ -631,7 +578,10 @@ pub(super) async fn install_plugin_action(
         return Redirect::to("/login").into_response();
     };
     if !verify_csrf(&fields, &sess.csrf_token) {
-        return security_headers_html(StatusCode::FORBIDDEN, "<h1>Invalid CSRF token</h1>".into());
+        return security_headers_html(
+            StatusCode::FORBIDDEN,
+            error_page("Invalid CSRF token", None, None),
+        );
     }
     let approved_hosts: Vec<String> = fields
         .iter()
@@ -658,11 +608,13 @@ pub(super) async fn install_plugin_action(
             Redirect::to(&format!("/settings?installed={name}")).into_response()
         }
         Err(err) => {
-            let msg = escape_html(&err.to_string());
+            let msg = err.to_string();
             security_headers_html(
                 StatusCode::BAD_REQUEST,
-                format!(
-                    r#"<h1>Plugin install failed</h1><p>{msg}</p><a href="/settings">Back to settings</a>"#
+                error_page(
+                    "Plugin install failed",
+                    Some(&msg),
+                    Some(("/settings", "Back to settings")),
                 ),
             )
         }
@@ -679,7 +631,10 @@ pub(super) async fn disable_plugin_action(
         return Redirect::to("/login").into_response();
     };
     if !verify_csrf(&fields, &sess.csrf_token) {
-        return security_headers_html(StatusCode::FORBIDDEN, "<h1>Invalid CSRF token</h1>".into());
+        return security_headers_html(
+            StatusCode::FORBIDDEN,
+            error_page("Invalid CSRF token", None, None),
+        );
     }
     match state.api.disable_plugin(&plugin).await {
         Ok(()) => {
@@ -688,11 +643,13 @@ pub(super) async fn disable_plugin_action(
             Redirect::to(&format!("/settings?disabled={name}")).into_response()
         }
         Err(err) => {
-            let msg = escape_html(&err.to_string());
+            let msg = err.to_string();
             security_headers_html(
                 StatusCode::BAD_REQUEST,
-                format!(
-                    r#"<h1>Could not disable plugin</h1><p>{msg}</p><a href="/settings">Back to settings</a>"#
+                error_page(
+                    "Could not disable plugin",
+                    Some(&msg),
+                    Some(("/settings", "Back to settings")),
                 ),
             )
         }
@@ -709,7 +666,10 @@ pub(super) async fn reload_plugin_action(
         return Redirect::to("/login").into_response();
     };
     if !verify_csrf(&fields, &sess.csrf_token) {
-        return security_headers_html(StatusCode::FORBIDDEN, "<h1>Invalid CSRF token</h1>".into());
+        return security_headers_html(
+            StatusCode::FORBIDDEN,
+            error_page("Invalid CSRF token", None, None),
+        );
     }
     match state.api.reload_plugin(&plugin).await {
         Ok(loaded) => {
@@ -720,11 +680,13 @@ pub(super) async fn reload_plugin_action(
             Redirect::to(&format!("/settings?reloaded={name}")).into_response()
         }
         Err(err) => {
-            let msg = escape_html(&err.to_string());
+            let msg = err.to_string();
             security_headers_html(
                 StatusCode::BAD_REQUEST,
-                format!(
-                    r#"<h1>Plugin reload failed</h1><p>{msg}</p><a href="/settings">Back to settings</a>"#
+                error_page(
+                    "Plugin reload failed",
+                    Some(&msg),
+                    Some(("/settings", "Back to settings")),
                 ),
             )
         }
@@ -740,7 +702,10 @@ pub(super) async fn purge_action(
         return Redirect::to("/login").into_response();
     };
     if !verify_csrf(&fields, &sess.csrf_token) {
-        return security_headers_html(StatusCode::FORBIDDEN, "<h1>Invalid CSRF token</h1>".into());
+        return security_headers_html(
+            StatusCode::FORBIDDEN,
+            error_page("Invalid CSRF token", None, None),
+        );
     }
     let name = form_value(&fields, "name").unwrap_or_default();
     let confirmation = form_value(&fields, "confirmation").unwrap_or_default();
@@ -748,8 +713,14 @@ pub(super) async fn purge_action(
         || name != confirmation
         || state.api.purge_plugin(&name, &confirmation).await.is_err()
     {
-        return security_headers_html(StatusCode::BAD_REQUEST,
-            r#"<h1>Deletion could not be confirmed</h1><a href="/settings">Check the inactive plugin name and try again</a>"#.into());
+        return security_headers_html(
+            StatusCode::BAD_REQUEST,
+            error_page(
+                "Deletion could not be confirmed",
+                None,
+                Some(("/settings", "Check the inactive plugin name and try again")),
+            ),
+        );
     }
     Redirect::to("/settings?deleted=1").into_response()
 }
@@ -764,7 +735,10 @@ pub(super) async fn settings_action(
         return Redirect::to("/login").into_response();
     };
     if !verify_csrf(&fields, &sess.csrf_token) {
-        return security_headers_html(StatusCode::FORBIDDEN, "<h1>Invalid CSRF token</h1>".into());
+        return security_headers_html(
+            StatusCode::FORBIDDEN,
+            error_page("Invalid CSRF token", None, None),
+        );
     }
     let values = if form_value(&fields, "_reset").as_deref() == Some("true") {
         fields
@@ -777,8 +751,11 @@ pub(super) async fn settings_action(
     if state.api.save_settings(&plugin, &values).await.is_err() {
         return security_headers_html(
             StatusCode::BAD_REQUEST,
-            r#"<h1>Settings could not be saved</h1><a href="/settings">Review plugin options</a>"#
-                .into(),
+            error_page(
+                "Settings could not be saved",
+                None,
+                Some(("/settings", "Review plugin options")),
+            ),
         );
     }
     Redirect::to("/settings?saved=1").into_response()
@@ -837,62 +814,96 @@ const MOVIE_OVERVIEW_FIELDS: &[&str] = &[
     "genres",
 ];
 
-fn push_metadata_field(entries: &mut String, field: &FieldDef, props: &serde_json::Value) {
+enum MetadataEntry<'a> {
+    Genres {
+        label: &'a str,
+        genres: Vec<String>,
+    },
+    Text {
+        label: &'a str,
+        value: String,
+    },
+}
+
+#[derive(Template)]
+#[template(path = "metadata-panel.html")]
+struct MetadataPanelTemplate<'a> {
+    panels: Vec<Vec<MetadataEntry<'a>>>,
+}
+
+fn build_metadata_entry<'a>(field: &'a FieldDef, props: &serde_json::Value) -> Option<MetadataEntry<'a>> {
     if field.name == "genres" {
         let genres = genre_values(props.get(&field.name));
-        if !genres.is_empty() {
-            let pills: String = genres
-                .iter()
-                .map(|g| format!(r#"<span class="genre-pill">{}</span>"#, escape_html(g)))
-                .collect();
-            let _ = write!(
-                entries,
-                r#"<dt>{}</dt><dd class="genre-pills">{pills}</dd>"#,
-                escape_html(&field.label)
-            );
-        }
-        return;
+        return (!genres.is_empty()).then_some(MetadataEntry::Genres {
+            label: &field.label,
+            genres,
+        });
     }
     let text = format_prop_for_display(props.get(&field.name));
-    if !text.is_empty() {
-        let _ = write!(
-            entries,
-            "<dt>{}</dt><dd>{}</dd>",
-            escape_html(&field.label),
-            escape_html(&text)
-        );
-    }
+    (!text.is_empty()).then_some(MetadataEntry::Text {
+        label: &field.label,
+        value: text,
+    })
 }
 
 pub(super) fn metadata(schema: &MediaSchema, props: &serde_json::Value) -> String {
-    let mut output = String::new();
+    let mut panels = Vec::new();
     for panel in schema
         .ui
         .sections
         .iter()
         .filter(|s| s.component == "metadata_panel")
     {
-        let mut entries = String::new();
+        let mut entries = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for field in fields(schema, &panel.fields) {
             seen.insert(field.name.as_str());
-            push_metadata_field(&mut entries, field, props);
+            if let Some(entry) = build_metadata_entry(field, props) {
+                entries.push(entry);
+            }
         }
         if schema.media_type == "movie" {
             for &key in MOVIE_OVERVIEW_FIELDS {
                 if seen.contains(key) {
                     continue;
                 }
-                if let Some(field) = schema.fields.iter().find(|f| f.name == key) {
-                    push_metadata_field(&mut entries, field, props);
+                if let Some(field) = schema.fields.iter().find(|f| f.name == key)
+                    && let Some(entry) = build_metadata_entry(field, props)
+                {
+                    entries.push(entry);
                 }
             }
         }
         if !entries.is_empty() {
-            let _ = write!(output, r#"<dl class="metadata">{entries}</dl>"#);
+            panels.push(entries);
         }
     }
-    output
+    if panels.is_empty() {
+        return String::new();
+    }
+    MetadataPanelTemplate { panels }
+        .render()
+        .expect("render metadata panel")
+}
+
+struct GridCard<'a> {
+    id: i64,
+    detail: &'a str,
+    image: String,
+    title: &'a str,
+    status: &'static str,
+    subtitle: String,
+    badges: Vec<String>,
+}
+
+#[derive(Template)]
+#[template(path = "media-grid.html")]
+struct MediaGridTemplate<'a> {
+    layout_class: &'static str,
+    plugin_name: &'a str,
+    csrf: &'a str,
+    enrich_enabled: bool,
+    cards: Vec<GridCard<'a>>,
 }
 
 pub(super) fn grid(
@@ -903,56 +914,52 @@ pub(super) fn grid(
     csrf: &str,
 ) -> String {
     let hints = &plugin.schema.ui.library;
-    let class = if layout == "cover_grid" {
+    let layout_class = if layout == "cover_grid" {
         "covers"
     } else {
         "posters"
     };
-    let mut html = format!(r#"<div class="collection {class}">"#);
-    for (idx, item) in items.iter().enumerate() {
-        let props: serde_json::Value =
-            serde_json::from_str(&item.properties_json).unwrap_or_default();
-        let value = |key: &str| escape_html(&format_prop_for_display(props.get(key)));
-        let subtitle = hints
-            .subtitle
-            .as_ref()
-            .map(|k| value(k))
-            .unwrap_or_default();
-        let name = escape_html(&plugin.name);
-        let title = escape_html(&item.title);
-        let detail = &paths[&item.id];
-        let image = dashboard::artwork_with_loading(item, idx >= 12);
-        let id = item.id;
-        let status = if item.monitored != 0 {
-            "Monitored"
-        } else {
-            "Paused"
-        };
-        let _ = write!(
-            html,
-            r#"<article><a class="tile" href="{detail}">{image}<strong>{title}</strong><small>{status} {subtitle}</small></a>"#
-        );
-        for key in &hints.badges {
-            let text = value(key);
-            if !text.is_empty() {
-                let _ = write!(html, r#"<span class="badge">{text}</span> "#);
+    let cards = items
+        .iter()
+        .enumerate()
+        .map(|(idx, item)| {
+            let props: serde_json::Value =
+                serde_json::from_str(&item.properties_json).unwrap_or_default();
+            let subtitle = hints
+                .subtitle
+                .as_ref()
+                .map(|k| format_prop_for_display(props.get(k)))
+                .unwrap_or_default();
+            let badges = hints
+                .badges
+                .iter()
+                .map(|k| format_prop_for_display(props.get(k)))
+                .filter(|t| !t.is_empty())
+                .collect();
+            GridCard {
+                id: item.id,
+                detail: paths[&item.id].as_str(),
+                image: dashboard::artwork_with_loading(item, idx >= 12),
+                title: &item.title,
+                status: if item.monitored != 0 {
+                    "Monitored"
+                } else {
+                    "Paused"
+                },
+                subtitle,
+                badges,
             }
-        }
-        let _ = write!(
-            html,
-            r#"<div class="actions"><a href="{detail}">Details</a>"#
-        );
-        if layout == "cover_grid" && plugin.enrich_enabled {
-            let _ = write!(
-                html,
-                r#"<form method="post" action="/library/{name}/{id}/enrich"><input type="hidden" name="_csrf" value="{}"><button class="secondary">Refresh metadata</button></form>"#,
-                escape_html(csrf)
-            );
-        }
-        html.push_str("</div></article>");
+        })
+        .collect();
+    MediaGridTemplate {
+        layout_class,
+        plugin_name: &plugin.name,
+        csrf,
+        enrich_enabled: layout == "cover_grid" && plugin.enrich_enabled,
+        cards,
     }
-    html.push_str("</div>");
-    html
+    .render()
+    .expect("render media grid")
 }
 
 fn validate_youtube_id(raw: &str) -> Option<&str> {
@@ -964,6 +971,13 @@ fn validate_youtube_id(raw: &str) -> Option<&str> {
     .then_some(id)
 }
 
+#[derive(Template)]
+#[template(path = "trailer.html")]
+struct TrailerTemplate<'a> {
+    id: &'a str,
+    title: &'a str,
+}
+
 pub(super) fn trailer(props: &serde_json::Value, title: &str) -> String {
     let raw = props["youtube_trailer_id"]
         .as_str()
@@ -971,10 +985,15 @@ pub(super) fn trailer(props: &serde_json::Value, title: &str) -> String {
     let Some(id) = raw.and_then(validate_youtube_id) else {
         return String::new();
     };
-    format!(
-        r#"<section class="card trailer"><h2>Trailer</h2><div class="trailer-frame"><iframe src="https://www.youtube-nocookie.com/embed/{id}" title="{} trailer" loading="lazy" referrerpolicy="strict-origin-when-cross-origin" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowfullscreen></iframe></div></section>"#,
-        escape_html(title)
-    )
+    TrailerTemplate { id, title }
+        .render()
+        .expect("render trailer")
+}
+
+#[derive(Template)]
+#[template(path = "backdrop.html")]
+struct BackdropTemplate<'a> {
+    file: &'a str,
 }
 
 pub(super) fn backdrop(props: &serde_json::Value) -> String {
@@ -990,44 +1009,80 @@ pub(super) fn backdrop(props: &serde_json::Value) -> String {
     else {
         return String::new();
     };
-    format!(r#"<div class="backdrop"><img src="/backdrops/{file}" alt=""></div>"#)
+    BackdropTemplate { file }
+        .render()
+        .expect("render backdrop")
+}
+
+struct ScoreItem {
+    source: &'static str,
+    score: String,
+    votes: Option<u64>,
+}
+
+#[derive(Template)]
+#[template(path = "review-scores.html")]
+struct ReviewScoresTemplate {
+    scores: Vec<ScoreItem>,
+    has_reviews: bool,
+}
+
+struct ReviewItem<'a> {
+    author: &'a str,
+    text: &'a str,
+}
+
+#[derive(Template)]
+#[template(path = "review-list.html")]
+struct ReviewListTemplate<'a> {
+    reviews: Vec<ReviewItem<'a>>,
 }
 
 pub(super) fn reviews(props: &serde_json::Value) -> (String, String) {
-    let mut scores = String::new();
+    let mut scores = Vec::new();
     for (key, source) in [("tmdb_rating", "TMDB"), ("imdb_rating", "IMDb")] {
         if let Some(score) = props[key].as_f64().filter(|v| *v > 0.0 && *v <= 10.0) {
-            let _ = write!(scores, r#"<span><b>{source}</b> {score:.1}/10</span>"#);
-            if key == "tmdb_rating" {
-                if let Some(n) = props["tmdb_votes"].as_u64().filter(|n| *n > 0) {
-                    let _ = write!(scores, "<small>{n} votes</small>");
-                }
-            }
+            let votes = if key == "tmdb_rating" {
+                props["tmdb_votes"].as_u64().filter(|n| *n > 0)
+            } else {
+                None
+            };
+            scores.push(ScoreItem {
+                source,
+                score: format!("{score:.1}"),
+                votes,
+            });
         }
     }
-    let mut excerpts = String::new();
-    if let Some(rows) = props["tmdb_reviews"].as_array() {
-        for row in rows.iter().take(3) {
-            if let Some((author, text)) = row.as_str().and_then(|s| s.split_once('\n')) {
-                let _ = write!(
-                    excerpts,
-                    "<article><strong>{}</strong><p>{}</p></article>",
-                    escape_html(author),
-                    escape_html(text)
-                );
-            }
+    let review_items: Vec<ReviewItem<'_>> = props["tmdb_reviews"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(3)
+        .filter_map(|row| row.as_str().and_then(|s| s.split_once('\n')))
+        .map(|(author, text)| ReviewItem { author, text })
+        .collect();
+    let has_reviews = !review_items.is_empty();
+    let excerpts = if has_reviews {
+        ReviewListTemplate {
+            reviews: review_items,
         }
-    }
-    if !excerpts.is_empty() {
-        scores.push_str(r##"<a href="#reviews">Read reviews ↓</a>"##);
-        excerpts = format!(
-            r#"<section class="card review-list"><h2>TMDB reviews</h2>{excerpts}</section>"#
-        );
-    }
-    if !scores.is_empty() {
-        scores = format!(r#"<div class="scores">{scores}</div>"#);
-    }
-    (scores, excerpts)
+        .render()
+        .expect("render review list")
+    } else {
+        String::new()
+    };
+    let scores_html = if !scores.is_empty() || has_reviews {
+        ReviewScoresTemplate {
+            scores,
+            has_reviews,
+        }
+        .render()
+        .expect("render review scores")
+    } else {
+        String::new()
+    };
+    (scores_html, excerpts)
 }
 
 #[test]
@@ -1038,7 +1093,7 @@ fn review_content_and_backdrop_are_validated() {
     assert!(backdrop(&props).contains("/backdrops/scene.jpg"));
     let (scores, text) = reviews(&props);
     assert!(scores.contains("8.6/10"));
-    assert!(text.contains("&lt;script&gt;"));
+    assert!(text.contains("&#60;script&#62;") && !text.contains("<script>"));
 }
 
 fn parse_credits(props: &serde_json::Value) -> (Vec<(String, String, Option<String>, String)>, Vec<(String, String, Option<String>, String)>) {
@@ -1068,6 +1123,19 @@ fn parse_credits(props: &serde_json::Value) -> (Vec<(String, String, Option<Stri
     (cast, crew)
 }
 
+struct OverviewPerson {
+    name: String,
+    role: String,
+    photo: Option<String>,
+    initial: String,
+}
+
+#[derive(Template)]
+#[template(path = "overview-credits.html")]
+struct OverviewCreditsTemplate {
+    people: Vec<OverviewPerson>,
+}
+
 pub(super) fn overview_credits(props: &serde_json::Value) -> String {
     let (cast, crew) = parse_credits(props);
     if cast.is_empty() && crew.is_empty() {
@@ -1075,20 +1143,20 @@ pub(super) fn overview_credits(props: &serde_json::Value) -> String {
     }
     let cast_take = cast.len().min(4).max(6usize.saturating_sub(crew.len())).min(cast.len());
     let crew_take = 6usize.saturating_sub(cast_take).min(crew.len());
-    let mut cards = String::new();
-    for (name, role, photo, initial) in cast.into_iter().take(cast_take).chain(crew.into_iter().take(crew_take)) {
-        let art = match photo {
-            Some(file) => format!(r#"<img src="/posters/{file}" loading="lazy" alt="">"#),
-            None => format!(r#"<span aria-hidden="true">{}</span>"#, escape_html(&initial)),
-        };
-        let _ = write!(
-            cards,
-            "<article>{art}<strong>{}</strong><small>{}</small></article>",
-            escape_html(&name),
-            escape_html(&role)
-        );
-    }
-    format!(r#"<section class="overview-credits"><h2>Cast &amp; crew</h2><div class="overview-people">{cards}</div></section>"#)
+    let people = cast
+        .into_iter()
+        .take(cast_take)
+        .chain(crew.into_iter().take(crew_take))
+        .map(|(name, role, photo, initial)| OverviewPerson {
+            name,
+            role,
+            photo,
+            initial,
+        })
+        .collect();
+    OverviewCreditsTemplate { people }
+        .render()
+        .expect("render overview credits")
 }
 
 pub(super) fn credits(props: &serde_json::Value) -> String {
@@ -1215,7 +1283,7 @@ fn overview_credits_caps_at_six_and_escapes() {
     assert!(html.contains(r#"<section class="overview-credits"><h2>Cast &amp; crew</h2>"#));
     assert_eq!(html.matches("<article>").count(), 6);
     assert!(html.contains(">ML</span>"));
-    assert!(html.contains("Elena &amp; Novak"));
+    assert!(html.contains("Elena &#38; Novak"));
     assert!(html.contains("/posters/dir.jpg"));
     assert!(!html.contains("Extra Actor"));
     assert!(!html.contains("bad.jpg"));
@@ -1230,7 +1298,7 @@ fn trailer_validates_youtube_id_and_escapes_title() {
         "A & <B>",
     );
     assert!(valid.contains(r#"src="https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ""#));
-    assert!(valid.contains(r#"title="A &amp; &lt;B&gt; trailer""#));
+    assert!(valid.contains(r#"title="A &#38; &#60;B&#62; trailer""#));
 
     let fallback = trailer(&serde_json::json!({"trailer_id": " _aBc-123456 "}), "Film");
     assert!(fallback.contains(r#"embed/_aBc-123456""#));

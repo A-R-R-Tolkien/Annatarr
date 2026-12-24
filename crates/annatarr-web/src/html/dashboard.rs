@@ -36,18 +36,42 @@ pub(super) fn icon(key: &str) -> String {
     )
 }
 
-fn link(href: &str, symbol: &str, label: &str, count: Option<i64>, active: bool) -> String {
-    let attr = if active {
-        r#" aria-current="page""#
-    } else {
-        ""
-    };
-    let number = count.map(|v| format!("<b>{v}</b>")).unwrap_or_default();
-    format!(
-        r#"<a href="{href}"{attr}>{}{}{number}</a>"#,
-        icon(symbol),
-        escape_html(label)
-    )
+struct NavLink<'a> {
+    href: String,
+    icon: String,
+    label: &'a str,
+    count: Option<i64>,
+    active: bool,
+}
+
+struct NavEntry<'a> {
+    label: &'a str,
+    href: Option<&'a str>,
+    active: bool,
+    count: Option<i64>,
+}
+
+struct NavGroup<'a> {
+    label: &'a str,
+    icon: String,
+    open: bool,
+    entries: Vec<NavEntry<'a>>,
+}
+
+#[derive(Template)]
+#[template(path = "nav.html")]
+struct NavTemplate<'a> {
+    top_links: Vec<NavLink<'a>>,
+    folder_icon: String,
+    libraries: Vec<NavLink<'a>>,
+    requests_link: Option<NavLink<'a>>,
+    groups: Vec<NavGroup<'a>>,
+}
+
+#[derive(Template)]
+#[template(path = "topbar-search.html")]
+struct TopbarSearchTemplate {
+    icon: String,
 }
 
 fn topbar_search(
@@ -55,10 +79,11 @@ fn topbar_search(
     _plugins: &[LoadedPlugin],
     _summary: Option<&LibrarySummary>,
 ) -> String {
-    format!(
-        r#"<form class="topbar-search" method="get" action="/find" role="search"><label>{}<input type="search" name="q" maxlength="256" placeholder="Search media…" aria-label="Search media" required></label></form>"#,
-        icon("search")
-    )
+    TopbarSearchTemplate {
+        icon: icon("search"),
+    }
+    .render()
+    .expect("render topbar search")
 }
 
 pub(super) fn shell(
@@ -68,50 +93,52 @@ pub(super) fn shell(
     plugins: &[LoadedPlugin],
     summary: Option<&LibrarySummary>,
 ) -> String {
-    let mut nav = link("/", "home", "Dashboard", None, title == "Dashboard");
+    let mut top_links = vec![NavLink {
+        href: "/".into(),
+        icon: icon("home"),
+        label: "Dashboard",
+        count: None,
+        active: title == "Dashboard",
+    }];
     if summary.is_some_and(|s| s.has_discovery) {
-        nav.push_str(&link(
-            "/discover",
-            "compass",
-            "Discover",
-            None,
-            title == "Discover",
-        ));
+        top_links.push(NavLink {
+            href: "/discover".into(),
+            icon: icon("compass"),
+            label: "Discover",
+            count: None,
+            active: title == "Discover",
+        });
     }
-    nav.push_str(&link(
-        "/calendar",
-        "calendar",
-        "Calendar",
-        None,
-        title == "Calendar",
-    ));
-    if !plugins.is_empty() {
-        let _ = write!(
-            nav,
-            "<details open><summary>{}Library</summary>",
-            icon("folder")
-        );
-        for p in &catalog::project(plugins, summary) {
-            nav.push_str(&link(
-                &format!("/library/{}", escape_html(&p.name)),
-                &p.schema.ui.icon,
-                &p.schema.display_name,
-                summary.map(|s| s.counts.get(&p.name).copied().unwrap_or(0)),
-                title == p.schema.display_name,
-            ));
-        }
-        nav.push_str(r#"<a href="/libraries#new-library">+ Add library</a></details>"#);
-    }
-    if summary.is_some_and(|s| s.has_seerr) {
-        nav.push_str(&link(
-            "/requests",
-            "bookmark",
-            "Requests",
-            None,
-            title == "Requests",
-        ));
-    }
-    for (group, symbol, entries) in [
+    top_links.push(NavLink {
+        href: "/calendar".into(),
+        icon: icon("calendar"),
+        label: "Calendar",
+        count: None,
+        active: title == "Calendar",
+    });
+    let projected = if plugins.is_empty() {
+        Vec::new()
+    } else {
+        catalog::project(plugins, summary)
+    };
+    let libraries = projected
+        .iter()
+        .map(|p| NavLink {
+            href: format!("/library/{}", p.name),
+            icon: icon(&p.schema.ui.icon),
+            label: &p.schema.display_name,
+            count: summary.map(|s| s.counts.get(&p.name).copied().unwrap_or(0)),
+            active: title == p.schema.display_name,
+        })
+        .collect();
+    let requests_link = summary.is_some_and(|s| s.has_seerr).then(|| NavLink {
+        href: "/requests".into(),
+        icon: icon("bookmark"),
+        label: "Requests",
+        count: None,
+        active: title == "Requests",
+    });
+    let groups = [
         (
             "Activity",
             "clock",
@@ -159,40 +186,34 @@ pub(super) fn shell(
                 ("Log Files", "", ""),
             ],
         ),
-    ] {
-        let open = if entries.iter().any(|entry| entry.2 == title) {
-            " open"
-        } else {
-            ""
-        };
-        let _ = write!(
-            nav,
-            "<details{open}><summary>{}{group}</summary>",
-            icon(symbol)
-        );
-        for &(label, href, page) in entries {
-            if href.is_empty() {
-                let _ = write!(
-                    nav,
-                    r#"<span aria-disabled="true" title="Unavailable in the web UI">{label}</span>"#
-                );
-                continue;
-            }
-            let current = if title == page {
-                r#" aria-current="page""#
-            } else {
-                ""
-            };
-            let _ = write!(nav, r#"<a href="{href}"{current}>{label}"#);
-            if href == "/queue"
-                && let Some(stats) = summary
-            {
-                let _ = write!(nav, "<b>{}</b>", stats.downloads);
-            }
-            nav.push_str("</a>");
-        }
-        nav.push_str("</details>");
+    ]
+    .into_iter()
+    .map(|(label, symbol, entries)| NavGroup {
+        label,
+        icon: icon(symbol),
+        open: entries.iter().any(|entry| entry.2 == title),
+        entries: entries
+            .iter()
+            .map(|&(entry_label, href, page)| NavEntry {
+                label: entry_label,
+                href: (!href.is_empty()).then_some(href),
+                active: title == page,
+                count: (href == "/queue")
+                    .then_some(summary.map(|s| s.downloads))
+                    .flatten(),
+            })
+            .collect(),
+    })
+    .collect();
+    let nav = NavTemplate {
+        top_links,
+        folder_icon: icon("folder"),
+        libraries,
+        requests_link,
+        groups,
     }
+    .render()
+    .expect("render nav");
     #[derive(Template)]
     #[template(path = "layout.html")]
     struct Layout<'a> {
@@ -352,6 +373,23 @@ pub(super) async fn page(State(state): State<WebState>, headers: HeaderMap) -> R
     )
 }
 
+struct StatusRow {
+    name: String,
+    display_name: String,
+    media_type: String,
+    enabled: bool,
+    hosts: String,
+}
+
+#[derive(Template)]
+#[template(path = "system-status.html")]
+struct SystemStatusTemplate<'a> {
+    csrf: &'a str,
+    mode: &'static str,
+    active: usize,
+    rows: Vec<StatusRow>,
+}
+
 pub(super) async fn status(State(state): State<WebState>, headers: HeaderMap) -> Response {
     let Some((_, sess)) = state.validate_session(&headers) else {
         return Redirect::to("/login").into_response();
@@ -362,31 +400,30 @@ pub(super) async fn status(State(state): State<WebState>, headers: HeaderMap) ->
         Ok(_) => "Live downloads",
         Err(_) => "Daemon unavailable",
     };
-    let mut rows = String::new();
     let statuses = statuses.unwrap_or_default();
     let active = statuses.iter().filter(|st| st.enabled).count();
-    for st in statuses {
-        let _ = write!(
-            rows,
-            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-            escape_html(&st.name),
-            escape_html(&st.display_name),
-            if st.media_type.is_empty() {
+    let rows = statuses
+        .into_iter()
+        .map(|st| StatusRow {
+            name: st.name,
+            display_name: st.display_name,
+            media_type: if st.media_type.is_empty() {
                 "Discovery".into()
             } else {
-                escape_html(&st.media_type)
+                st.media_type
             },
-            if st.enabled { "Enabled" } else { "Disabled" },
-            escape_html(&st.effective_hosts.join(", "))
-        );
+            enabled: st.enabled,
+            hosts: st.effective_hosts.join(", "),
+        })
+        .collect();
+    let body = SystemStatusTemplate {
+        csrf: &sess.csrf_token,
+        mode,
+        active,
+        rows,
     }
-    let body = format!(
-        r##"<section id="system" class="card"><div class="section-head"><h1>System status</h1>
-    <form method="post" action="/feeds/poll"><input type="hidden" name="_csrf" value="{}"><button>Poll feeds now</button></form></div>
-    <p>{mode} · {} active plugins</p><table><thead><tr><th>Plugin</th><th>Section</th><th>Media type</th><th>State</th><th>Effective hosts</th></tr></thead><tbody>{rows}</tbody></table></section>"##,
-        escape_html(&sess.csrf_token),
-        active
-    );
+    .render()
+    .expect("render system status");
     security_headers_html(
         StatusCode::OK,
         render_layout(&state, &sess, "System status", &body).await,
@@ -444,19 +481,30 @@ pub(super) fn artwork(item: &MediaItemRow) -> String {
     artwork_with_loading(item, false)
 }
 
+#[derive(Template)]
+#[template(path = "artwork.html")]
+struct ArtworkTemplate<'a> {
+    demo: bool,
+    tint: i64,
+    title: &'a str,
+    image: String,
+}
+
 pub(super) fn artwork_with_loading(item: &MediaItemRow, lazy: bool) -> String {
-    let title = escape_html(&item.title);
     let demo = std::env::var_os("ANNATARR_DEMO_POSTERS").is_some();
     let image = if demo {
         String::new()
     } else {
         poster_image_with_loading(&item.properties_json, lazy).unwrap_or_default()
     };
-    let class = if demo { "demo-art" } else { "" };
-    format!(
-        r#"<span class="art {class} tint-{}" data-title="{title}" aria-hidden="true"><span>{title}</span>{image}</span>"#,
-        item.id.rem_euclid(5)
-    )
+    ArtworkTemplate {
+        demo,
+        tint: item.id.rem_euclid(5),
+        title: &item.title,
+        image,
+    }
+    .render()
+    .expect("render artwork")
 }
 
 pub(super) async fn posters() -> Response {

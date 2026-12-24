@@ -1,0 +1,3 @@
+<form class="movie-search" method="post" action="/movies/match"><input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="plugin" value="{{ plugin }}">{% if let Some(id) = file %}<input type="hidden" name="file" value="{{ id }}">{% endif %}{% if let Some(id) = media %}<input type="hidden" name="media" value="{{ id }}">{% endif %}
+  <input aria-label="Movie search" name="query" value="{{ title }}" maxlength="512" placeholder="Movie title" required>
+  <button>Find match</button></form>

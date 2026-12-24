@@ -1,13 +1,13 @@
 <div class="media-tools">
-  {{ refresh|safe }}
-  {{ monitoring|safe }}
+  {% if let Some(icon) = refresh_icon %}<form method="post" action="/library/{{ pname }}/{{ id }}/enrich"><input type="hidden" name="_csrf" value="{{ csrf }}"><button>{{ icon|safe }}Refresh metadata</button></form>{% endif %}
+  {% if let Some(mon) = monitoring %}<a href="#monitoring">{{ mon.bookmark_icon|safe }}Monitoring</a><a href="?{% if let Some(qid) = mon.query_id %}id={{ qid }}&amp;{% endif %}expand={{ mon.next_expand }}#monitoring">{{ mon.expand_icon|safe }}{% if mon.expanded %}Collapse all{% else %}Expand all{% endif %}</a>{% endif %}
   <button commandfor="editor" command="show-modal">{{ edit|safe }}Edit</button>
 </div>
 <section class="media-hero">
   {{ backdrop|safe }}
   {{ artwork|safe }}
   <div class="media-info"><h1>{{ title }}</h1>{{ scores|safe }}
-  <div class="media-status"><span class="badge">{{ bookmark|safe }} {{ status }}</span> {{ file_summary|safe }}</div>
+  <div class="media-status"><span class="badge">{{ bookmark|safe }} {{ status }}</span> {% if let Some(text) = file_summary_text %}<span>{{ text }}</span>{% endif %}{% for btn in file_summary_buttons %}{{ btn|safe }}{% endfor %}</div>
   </div>
   {% if tmdb %}
   <small class="tmdb-credit">This product uses the TMDB API but is not endorsed or certified by TMDB.</small>
@@ -16,7 +16,7 @@
 {% if movie %}
 {% include "movie-tabs.html" %}
 {% else %}
-{{ metadata|safe }}{{ provider|safe }}{{ hierarchy|safe }}{{ paths|safe }}
+{{ metadata|safe }}{% if let Some(id) = tvmaze_id %}<small>Data from <a href="https://www.tvmaze.com/shows/{{ id }}">TVMaze</a> · <a href="https://creativecommons.org/licenses/by-sa/4.0/">CC BY-SA</a></small> {% endif %}{{ hierarchy|safe }}{{ paths|safe }}
 {% endif %}
 {{ dialogs|safe }}
 <dialog id="editor" aria-labelledby="editor-title">

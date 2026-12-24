@@ -11,9 +11,7 @@ pub(crate) mod matching;
 mod metadata;
 mod presentation;
 #[cfg(feature = "search")]
-#[path = "../../../../plugins/search/web.rs"]
 pub(crate) mod search;
-#[path = "../../../../plugins/seerr/web.rs"]
 mod seerr;
 
 use std::collections::{BTreeMap, HashMap};
@@ -167,6 +165,61 @@ pub fn escape_html(input: &str) -> String {
     out
 }
 
+#[derive(Template)]
+#[template(path = "error-message.html")]
+struct ErrorMessageTemplate<'a> {
+    card_tag: Option<&'a str>,
+    heading: &'a str,
+    message: Option<&'a str>,
+    is_error: bool,
+    back: Option<(&'a str, &'a str)>,
+}
+
+pub(super) fn error_page(
+    heading: &str,
+    message: Option<&str>,
+    back: Option<(&str, &str)>,
+) -> String {
+    ErrorMessageTemplate {
+        card_tag: None,
+        heading,
+        message,
+        is_error: false,
+        back,
+    }
+    .render()
+    .expect("render error message")
+}
+
+pub(super) fn card_error(
+    card_tag: &str,
+    heading: &str,
+    message: Option<&str>,
+    is_error: bool,
+    back: Option<(&str, &str)>,
+) -> String {
+    ErrorMessageTemplate {
+        card_tag: Some(card_tag),
+        heading,
+        message,
+        is_error,
+        back,
+    }
+    .render()
+    .expect("render card error")
+}
+
+pub(super) fn inline_error(message: &str) -> String {
+    #[derive(Template)]
+    #[template(path = "inline-error.html")]
+    struct InlineError<'a> {
+        message: &'a str,
+    }
+    InlineError { message }
+        .render()
+        .expect("render inline error")
+}
+
 fn security_headers_html(status: StatusCode, body: String) -> Response {
     let mut resp = (status, body).into_response();
     let h = resp.headers_mut();
@@ -263,9 +316,12 @@ async fn login_submit(State(state): State<WebState>, Form(form): Form<LoginForm>
     let u_ok = ct_eq(&form.username, &state.auth.username);
     let p_ok = ct_eq(&form.password, &state.auth.password);
     if !(u_ok && p_ok) {
+        #[derive(Template)]
+        #[template(path = "login-error.html")]
+        struct LoginError;
         return security_headers_html(
             StatusCode::UNAUTHORIZED,
-            r#"<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="/static/style.css"></head><body><main><div class="card"><p class="error">Invalid credentials.</p><a href="/login">Back to login</a></div></main></body></html>"#.to_owned(),
+            LoginError.render().expect("render login error"),
         );
     }
 
@@ -299,7 +355,7 @@ async fn logout_submit(
     if !verify_csrf(&fields, &sess.csrf_token) {
         return security_headers_html(
             StatusCode::FORBIDDEN,
-            "<h1>403 Invalid CSRF token</h1>".to_owned(),
+            error_page("403 Invalid CSRF token", None, None),
         );
     }
     state.destroy_session(&sid);

@@ -15,5 +15,5 @@
     </section>
     <section class="reviews">{% if reviews.is_empty() %}<p>No reviews available.</p>{% else %}{{ reviews|safe }}{% endif
         %}</section>
-    {{ provider|safe }}
+    {% if let Some(id) = tvmaze_id %}<small>Data from <a href="https://www.tvmaze.com/shows/{{ id }}">TVMaze</a> · <a href="https://creativecommons.org/licenses/by-sa/4.0/">CC BY-SA</a></small> {% endif %}
 </div>{{ hierarchy|safe }}

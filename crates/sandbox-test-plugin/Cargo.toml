@@ -9,4 +9,4 @@ description = "Adversarial plugin used to test annatarr WASM sandbox resource li
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-annatarr-plugin-sdk = { path = "../../crates/annatarr-plugin-sdk" }
+annatarr-plugin-sdk = { path = "../annatarr-plugin-sdk" }

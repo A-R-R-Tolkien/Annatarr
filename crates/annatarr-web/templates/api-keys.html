@@ -1,0 +1,28 @@
+<section class="card" id="api-keys"><h2>API Keys</h2>
+<p>Create named keys to authenticate REST clients against <code>/api/v1/*</code> using <code>Authorization: Bearer &lt;key&gt;</code> or <code>X-Api-Key: &lt;key&gt;</code>. Only SHA-256 hashes are stored. API keys cannot manage other API keys.</p>
+{% if let Some(created) = newly_created %}
+<div role="status">
+<p><strong>API key created for {{ created.name }} ({{ created.scope }}).</strong> Copy it now — it will not be shown again:</p>
+<p><code>{{ created.secret }}</code></p>
+</div>
+{% endif %}
+<form method="post" action="/settings/api-keys/create">
+<input type="hidden" name="_csrf" value="{{ csrf }}">
+<label class="field-row">Name<input name="name" required maxlength="100" autocomplete="off" placeholder="e.g. Home Assistant"></label>
+<label class="field-row">Scope<select name="scope">
+<option value="read">Read-only (GET/HEAD)</option>
+<option value="full">Full access (all endpoints except API keys)</option>
+</select></label>
+<button type="submit">Create API key</button>
+</form>
+{% match state %}
+{% when KeysState::Empty %}<p><small>No API keys created yet.</small></p>
+{% when KeysState::Error %}<p>Could not load API keys.</p>
+{% when KeysState::Loaded(keys) %}
+<table><thead><tr><th>Name</th><th>Prefix</th><th>Scope</th><th>Created</th><th>Last used</th><th>Status</th><th>Action</th></tr></thead><tbody>
+{% for key in keys %}
+<tr><td>{{ key.name }}</td><td><code>{{ key.key_prefix }}…</code></td><td>{{ key.scope }}</td><td>{{ key.created_at }}</td><td>{{ key.last_used }}</td><td>{% if key.revoked %}Revoked{% else %}Active{% endif %}</td><td>{% if key.revoked %}<form method="post" action="/settings/api-keys/{{ key.id }}/delete"><input type="hidden" name="_csrf" value="{{ csrf }}"><button class="danger" type="submit">Delete</button></form>{% else %}<form method="post" action="/settings/api-keys/{{ key.id }}/revoke"><input type="hidden" name="_csrf" value="{{ csrf }}"><button class="secondary" type="submit">Revoke</button></form>{% endif %}</td></tr>
+{% endfor %}
+</tbody></table>
+{% endmatch %}
+</section>

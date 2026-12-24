@@ -44,6 +44,33 @@ pub(crate) fn validate_filename(file: &str) -> Option<&'static str> {
     }
 }
 
+/// Validates a TVmaze image path (relative to `https://static.tvmaze.com/uploads/images/`)
+/// and returns its canonical image MIME type.
+pub(crate) fn validate_tvmaze_path(path: &str) -> Option<&'static str> {
+    if path.is_empty()
+        || path.len() > 160
+        || path.starts_with('/')
+        || path.contains("..")
+        || path.contains("//")
+    {
+        return None;
+    }
+    let mut parts = path.split('/').peekable();
+    while let Some(part) = parts.next() {
+        if parts.peek().is_none() {
+            return validate_filename(part);
+        }
+        if part.is_empty()
+            || !part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return None;
+        }
+    }
+    None
+}
+
 #[derive(Debug)]
 pub(crate) enum PosterError {
     Http(reqwest::Error),
@@ -157,6 +184,10 @@ impl PosterCache {
         Self::with_base("https://image.tmdb.org/t/p/w1280".to_owned(), disk_dir)
     }
 
+    pub(crate) fn tvmaze(disk_dir: Option<PathBuf>) -> Self {
+        Self::with_base("https://static.tvmaze.com/uploads/images".to_owned(), disk_dir)
+    }
+
     #[cfg(test)]
     pub(crate) fn with_upstream(upstream_base: String, disk_dir: Option<PathBuf>) -> Self {
         Self::with_base(upstream_base, disk_dir)
@@ -189,17 +220,25 @@ impl PosterCache {
     }
 
     pub(crate) async fn get(&self, file: &str) -> Result<Option<Bytes>, PosterError> {
+        self.get_path(file, file).await
+    }
+
+    pub(crate) async fn get_path(
+        &self,
+        upstream_path: &str,
+        cache_key: &str,
+    ) -> Result<Option<Bytes>, PosterError> {
         let mut waited = 0;
         let _guard = loop {
-            if let Some(bytes) = self.mem_get(file) {
+            if let Some(bytes) = self.mem_get(cache_key) {
                 return Ok(Some(bytes));
             }
             if let Some(dir) = &self.disk_dir
-                && let Ok(vec) = tokio::fs::read(dir.join(file)).await
+                && let Ok(vec) = tokio::fs::read(dir.join(cache_key)).await
                 && vec.len() <= MAX_POSTER_BYTES
             {
                 let bytes = Bytes::from(vec);
-                self.mem_insert(file, bytes.clone());
+                self.mem_insert(cache_key, bytes.clone());
                 return Ok(Some(bytes));
             }
             let wait_for = {
@@ -207,7 +246,7 @@ impl PosterCache {
                     Ok(m) => m,
                     Err(e) => e.into_inner(),
                 };
-                if let Some(notify) = map.get(file) {
+                if let Some(notify) = map.get(cache_key) {
                     if waited < MAX_WAIT_ATTEMPTS {
                         Some(notify.clone().notified_owned())
                     } else {
@@ -216,10 +255,10 @@ impl PosterCache {
                     }
                 } else {
                     let notify = Arc::new(Notify::new());
-                    map.insert(file.to_owned(), notify.clone());
+                    map.insert(cache_key.to_owned(), notify.clone());
                     break Some(InflightGuard {
                         inflight: &self.inflight,
-                        key: file.to_owned(),
+                        key: cache_key.to_owned(),
                         notify,
                     });
                 }
@@ -231,11 +270,11 @@ impl PosterCache {
         };
 
         // Re-check memory cache after acquiring leadership in case another task just populated it.
-        if let Some(bytes) = self.mem_get(file) {
+        if let Some(bytes) = self.mem_get(cache_key) {
             return Ok(Some(bytes));
         }
 
-        let url = format!("{}/{}", self.upstream_base.trim_end_matches('/'), file);
+        let url = format!("{}/{}", self.upstream_base.trim_end_matches('/'), upstream_path);
         let mut resp = self.http.get(&url).send().await.map_err(PosterError::Http)?;
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
@@ -259,10 +298,10 @@ impl PosterCache {
         }
 
         let bytes = Bytes::from(buf);
-        self.mem_insert(file, bytes.clone());
+        self.mem_insert(cache_key, bytes.clone());
 
         if let Some(dir) = &self.disk_dir {
-            self.write_disk(dir, file, &bytes).await;
+            self.write_disk(dir, cache_key, &bytes).await;
         }
 
         Ok(Some(bytes))
@@ -312,6 +351,37 @@ pub(super) async fn serve<const BACKDROP: bool>(
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(err) => {
             tracing::warn!(file = %file, error = %err, "failed to proxy poster");
+            StatusCode::BAD_GATEWAY.into_response()
+        }
+    }
+}
+
+pub(super) async fn serve_tvmaze(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Path(path): Path<String>,
+) -> Response {
+    if state.validate_session(&headers).is_none() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some(content_type) = validate_tvmaze_path(&path) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let cache_key = path.replace('/', "_");
+    match state.tvmaze_posters.get_path(&path, &cache_key).await {
+        Ok(Some(bytes)) => (
+            StatusCode::OK,
+            [
+                (CONTENT_TYPE, content_type),
+                (CACHE_CONTROL, "private, max-age=31536000, immutable"),
+                (X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(err) => {
+            tracing::warn!(path = %path, error = %err, "failed to proxy tvmaze poster");
             StatusCode::BAD_GATEWAY.into_response()
         }
     }

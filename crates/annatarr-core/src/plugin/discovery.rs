@@ -9,6 +9,13 @@ pub mod wire {
         additional_derives: [serde::Serialize, serde::Deserialize],
     });
 }
+pub mod filtered_wire {
+    wasmtime::component::bindgen!({
+        path: "../../wit",
+        world: "filtered-discovery-plugin",
+        additional_derives: [serde::Serialize, serde::Deserialize],
+    });
+}
 pub use wire::{DiscoveryStep, Feed, Page, Recommendation};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -25,8 +32,17 @@ pub fn valid_key(s: &str) -> bool {
 }
 
 pub fn validate_feeds(feeds: &[Feed]) -> Result<()> {
+    validate_feeds_inner(feeds, false)
+}
+
+pub fn validate_feeds_allow_empty(feeds: &[Feed]) -> Result<()> {
+    validate_feeds_inner(feeds, true)
+}
+
+fn validate_feeds_inner(feeds: &[Feed], allow_empty: bool) -> Result<()> {
     let mut ids = BTreeSet::new();
-    anyhow::ensure!((1..=32).contains(&feeds.len()), "invalid feed count");
+    let min = usize::from(!allow_empty);
+    anyhow::ensure!((min..=32).contains(&feeds.len()), "invalid feed count");
     for f in feeds {
         anyhow::ensure!(
             valid_key(&f.id)
@@ -112,6 +128,9 @@ pub async fn fetch(
                             headers: r.headers,
                             body: None,
                             credential: r.credential,
+                            extra_credentials: Vec::new(),
+                            session_bearer: None,
+                            cookies: Vec::new(),
                         })
                         .collect(),
                 };

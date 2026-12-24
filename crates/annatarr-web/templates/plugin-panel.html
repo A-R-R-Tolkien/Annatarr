@@ -1,0 +1,38 @@
+<section class="card" id="plugin-updates"><h2>Plugin updates</h2><div role="status">
+{% if checked %}<p>Checked signed plugin catalog for updates.</p>{% endif %}
+{% if let Some(u) = updated %}<p>Updated and hot-reloaded <code>{{ u.name }}</code>{% if let Some(v) = u.version %} {{ v }}{% endif %}.{% if u.config_path_differs %} Update its path in <code>config.toml</code> to the managed directory to keep this version across restarts.{% endif %}</p>{% endif %}
+{% if let Some(ua) = updated_all %}<p>Updated and hot-reloaded {{ ua.count }} plugin(s).{% if ua.failed > 0 %} {{ ua.failed }} plugin(s) failed to update.{% endif %}{% if ua.config_path_differs %} Update their paths in <code>config.toml</code> to the managed directory to keep these versions across restarts.{% endif %}</p>{% endif %}
+{% if let Some(name) = reloaded %}<p>Hot-reloaded <code>{{ name }}</code> from disk.</p>{% endif %}
+{% if let Some(name) = installed %}<p>Installed and enabled <code>{{ name }}</code>.</p>{% endif %}
+{% if let Some(name) = disabled %}<p>Disabled and unloaded <code>{{ name }}</code>.</p>{% endif %}
+</div>
+<p>Check the signed plugin repository for newer versions and hot-reload updated plugins without restarting Annatarr.</p>
+<form method="post" action="/settings/plugins/check-updates">
+<input type="hidden" name="_csrf" value="{{ csrf }}">
+<button type="submit">Check for updates</button></form>
+{% match snapshot_state %}
+{% when SnapshotState::Checked { checked_at, empty, can_update_all } %}
+{% if let Some(ts) = checked_at %}<p><small>Last checked: <time datetime="{{ ts }}">{{ ts }}</time></small></p>{% endif %}
+{% if empty %}<p>No plugins listed in the catalog.</p>{% else if can_update_all %}<form method="post" action="/settings/plugins/update-all">
+<input type="hidden" name="_csrf" value="{{ csrf }}">
+<button type="submit">Update all &amp; hot-reload</button></form>{% endif %}
+{% when SnapshotState::Unchecked %}<p><small>No update check run yet in this session.</small></p>
+{% when SnapshotState::Error %}<p>Could not load cached plugin update status.</p>
+{% endmatch %}
+{% if !rows.is_empty() %}
+<table><thead><tr><th>Plugin</th><th>Author</th><th>Type</th><th>Installed</th><th>Available</th><th>Status</th><th>Action</th></tr></thead><tbody>
+{% for row in rows %}
+<tr><td><code>{{ row.name }}</code>{% if row.official %} <span class="badge">Official</span>{% endif %}</td><td>{{ row.author }}</td><td>{{ row.plugin_type }}</td><td>{{ row.installed }}</td><td>{{ row.available }}</td><td>{{ row.status }}</td><td>{% if row.has_actions %}<div class="plugin-actions">{% if let Some(idx) = row.install_dialog_idx %}<button type="button" commandfor="install-plugin-{{ idx }}" command="show-modal">Install</button>{% endif %}{% if row.can_update %}<form method="post" action="/settings/plugins/{{ row.name }}/update"><input type="hidden" name="_csrf" value="{{ csrf }}"><button type="submit">Update &amp; hot-reload</button></form>{% endif %}{% if row.can_reload %}<form method="post" action="/settings/plugins/{{ row.name }}/reload"><input type="hidden" name="_csrf" value="{{ csrf }}"><button class="secondary" type="submit">Reload</button></form>{% endif %}{% if row.can_disable %}<form method="post" action="/settings/plugins/{{ row.name }}/disable"><input type="hidden" name="_csrf" value="{{ csrf }}"><button class="secondary" type="submit">Disable</button></form>{% endif %}</div>{% else %}—{% endif %}</td></tr>
+{% endfor %}
+</tbody></table>
+{% for d in dialogs %}
+<dialog class="plugin-install-dialog" id="install-plugin-{{ d.idx }}" aria-labelledby="install-title-{{ d.idx }}"><div class="dialog-bar"><h2 id="install-title-{{ d.idx }}">Install <code>{{ d.name }}</code>{% if d.official %} <span class="badge">Official</span>{% endif %}</h2><button type="button" commandfor="install-plugin-{{ d.idx }}" command="close" aria-label="Close">×</button></div><form method="post" action="/settings/plugins/{{ d.name }}/install"><input type="hidden" name="_csrf" value="{{ csrf }}"><div class="dialog-body">
+{% if !d.author.is_empty() %}<p><small>Author: {{ d.author }}</small></p>{% endif %}
+{% if !d.description.is_empty() %}<p><small>{{ d.description }}</small></p>{% endif %}
+{% if d.requested_hosts.is_empty() %}<p><small>No outbound hosts requested.</small></p>{% else %}<p><small>Approve outbound HTTPS hosts:</small></p>{% for host in d.requested_hosts %}<label class="switch"><input type="checkbox" name="host" value="{{ host }}" checked> <code>{{ host }}</code></label>{% endfor %}{% endif %}
+{% if !d.requested_credentials.is_empty() %}<p><small>Optional credentials: {{ d.requested_credentials }} (TMDB can be saved under Metadata).</small></p>{% endif %}
+{% if debug_assertions %}<label class="switch"><input type="checkbox" name="force" value="true"> Force reinstall at same version (dev only)</label>{% endif %}
+</div><div class="dialog-buttons"><button type="button" class="secondary" commandfor="install-plugin-{{ d.idx }}" command="close">Cancel</button><button type="submit">Install</button></div></form></dialog>
+{% endfor %}
+{% endif %}
+</section>

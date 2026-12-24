@@ -32,28 +32,55 @@ pub(super) fn length(seconds: i64) -> String {
     )
 }
 
+enum DurationView<'a> {
+    Both {
+        local: String,
+        runtime: String,
+        delta: String,
+        confidence: &'a str,
+        score: u8,
+        reason: &'a str,
+    },
+    RuntimeOnly(String),
+    LocalOnly(String),
+    Unavailable,
+}
+
+#[derive(Template)]
+#[template(path = "movie-duration.html")]
+struct MovieDurationTemplate<'a> {
+    kind: DurationView<'a>,
+}
+
 fn comparison(local: Option<i64>, runtime: Option<i64>) -> String {
     let local = local.filter(|v| *v > 0);
     let provider = runtime.filter(|v| (1..=100000).contains(v)).map(|v| v * 60);
-    match (evaluate_duration_match(local, runtime), local, provider) {
-        (Some(m), Some(a), Some(b)) => format!(
-            "<p>Video length <strong>{}</strong> · Movie runtime <strong>{}</strong> · Difference {} · <strong>{} ({}%)</strong> — {}</p>",
-            length(a),
-            length(b),
-            length(m.delta_seconds.abs()),
-            m.confidence.label(),
-            m.score,
-            m.reason
-        ),
-        (None, None, Some(b)) => {
-            format!("<p>Movie runtime <strong>{}</strong></p>", length(b))
-        }
-        (None, Some(a), None) => format!(
-            "<p>Video length <strong>{}</strong> · Movie runtime <strong>Unavailable</strong></p>",
-            length(a)
-        ),
-        _ => "<p>Movie runtime <strong>Unavailable</strong></p>".into(),
-    }
+    let kind = match (evaluate_duration_match(local, runtime), local, provider) {
+        (Some(m), Some(a), Some(b)) => DurationView::Both {
+            local: length(a),
+            runtime: length(b),
+            delta: length(m.delta_seconds.abs()),
+            confidence: m.confidence.label(),
+            score: m.score,
+            reason: m.reason,
+        },
+        (None, None, Some(b)) => DurationView::RuntimeOnly(length(b)),
+        (None, Some(a), None) => DurationView::LocalOnly(length(a)),
+        _ => DurationView::Unavailable,
+    };
+    MovieDurationTemplate { kind }
+        .render()
+        .expect("render movie duration")
+}
+
+#[derive(Template)]
+#[template(path = "movie-search-form.html")]
+struct MovieSearchFormTemplate<'a> {
+    csrf: &'a str,
+    plugin: &'a str,
+    file: Option<i64>,
+    media: Option<i64>,
+    title: &'a str,
 }
 
 pub(super) fn form(
@@ -63,32 +90,59 @@ pub(super) fn form(
     file: Option<i64>,
     media: Option<i64>,
 ) -> String {
-    let context = context(plugin, csrf, file, media);
     let title = title
         .strip_suffix(')')
         .and_then(|t| t.rsplit_once(" ("))
         .filter(|(_, year)| year.len() == 4 && year.bytes().all(|b| b.is_ascii_digit()))
         .map_or(title, |(base, _)| base);
-    format!(
-        r#"<form class="movie-search" method="post" action="/movies/match">{context}
-    <input aria-label="Movie search" name="query" value="{}" maxlength="512" placeholder="Movie title" required>
-    <button>Find match</button></form>"#,
-        escape_html(title)
-    )
+    MovieSearchFormTemplate {
+        csrf,
+        plugin,
+        file,
+        media,
+        title,
+    }
+    .render()
+    .expect("render movie search form")
 }
 
-fn context(plugin: &str, csrf: &str, file: Option<i64>, media: Option<i64>) -> String {
-    let mut html = format!(
-        r#"<input type="hidden" name="_csrf" value="{}"><input type="hidden" name="plugin" value="{}">"#,
-        escape_html(csrf),
-        escape_html(plugin)
-    );
-    for (key, id) in [("file", file), ("media", media)] {
-        if let Some(id) = id {
-            let _ = write!(html, r#"<input type="hidden" name="{key}" value="{id}">"#);
-        }
-    }
-    html
+struct MatchOption {
+    value: String,
+    label: String,
+}
+
+struct MatchPreview<'a> {
+    label: String,
+    poster_html: Option<String>,
+    existing_title: Option<String>,
+    overview: Option<String>,
+    runtime_only_minutes: Option<i64>,
+    comparisons: Vec<String>,
+    action_label: &'a str,
+    token: String,
+}
+
+enum MatchMode<'a> {
+    Preview(MatchPreview<'a>),
+    Search {
+        error: Option<String>,
+        options: Vec<MatchOption>,
+        query: &'a str,
+    },
+}
+
+#[derive(Template)]
+#[template(path = "movie-match.html")]
+struct MovieMatchTemplate<'a> {
+    updating_title: Option<&'a str>,
+    files: Vec<(String, String)>,
+    search_form: String,
+    mode: MatchMode<'a>,
+    csrf: &'a str,
+    plugin: &'a str,
+    file: Option<i64>,
+    media: Option<i64>,
+    cancel_href: String,
 }
 
 pub(super) async fn action(
@@ -105,9 +159,13 @@ pub(super) async fn action(
     match review(&state, &sid, &sess, &fields).await {
         Ok(response) => response,
         Err(err) => {
-            let html = format!(
-                r#"<section class="card"><h1>Could not match movie</h1><p>{}</p><a href="/libraries">Libraries</a></section>"#,
-                escape_html(&err.to_string())
+            let msg = err.to_string();
+            let html = card_error(
+                "section",
+                "Could not match movie",
+                Some(&msg),
+                false,
+                Some(("/libraries", "Libraries")),
             );
             security_headers_html(
                 StatusCode::BAD_REQUEST,
@@ -159,14 +217,8 @@ async fn review(
         })
         .transpose()?;
     let mut durations = Vec::new();
-    let mut html = String::from(r#"<section class="card"><h1>Match movie</h1>"#);
-    if let Some(m) = &item {
-        let _ = write!(
-            html,
-            "<p>Updating <strong>{}</strong></p>",
-            escape_html(&m.title)
-        );
-    }
+    let mut files = Vec::new();
+    let updating_title = item.as_ref().map(|m| m.title.clone());
     if file.is_some() || media.is_some() {
         for f in state.api.list_discovered_files(Some(&plugin)).await? {
             if f.library_slug != plugin
@@ -178,14 +230,12 @@ async fn review(
                 continue;
             }
             let seconds = video_seconds(state, f.file_id).await;
-            let _ = write!(
-                html,
-                r#"<p class="match-path"><code>{}</code> · {}</p>"#,
-                escape_html(&f.file_path),
+            files.push((
+                f.file_path,
                 seconds
                     .map(length)
-                    .unwrap_or_else(|| "Length unavailable".into())
-            );
+                    .unwrap_or_else(|| "Length unavailable".into()),
+            ));
             durations.push(seconds);
         }
         ensure!(
@@ -195,8 +245,8 @@ async fn review(
     }
     let query = get("query").unwrap_or_default();
     let csrf = &sess.csrf_token;
-    html.push_str(&form(&plugin, csrf, &query, file, media));
-    if let Some(choice) = get("choice") {
+    let search_form = form(&plugin, csrf, &query, file, media);
+    let mode = if let Some(choice) = get("choice") {
         let mut pending = Pending {
             token: random_hex(24),
             plugin: plugin.clone(),
@@ -257,30 +307,16 @@ async fn review(
             }
             pending.hit = Some(hit);
         }
-        let _ = write!(html, "<h2>{}</h2>", escape_html(&label));
-        if let Some(image) = dashboard::poster_image(&pending.properties.to_string()) {
-            let _ = write!(html, r#"<span class="art preview-poster">{image}</span>"#);
-        }
-        if let Some(target) = &pending.target {
-            let _ = write!(
-                html,
-                "<p>Existing library entry · {}</p>",
-                escape_html(&target.title)
-            );
-        }
-        if let Some(overview) = pending.properties["overview"].as_str() {
-            let _ = write!(html, "<p>{}</p>", escape_html(overview));
-        }
+        let poster_html = dashboard::poster_image(&pending.properties.to_string());
+        let existing_title = pending.target.as_ref().map(|t| t.title.clone());
+        let overview = pending.properties["overview"].as_str().map(str::to_owned);
         let runtime = pending.properties["runtime"].as_i64();
-        if durations.is_empty() {
-            if let Some(minutes) = runtime {
-                let _ = write!(html, "<p>Movie runtime · {minutes} min</p>");
-            }
-        }
-        for seconds in durations {
-            html.push_str(&comparison(seconds, runtime));
-        }
-        let action = match (
+        let runtime_only_minutes = if durations.is_empty() { runtime } else { None };
+        let comparisons = durations
+            .into_iter()
+            .map(|seconds| comparison(seconds, runtime))
+            .collect();
+        let action_label = match (
             pending.hit.is_some(),
             pending.target.is_some(),
             file.is_some(),
@@ -291,11 +327,7 @@ async fn review(
             (true, false, true) => "Add movie and link file",
             _ => "Add movie to library",
         };
-        let _ = write!(
-            html,
-            r#"<form method="post" action="/movies/match"><input type="hidden" name="_csrf" value="{csrf}"><p>{action}</p><button name="confirm" value="{}">Confirm match</button></form>"#,
-            pending.token
-        );
+        let token = pending.token.clone();
         let mut sessions = state
             .sessions
             .write()
@@ -305,8 +337,18 @@ async fn review(
             session.pending.remove(0);
         }
         session.pending.push(pending);
+        MatchMode::Preview(MatchPreview {
+            label,
+            poster_html,
+            existing_title,
+            overview,
+            runtime_only_minutes,
+            comparisons,
+            action_label,
+            token,
+        })
     } else {
-        let mut options = String::new();
+        let mut options = Vec::new();
         let needle = query.trim().to_lowercase();
         if file.is_some() {
             for m in items
@@ -314,16 +356,17 @@ async fn review(
                 .filter(|m| m.title.to_lowercase().contains(&needle))
             {
                 let props: Value = serde_json::from_str(&m.properties_json)?;
-                let _ = write!(
-                    options,
-                    r#"<option value="local-{}">Library · {} · {}</option>"#,
-                    m.id,
-                    escape_html(&m.title),
-                    props["year"].as_i64().unwrap_or_default()
-                );
+                options.push(MatchOption {
+                    value: format!("local-{}", m.id),
+                    label: format!(
+                        "Library · {} · {}",
+                        m.title,
+                        props["year"].as_i64().unwrap_or_default()
+                    ),
+                });
             }
         }
-        match state
+        let error = match state
             .api
             .movie_match(&MovieRequest::Search {
                 plugin: plugin.clone(),
@@ -333,41 +376,39 @@ async fn review(
         {
             Ok(value) => {
                 for hit in serde_json::from_value::<Vec<Candidate>>(value)? {
-                    let _ = write!(
-                        options,
-                        r#"<option value="{}">{} ({}) · TMDB #{}</option>"#,
-                        escape_html(&serde_json::to_string(&hit)?),
-                        escape_html(&hit.title),
-                        hit.year,
-                        hit.id
-                    );
+                    options.push(MatchOption {
+                        value: serde_json::to_string(&hit)?,
+                        label: format!("{} ({}) · TMDB #{}", hit.title, hit.year, hit.id),
+                    });
                 }
+                None
             }
-            Err(e) => {
-                let _ = write!(
-                    html,
-                    "<p>Provider search unavailable. {}</p>",
-                    escape_html(&e.to_string())
-                );
-            }
+            Err(e) => Some(e.to_string()),
+        };
+        MatchMode::Search {
+            error,
+            options,
+            query: &query,
         }
-        if options.is_empty() {
-            html.push_str("<p>No matches. Try a shorter title without the year.</p>");
-        } else {
-            let _ = write!(
-                html,
-                r#"<form class="movie-search" method="post" action="/movies/match">{}<input type="hidden" name="query" value="{}"><select name="choice" aria-label="Movie matches" required><option value="">Choose a movie…</option>{options}</select><button>Preview match</button></form>"#,
-                context(&plugin, csrf, file, media),
-                escape_html(&query)
-            );
-        }
-    }
-    let cancel = if file.is_some() {
-        format!("/library/{}/add?mode=import", escape_html(&plugin))
-    } else {
-        format!("/library/{}", escape_html(&plugin))
     };
-    let _ = write!(html, r#"<p><a href="{cancel}">Cancel</a></p></section>"#);
+    let cancel_href = if file.is_some() {
+        format!("/library/{plugin}/add?mode=import")
+    } else {
+        format!("/library/{plugin}")
+    };
+    let html = MovieMatchTemplate {
+        updating_title: updating_title.as_deref(),
+        files,
+        search_form,
+        mode,
+        csrf,
+        plugin: &plugin,
+        file,
+        media,
+        cancel_href,
+    }
+    .render()
+    .expect("render movie match");
     Ok(security_headers_html(
         StatusCode::OK,
         render_layout(state, sess, "Movie match", &html).await,

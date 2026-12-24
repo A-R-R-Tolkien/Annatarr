@@ -1,0 +1,10 @@
+{% match state %}
+{% when ImportPanelState::Error %}<p>Could not load files on disk.</p>
+{% when ImportPanelState::Empty %}<p>No unlinked files found.</p>
+{% when ImportPanelState::Rows(rows) %}
+<table><thead><tr><th>Parsed Title</th><th>Parsed Fields</th><th>Quality</th><th>Size</th><th>Path</th><th>Action</th></tr></thead><tbody>
+{% for row in rows %}
+<tr><td>{{ row.suggested_title }}</td><td>{{ row.parsed_props }}</td><td>{{ row.quality }}</td><td>{{ row.size }}</td><td><code>{{ row.file_path }}</code></td><td>{% if let Some(label) = row.confirm_label %}<form class="inline" method="post" action="/library/{{ plugin }}/discovered/{{ row.file_id }}/add"><input type="hidden" name="_csrf" value="{{ csrf }}"><button type="submit">{{ label }}</button></form>{% endif %}{% if let Some(search_html) = row.match_form %}{{ search_html|safe }}{% endif %}</td></tr>
+{% endfor %}
+</tbody></table>
+{% endmatch %}

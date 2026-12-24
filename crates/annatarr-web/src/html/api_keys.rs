@@ -4,90 +4,71 @@ use annatarr_core::api::keys::{ApiKeyScope, CreateApiKeyRequest, CreatedApiKey};
 
 use super::*;
 
+struct CreatedKeyView<'a> {
+    name: &'a str,
+    scope: &'a str,
+    secret: &'a str,
+}
+
+struct ApiKeyRow {
+    id: i64,
+    name: String,
+    key_prefix: String,
+    scope: String,
+    created_at: String,
+    last_used: String,
+    revoked: bool,
+}
+
+enum KeysState {
+    Empty,
+    Error,
+    Loaded(Vec<ApiKeyRow>),
+}
+
+#[derive(Template)]
+#[template(path = "api-keys.html")]
+struct ApiKeysTemplate<'a> {
+    csrf: &'a str,
+    newly_created: Option<CreatedKeyView<'a>>,
+    state: KeysState,
+}
+
 /// Renders the API Keys management card on `/settings`.
 pub(super) async fn render_section(
     state: &WebState,
     csrf_token: &str,
     newly_created: Option<&CreatedApiKey>,
 ) -> String {
-    let csrf = escape_html(csrf_token);
-    let mut out = String::from(
-        r#"<section class="card" id="api-keys"><h2>API Keys</h2>
-<p>Create named keys to authenticate REST clients against <code>/api/v1/*</code> using <code>Authorization: Bearer &lt;key&gt;</code> or <code>X-Api-Key: &lt;key&gt;</code>. Only SHA-256 hashes are stored. API keys cannot manage other API keys.</p>"#,
-    );
+    let keys_state = match state.api.list_api_keys().await {
+        Ok(keys) if keys.is_empty() => KeysState::Empty,
+        Ok(keys) => KeysState::Loaded(
+            keys.into_iter()
+                .map(|key| ApiKeyRow {
+                    id: key.id,
+                    name: key.name,
+                    key_prefix: key.key_prefix,
+                    scope: key.scope.as_str().to_owned(),
+                    created_at: key.created_at,
+                    last_used: key.last_used_at.unwrap_or_else(|| "Never".to_owned()),
+                    revoked: key.revoked_at.is_some(),
+                })
+                .collect(),
+        ),
+        Err(_) => KeysState::Error,
+    };
 
-    if let Some(created) = newly_created {
-        let _ = write!(
-            out,
-            r#"<div role="status">
-<p><strong>API key created for {} ({}).</strong> Copy it now — it will not be shown again:</p>
-<p><code>{}</code></p>
-</div>"#,
-            escape_html(&created.key.name),
-            escape_html(created.key.scope.as_str()),
-            escape_html(&created.secret),
-        );
+    ApiKeysTemplate {
+        csrf: csrf_token,
+        newly_created: newly_created.map(|c| CreatedKeyView {
+            name: &c.key.name,
+            scope: c.key.scope.as_str(),
+            secret: &c.secret,
+        }),
+        state: keys_state,
     }
-
-    let _ = write!(
-        out,
-        r#"<form method="post" action="/settings/api-keys/create">
-<input type="hidden" name="_csrf" value="{csrf}">
-<label class="field-row">Name<input name="name" required maxlength="100" autocomplete="off" placeholder="e.g. Home Assistant"></label>
-<label class="field-row">Scope<select name="scope">
-<option value="read">Read-only (GET/HEAD)</option>
-<option value="full">Full access (all endpoints except API keys)</option>
-</select></label>
-<button type="submit">Create API key</button>
-</form>"#
-    );
-
-    match state.api.list_api_keys().await {
-        Ok(keys) if keys.is_empty() => {
-            out.push_str("<p><small>No API keys created yet.</small></p>");
-        }
-        Ok(keys) => {
-            out.push_str(
-                r#"<table><thead><tr><th>Name</th><th>Prefix</th><th>Scope</th><th>Created</th><th>Last used</th><th>Status</th><th>Action</th></tr></thead><tbody>"#,
-            );
-            for key in keys {
-                let last_used = key.last_used_at.as_deref().unwrap_or("Never");
-                let (status, action) = if key.revoked_at.is_some() {
-                    (
-                        "Revoked",
-                        format!(
-                            r#"<form method="post" action="/settings/api-keys/{}/delete"><input type="hidden" name="_csrf" value="{csrf}"><button class="danger" type="submit">Delete</button></form>"#,
-                            key.id
-                        ),
-                    )
-                } else {
-                    (
-                        "Active",
-                        format!(
-                            r#"<form method="post" action="/settings/api-keys/{}/revoke"><input type="hidden" name="_csrf" value="{csrf}"><button class="secondary" type="submit">Revoke</button></form>"#,
-                            key.id
-                        ),
-                    )
-                };
-                let _ = write!(
-                    out,
-                    r#"<tr><td>{}</td><td><code>{}…</code></td><td>{}</td><td>{}</td><td>{}</td><td>{status}</td><td>{action}</td></tr>"#,
-                    escape_html(&key.name),
-                    escape_html(&key.key_prefix),
-                    escape_html(key.scope.as_str()),
-                    escape_html(&key.created_at),
-                    escape_html(last_used),
-                );
-            }
-            out.push_str("</tbody></table>");
-        }
-        Err(_) => {
-            out.push_str("<p>Could not load API keys.</p>");
-        }
-    }
-
-    out.push_str("</section>");
-    out
+    .render()
+    .expect("render api keys")
 }
 
 pub(super) async fn create_action(
@@ -99,15 +80,21 @@ pub(super) async fn create_action(
         return Redirect::to("/login").into_response();
     };
     if !verify_csrf(&fields, &sess.csrf_token) {
-        return security_headers_html(StatusCode::FORBIDDEN, "<h1>Invalid CSRF token</h1>".into());
+        return security_headers_html(
+            StatusCode::FORBIDDEN,
+            error_page("Invalid CSRF token", None, None),
+        );
     }
     let name = form_value(&fields, "name").unwrap_or_default();
     let scope_raw = form_value(&fields, "scope").unwrap_or_else(|| "read".to_owned());
     let Ok(scope) = scope_raw.parse::<ApiKeyScope>() else {
         return security_headers_html(
             StatusCode::BAD_REQUEST,
-            r#"<h1>Invalid API key scope</h1><a href="/settings#api-keys">Back to settings</a>"#
-                .into(),
+            error_page(
+                "Invalid API key scope",
+                None,
+                Some(("/settings#api-keys", "Back to settings")),
+            ),
         );
     };
     match state
@@ -120,11 +107,13 @@ pub(super) async fn create_action(
             presentation::render_settings_page(&state, &sess, &empty_query, Some(&created)).await
         }
         Err(err) => {
-            let msg = escape_html(&err.to_string());
+            let msg = err.to_string();
             security_headers_html(
                 StatusCode::BAD_REQUEST,
-                format!(
-                    r#"<h1>Could not create API key</h1><p>{msg}</p><a href="/settings#api-keys">Back to settings</a>"#
+                error_page(
+                    "Could not create API key",
+                    Some(&msg),
+                    Some(("/settings#api-keys", "Back to settings")),
                 ),
             )
         }
@@ -141,14 +130,19 @@ pub(super) async fn revoke_action(
         return Redirect::to("/login").into_response();
     };
     if !verify_csrf(&fields, &sess.csrf_token) {
-        return security_headers_html(StatusCode::FORBIDDEN, "<h1>Invalid CSRF token</h1>".into());
+        return security_headers_html(
+            StatusCode::FORBIDDEN,
+            error_page("Invalid CSRF token", None, None),
+        );
     }
     if let Err(err) = state.api.revoke_api_key(id).await {
-        let msg = escape_html(&err.to_string());
+        let msg = err.to_string();
         return security_headers_html(
             StatusCode::BAD_REQUEST,
-            format!(
-                r#"<h1>Could not revoke API key</h1><p>{msg}</p><a href="/settings#api-keys">Back to settings</a>"#
+            error_page(
+                "Could not revoke API key",
+                Some(&msg),
+                Some(("/settings#api-keys", "Back to settings")),
             ),
         );
     }
@@ -165,14 +159,19 @@ pub(super) async fn delete_action(
         return Redirect::to("/login").into_response();
     };
     if !verify_csrf(&fields, &sess.csrf_token) {
-        return security_headers_html(StatusCode::FORBIDDEN, "<h1>Invalid CSRF token</h1>".into());
+        return security_headers_html(
+            StatusCode::FORBIDDEN,
+            error_page("Invalid CSRF token", None, None),
+        );
     }
     if let Err(err) = state.api.delete_api_key(id).await {
-        let msg = escape_html(&err.to_string());
+        let msg = err.to_string();
         return security_headers_html(
             StatusCode::BAD_REQUEST,
-            format!(
-                r#"<h1>Could not delete API key</h1><p>{msg}</p><a href="/settings#api-keys">Back to settings</a>"#
+            error_page(
+                "Could not delete API key",
+                Some(&msg),
+                Some(("/settings#api-keys", "Back to settings")),
             ),
         );
     }

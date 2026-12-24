@@ -197,6 +197,5 @@ pub mod sidecar {
         default_bindings_module: "::annatarr_plugin_sdk::sidecar",
         additional_derives: [Clone, PartialEq],
     });
-    pub use annatarr::plugin::enrich::FetchError;
     pub use annatarr::plugin::types::{PropValue, Property};
 }

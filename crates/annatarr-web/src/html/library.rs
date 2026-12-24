@@ -13,7 +13,7 @@ pub(super) async fn poll_feeds_action(
     if !verify_csrf(&fields, &sess.csrf_token) {
         return security_headers_html(
             StatusCode::FORBIDDEN,
-            "<h1>403 Invalid CSRF token</h1>".to_owned(),
+            error_page("403 Invalid CSRF token", None, None),
         );
     }
     if state.api.poll_feeds().await.is_err() {
@@ -25,6 +25,49 @@ pub(super) async fn poll_feeds_action(
 #[derive(Debug, Deserialize)]
 pub(super) struct FindQuery {
     q: Option<String>,
+}
+
+struct FindLibraryMatch {
+    href: String,
+    artwork: String,
+    title: String,
+    library_label: String,
+}
+
+struct FindOnlineHit {
+    id: u64,
+    year: i64,
+    title: String,
+    in_library: bool,
+    choice_json: String,
+}
+
+enum OnlineSearchState {
+    Error(String),
+    Empty,
+    Hits(Vec<FindOnlineHit>),
+}
+
+struct FindOnlineResults {
+    library_display: String,
+    plugin_name: String,
+    state: OnlineSearchState,
+}
+
+struct FindOtherLibrary<'a> {
+    name: &'a str,
+    display_name: &'a str,
+}
+
+#[derive(Template)]
+#[template(path = "find.html")]
+struct FindTemplate<'a> {
+    q: &'a str,
+    encoded_q: String,
+    csrf: &'a str,
+    library_matches: Vec<FindLibraryMatch>,
+    online_results: Option<FindOnlineResults>,
+    other_libs: Vec<FindOtherLibrary<'a>>,
 }
 
 pub(super) async fn find_page(
@@ -48,19 +91,23 @@ pub(super) async fn find_page(
     let all_items = media_res.unwrap_or_default();
     let paths = detail_paths(&all_items);
 
-    let mut body = format!(
-        r#"<h1>Search media</h1><form class="movie-search" method="get" action="/find"><input type="search" name="q" maxlength="256" value="{}" placeholder="Search movies, shows, or titles…" aria-label="Search media" required><button type="submit">Search</button></form>"#,
-        escape_html(&q)
-    );
-
     if q.is_empty() {
-        body.push_str("<p>Search across your libraries and enabled movie metadata providers.</p>");
+        let body = FindTemplate {
+            q: &q,
+            encoded_q: String::new(),
+            csrf: &sess.csrf_token,
+            library_matches: Vec::new(),
+            online_results: None,
+            other_libs: Vec::new(),
+        }
+        .render()
+        .expect("render find page");
         let html = dashboard::shell(&sess, "Search media", &body, &plugins, summary.as_ref());
         return security_headers_html(StatusCode::OK, html);
     }
 
     let needle = q.to_ascii_lowercase();
-    let matches: Vec<&MediaItemRow> = all_items
+    let library_matches: Vec<FindLibraryMatch> = all_items
         .iter()
         .filter(|item| {
             if item.title.to_ascii_lowercase().contains(&needle) {
@@ -88,33 +135,22 @@ pub(super) async fn find_page(
                     .unwrap_or(false)
             })
         })
-        .collect();
-
-    body.push_str(r#"<section class="card"><h2>In your library</h2>"#);
-    if matches.is_empty() {
-        body.push_str("<p>No matching titles in your library.</p>");
-    } else {
-        body.push_str(r#"<div class="collection posters">"#);
-        for item in matches {
+        .map(|item| {
             let lib_label = catalogs
                 .iter()
                 .find(|c| c.name == item.library_slug)
                 .map(|c| c.schema.display_name.as_str())
                 .unwrap_or(&item.library_slug);
-            let _ = write!(
-                body,
-                r#"<article><a class="tile" href="{}">{}<strong>{}</strong></a><span class="badge">{}</span></article>"#,
-                escape_html(&paths[&item.id]),
-                dashboard::artwork(item),
-                escape_html(&item.title),
-                escape_html(lib_label)
-            );
-        }
-        body.push_str("</div>");
-    }
-    body.push_str("</section>");
+            FindLibraryMatch {
+                href: paths[&item.id].clone(),
+                artwork: dashboard::artwork(item),
+                title: item.title.clone(),
+                library_label: lib_label.to_owned(),
+            }
+        })
+        .collect();
 
-    if let Some(movie_lib) = catalogs
+    let online_results = if let Some(movie_lib) = catalogs
         .iter()
         .find(|p| p.schema.media_type == "movie" && p.enrich_enabled)
     {
@@ -132,14 +168,7 @@ pub(super) async fn find_page(
                 known_tmdb.insert(id);
             }
         }
-        let csrf = escape_html(&sess.csrf_token);
-        let plugin_esc = escape_html(&movie_lib.name);
-        let lib_display = escape_html(&movie_lib.schema.display_name);
-        let _ = write!(
-            body,
-            r#"<section class="card"><h2>Online results · {lib_display}</h2>"#
-        );
-        match state
+        let search_state = match state
             .api
             .movie_match(&annatarr_core::movies::MovieRequest::Search {
                 plugin: movie_lib.name.clone(),
@@ -151,66 +180,65 @@ pub(super) async fn find_page(
                 let hits = serde_json::from_value::<Vec<annatarr_core::movies::Candidate>>(val)
                     .unwrap_or_default();
                 if hits.is_empty() {
-                    body.push_str("<p>No online movie matches found.</p>");
+                    OnlineSearchState::Empty
                 } else {
-                    body.push_str(
-                        "<table><thead><tr><th>Title</th><th>Year</th><th>TMDB ID</th><th>Action</th></tr></thead><tbody>",
-                    );
-                    for hit in hits {
-                        let action = if known_tmdb.contains(&hit.id) {
-                            "<strong>In library</strong>".to_owned()
-                        } else {
-                            let choice = serde_json::json!({
-                                "id": hit.id,
-                                "year": hit.year,
-                                "title": hit.title,
-                            });
-                            format!(
-                                r#"<form class="inline" method="post" action="/movies/match"><input type="hidden" name="_csrf" value="{csrf}"><input type="hidden" name="plugin" value="{plugin_esc}"><button name="choice" value="{}">Preview &amp; add</button></form>"#,
-                                escape_html(&choice.to_string())
-                            )
-                        };
-                        let _ = write!(
-                            body,
-                            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{action}</td></tr>",
-                            escape_html(&hit.title),
-                            hit.year,
-                            hit.id
-                        );
-                    }
-                    body.push_str("</tbody></table>");
+                    OnlineSearchState::Hits(
+                        hits.into_iter()
+                            .map(|hit| {
+                                let in_library = known_tmdb.contains(&hit.id);
+                                let choice_json = if in_library {
+                                    String::new()
+                                } else {
+                                    serde_json::json!({
+                                        "id": hit.id,
+                                        "year": hit.year,
+                                        "title": hit.title,
+                                    })
+                                    .to_string()
+                                };
+                                FindOnlineHit {
+                                    id: hit.id,
+                                    year: hit.year,
+                                    title: hit.title,
+                                    in_library,
+                                    choice_json,
+                                }
+                            })
+                            .collect(),
+                    )
                 }
             }
-            Err(err) => {
-                let _ = write!(
-                    body,
-                    "<p>Metadata search unavailable. {}</p>",
-                    escape_html(&err.to_string())
-                );
-            }
-        }
-        body.push_str("</section>");
-    }
+            Err(err) => OnlineSearchState::Error(err.to_string()),
+        };
+        Some(FindOnlineResults {
+            library_display: movie_lib.schema.display_name.clone(),
+            plugin_name: movie_lib.name.clone(),
+            state: search_state,
+        })
+    } else {
+        None
+    };
 
-    let other_libs: Vec<_> = catalogs
+    let other_libs = catalogs
         .iter()
         .filter(|p| p.schema.media_type != "movie")
+        .map(|lib| FindOtherLibrary {
+            name: &lib.name,
+            display_name: &lib.schema.display_name,
+        })
         .collect();
-    if !other_libs.is_empty() {
-        let encoded_q =
-            percent_encoding::utf8_percent_encode(&q, percent_encoding::NON_ALPHANUMERIC);
-        body.push_str(r#"<section class="card"><h2>Add to another library</h2><div class="actions">"#);
-        for lib in other_libs {
-            let _ = write!(
-                body,
-                r#"<a class="add-link" href="/library/{}/add?title={encoded_q}">+ Add &ldquo;{}&rdquo; to {}</a>"#,
-                escape_html(&lib.name),
-                escape_html(&q),
-                escape_html(&lib.schema.display_name)
-            );
-        }
-        body.push_str("</div></section>");
+    let encoded_q =
+        percent_encoding::utf8_percent_encode(&q, percent_encoding::NON_ALPHANUMERIC).to_string();
+    let body = FindTemplate {
+        q: &q,
+        encoded_q,
+        csrf: &sess.csrf_token,
+        library_matches,
+        online_results,
+        other_libs,
     }
+    .render()
+    .expect("render find page");
 
     let html = dashboard::shell(&sess, "Search media", &body, &plugins, summary.as_ref());
     security_headers_html(StatusCode::OK, html)
@@ -220,6 +248,39 @@ pub(super) async fn find_page(
 pub(super) struct LibraryQuery {
     view: Option<String>,
     q: Option<String>,
+}
+
+struct LibraryTableRow {
+    id: i64,
+    title: String,
+    monitored: bool,
+    cells: Vec<String>,
+    enrich_status: String,
+    href: String,
+}
+
+enum LibraryCollection<'a> {
+    Empty,
+    Grid(String),
+    Table {
+        headers: Vec<&'a str>,
+        rows: Vec<LibraryTableRow>,
+    },
+}
+
+#[derive(Template)]
+#[template(path = "library.html")]
+struct LibraryPageTemplate<'a> {
+    display_name: &'a str,
+    plugin_name: &'a str,
+    search_q: &'a str,
+    layout: &'a str,
+    is_posters: bool,
+    is_covers: bool,
+    is_table: bool,
+    enrich_enabled: bool,
+    csrf: &'a str,
+    collection: LibraryCollection<'a>,
 }
 
 pub(super) async fn library_page(
@@ -243,7 +304,7 @@ pub(super) async fn library_page(
             &state,
             &sess,
             "Not Found",
-            r#"<div class="card"><h1>Plugin not found</h1></div>"#,
+            &card_error("div", "Plugin not found", None, false, None),
         )
         .await;
         return security_headers_html(StatusCode::NOT_FOUND, html);
@@ -287,78 +348,53 @@ pub(super) async fn library_page(
         _ => &hints.layout,
     };
     let collection = if items.is_empty() {
-        "<p>No titles found. Use Add to import a file or track a new title.</p>".to_owned()
+        LibraryCollection::Empty
     } else if matches!(layout, "poster_grid" | "cover_grid") {
-        presentation::grid(&loaded, &items, &paths, layout, &sess.csrf_token)
+        LibraryCollection::Grid(presentation::grid(
+            &loaded,
+            &items,
+            &paths,
+            layout,
+            &sess.csrf_token,
+        ))
     } else {
         let columns = presentation::fields(&loaded.schema, &hints.columns);
-        let mut field_headers = String::new();
-        for f in &columns {
-            let _ = write!(field_headers, "<th>{}</th>", escape_html(&f.label));
-        }
-
-        let mut rows_html = String::new();
-        for item in &items {
-            let props: serde_json::Value = serde_json::from_str(&item.properties_json)
-                .unwrap_or_else(|_| serde_json::json!({}));
-            let mut cells = String::new();
-            for f in &columns {
-                let val_str = format_prop_for_display(props.get(&f.name));
-                let _ = write!(cells, "<td>{}</td>", escape_html(&val_str));
-            }
-
-            let enrich_btn = if loaded.enrich_enabled {
-                format!(
-                    r#"<form class="inline" method="post" action="/library/{}/{}/enrich"><input type="hidden" name="_csrf" value="{}"><button type="submit">Refresh metadata</button></form>"#,
-                    escape_html(&loaded.name),
-                    item.id,
-                    escape_html(&sess.csrf_token)
-                )
-            } else {
-                String::new()
-            };
-
-            let _ = write!(
-                rows_html,
-                r#"<tr><td>{}</td><td>{}</td>{}<td>{}</td><td>
-  <a href="{}">Details</a>
-  {enrich_btn}
-</td></tr>"#,
-                escape_html(&item.title),
-                if item.monitored != 0 { "yes" } else { "no" },
-                cells,
-                escape_html(item.enrich_status.as_deref().unwrap_or("-")),
-                paths[&item.id],
-            );
-        }
-
-        format!(
-            "<table><thead><tr><th>Title</th><th>Monitored</th>{field_headers}<th>Metadata status</th><th>Actions</th></tr></thead><tbody>{rows_html}</tbody></table>"
-        )
+        let headers = columns.iter().map(|f| f.label.as_str()).collect();
+        let rows = items
+            .iter()
+            .map(|item| {
+                let props: serde_json::Value = serde_json::from_str(&item.properties_json)
+                    .unwrap_or_else(|_| serde_json::json!({}));
+                let cells = columns
+                    .iter()
+                    .map(|f| format_prop_for_display(props.get(&f.name)))
+                    .collect();
+                LibraryTableRow {
+                    id: item.id,
+                    title: item.title.clone(),
+                    monitored: item.monitored != 0,
+                    cells,
+                    enrich_status: item.enrich_status.clone().unwrap_or_else(|| "-".into()),
+                    href: paths[&item.id].clone(),
+                }
+            })
+            .collect();
+        LibraryCollection::Table { headers, rows }
     };
-    let body = format!(
-        r#"<div class="card">
-<div class="section-head"><h1>{display}</h1><a class="add-link" href="/library/{pname}/add">+ Add to {display}</a></div>
-<form method="get" action="/library/{pname}">
-  <input type="text" name="q" value="{sq}" placeholder="Search title or searchable fields">
-  <button type="submit" name="view" value="{layout}">Filter</button>
-  <div class="view-options" role="group" aria-label="View">
-    <span>View</span>
-    <button name="view" value="poster_grid" aria-pressed="{posters}">Posters</button>
-    <button name="view" value="cover_grid" aria-pressed="{covers}">Covers</button>
-    <button name="view" value="data_table" aria-pressed="{table}">Table</button>
-  </div>
-</form>
-{collection}
-</div>"#,
-        display = escape_html(&loaded.schema.display_name),
-        pname = escape_html(&loaded.name),
-        sq = escape_html(&search_q),
-        posters = layout == "poster_grid",
-        covers = layout == "cover_grid",
-        table = layout == "data_table",
-        layout = escape_html(layout),
-    );
+    let body = LibraryPageTemplate {
+        display_name: &loaded.schema.display_name,
+        plugin_name: &loaded.name,
+        search_q: &search_q,
+        layout,
+        is_posters: layout == "poster_grid",
+        is_covers: layout == "cover_grid",
+        is_table: layout == "data_table",
+        enrich_enabled: loaded.enrich_enabled,
+        csrf: &sess.csrf_token,
+        collection,
+    }
+    .render()
+    .expect("render library page");
     let page = render_layout(&state, &sess, &loaded.schema.display_name, &body).await;
     security_headers_html(StatusCode::OK, page)
 }
@@ -367,6 +403,31 @@ pub(super) async fn library_page(
 pub(super) struct AddQuery {
     title: Option<String>,
     mode: Option<String>,
+}
+
+enum AddMode<'a> {
+    Import {
+        submit_label: &'a str,
+        help_text: &'a str,
+        files_html: String,
+    },
+    New {
+        search_html: String,
+        suggested_title: &'a str,
+        monitored: bool,
+        form_fields_html: String,
+    },
+}
+
+#[derive(Template)]
+#[template(path = "media-add.html")]
+struct MediaAddTemplate<'a> {
+    display_name: &'a str,
+    plugin_name: &'a str,
+    csrf: &'a str,
+    is_new: bool,
+    is_import: bool,
+    mode: AddMode<'a>,
 }
 
 pub(super) async fn media_add_page(
@@ -392,7 +453,10 @@ pub(super) async fn media_add_page(
         .into_iter()
         .find(|p| p.name == plugin)
     else {
-        return security_headers_html(StatusCode::NOT_FOUND, "<h1>Plugin not found</h1>".into());
+        return security_headers_html(
+            StatusCode::NOT_FOUND,
+            error_page("Plugin not found", None, None),
+        );
     };
     let catalog = state
         .api
@@ -401,15 +465,11 @@ pub(super) async fn media_add_page(
         .ok()
         .and_then(|s| s.catalogs.into_iter().find(|c| c.slug == plugin));
     let monitored = catalog.as_ref().is_none_or(|c| c.monitored);
-    let default_no = if monitored { "" } else { " selected" };
-    let pname = escape_html(&plugin);
-    let display = escape_html(&loaded.schema.display_name);
-    let csrf = escape_html(&sess.csrf_token);
     let importing = query.mode.as_deref() == Some("import");
-    let content = if importing {
+    let mode = if importing {
         let movie = loaded.schema.media_type == "movie";
-        let files = import_panel(&state, &plugin, &csrf, movie).await;
-        let (submit, help) = if movie {
+        let files_html = import_panel(&state, &plugin, &sess.csrf_token, movie).await;
+        let (submit_label, help_text) = if movie {
             (
                 "Scan folder for review",
                 "Review and confirm each movie before linking it. Files stay in place.",
@@ -420,22 +480,15 @@ pub(super) async fn media_add_page(
                 "Scan subfolders, match files to existing titles and add new titles automatically. Files stay in place.",
             )
         };
-        format!(
-            r#"<form method="post" action="/libraries/add">
-        <input type="hidden" name="_csrf" value="{csrf}">
-        <input type="hidden" name="plugin_name" value="{pname}">
-        <label>Folder on the server <input name="path" placeholder="/media" required></label>
-        <button type="submit">{submit}</button>
-        </form>
-        <p>{help}</p>
-        <h2>Unlinked files</h2>
-        <a href="/libraries">Manage folders and scan for files</a>{files}"#
-        )
+        AddMode::Import {
+            submit_label,
+            help_text,
+            files_html,
+        }
     } else {
         let suggested = query.title.as_deref().unwrap_or_default();
-        let title = escape_html(suggested);
-        let search = if loaded.schema.media_type == "movie" && loaded.enrich_enabled {
-            matching::form(&plugin, &csrf, suggested, None, None)
+        let search_html = if loaded.schema.media_type == "movie" && loaded.enrich_enabled {
+            matching::form(&plugin, &sess.csrf_token, suggested, None, None)
         } else {
             String::new()
         };
@@ -444,26 +497,23 @@ pub(super) async fn media_add_page(
             None,
             catalog.as_ref().map(|c| c.quality.as_str()),
         );
-        format!(
-            r#"{search}<p>Track a title without a file on disk.</p>
-<form method="post" action="/library/{pname}/add">
-  <input type="hidden" name="_csrf" value="{csrf}">
-  <div class="field-row"><label>Title *</label><input type="text" name="title" value="{title}" required></div>
-  <div class="field-row"><label>Monitored</label><select name="monitored"><option value="true">Yes</option><option value="false"{default_no}>No</option></select></div>
-  {form_fields_html}
-  <button type="submit">Add to {display}</button>
-</form>
-"#
-        )
+        AddMode::New {
+            search_html,
+            suggested_title: suggested,
+            monitored,
+            form_fields_html,
+        }
     };
-    let body = format!(
-        r#"<div class="card">
-    <div class="section-head"><h1>Add to {display}</h1><a href="/library/{pname}">Back to {display}</a></div>
-    <div class="add-tabs"><a aria-current="{new}" href="/library/{pname}/add">Add new</a>
-    <a aria-current="{importing}" href="/library/{pname}/add?mode=import">Import and match</a></div>
-    {content}</div>"#,
-        new = !importing
-    );
+    let body = MediaAddTemplate {
+        display_name: &loaded.schema.display_name,
+        plugin_name: &plugin,
+        csrf: &sess.csrf_token,
+        is_new: !importing,
+        is_import: importing,
+        mode,
+    }
+    .render()
+    .expect("render media add page");
     let page = render_layout(
         &state,
         &sess,
@@ -474,6 +524,31 @@ pub(super) async fn media_add_page(
     security_headers_html(StatusCode::OK, page)
 }
 
+struct ImportRow {
+    file_id: i64,
+    suggested_title: String,
+    parsed_props: String,
+    quality: String,
+    size: String,
+    file_path: String,
+    confirm_label: Option<&'static str>,
+    match_form: Option<String>,
+}
+
+enum ImportPanelState {
+    Error,
+    Empty,
+    Rows(Vec<ImportRow>),
+}
+
+#[derive(Template)]
+#[template(path = "import-panel.html")]
+struct ImportPanelTemplate<'a> {
+    plugin: &'a str,
+    csrf: &'a str,
+    state: ImportPanelState,
+}
+
 pub(super) async fn import_panel(
     state: &WebState,
     plugin: &str,
@@ -481,63 +556,89 @@ pub(super) async fn import_panel(
     movie: bool,
 ) -> String {
     let Ok(files) = state.api.list_discovered_files(Some(plugin)).await else {
-        return "<p>Could not load files on disk.</p>".into();
+        return ImportPanelTemplate {
+            plugin,
+            csrf,
+            state: ImportPanelState::Error,
+        }
+        .render()
+        .expect("render import panel");
     };
-    let mut rows = String::new();
-    for f in files {
-        if !f.linked_media_ids.is_empty() {
-            continue;
-        }
-        let label = if movie && f.suggested_media_id.is_some() {
-            "Confirm suggested link"
-        } else if movie {
-            "Confirm parsed title"
-        } else if f.suggested_media_id.is_some() {
-            "Link to existing"
-        } else {
-            "Import as new"
-        };
-        let mut action = format!(
-            r#"<form class="inline" method="post" action="/library/{}/discovered/{}/add"><input type="hidden" name="_csrf" value="{csrf}"><button type="submit">{label}</button></form>"#,
-            escape_html(plugin),
-            f.file_id
-        );
-        if movie {
-            if f.suggested_media_id.is_none() && f.suggested_properties["year"].is_null() {
-                action.clear();
+    let rows: Vec<ImportRow> = files
+        .into_iter()
+        .filter(|f| f.linked_media_ids.is_empty())
+        .map(|f| {
+            let label = if movie && f.suggested_media_id.is_some() {
+                "Confirm suggested link"
+            } else if movie {
+                "Confirm parsed title"
+            } else if f.suggested_media_id.is_some() {
+                "Link to existing"
+            } else {
+                "Import as new"
+            };
+            let confirm_label =
+                if movie && f.suggested_media_id.is_none() && f.suggested_properties["year"].is_null()
+                {
+                    None
+                } else {
+                    Some(label)
+                };
+            let match_form = movie.then(|| {
+                matching::form(plugin, csrf, &f.suggested_title, Some(f.file_id), None)
+            });
+            ImportRow {
+                file_id: f.file_id,
+                suggested_title: f.suggested_title,
+                parsed_props: format_discovered_props(&f.suggested_properties),
+                quality: f.quality.unwrap_or_else(|| "-".into()),
+                size: format_bytes(f.size_bytes),
+                file_path: f.file_path,
+                confirm_label,
+                match_form,
             }
-            action.push_str(&matching::form(
-                plugin,
-                csrf,
-                &f.suggested_title,
-                Some(f.file_id),
-                None,
-            ));
-        }
-        let _ = write!(
-            rows,
-            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><code>{}</code></td><td>{action}</td></tr>",
-            escape_html(&f.suggested_title),
-            escape_html(&format_discovered_props(&f.suggested_properties)),
-            escape_html(f.quality.as_deref().unwrap_or("-")),
-            escape_html(&format_bytes(f.size_bytes)),
-            escape_html(&f.file_path)
-        );
+        })
+        .collect();
+    let panel_state = if rows.is_empty() {
+        ImportPanelState::Empty
+    } else {
+        ImportPanelState::Rows(rows)
+    };
+    ImportPanelTemplate {
+        plugin,
+        csrf,
+        state: panel_state,
     }
-    if rows.is_empty() {
-        return "<p>No unlinked files found.</p>".into();
-    }
-    format!(
-        "<table><thead><tr><th>Parsed Title</th><th>Parsed Fields</th><th>Quality</th><th>Size</th><th>Path</th><th>Action</th></tr></thead><tbody>{rows}</tbody></table>"
-    )
+    .render()
+    .expect("render import panel")
+}
+
+#[derive(Template)]
+#[template(path = "file-button.html")]
+struct FileButtonTemplate<'a> {
+    file_id: i64,
+    label: &'a str,
 }
 
 pub(super) fn file_button(file: &DiscoveredFileView, label: &str) -> String {
-    format!(
-        r#"<button class="file-button" commandfor="file-{}" command="show-modal">{}</button>"#,
-        file.file_id,
-        escape_html(label)
-    )
+    FileButtonTemplate {
+        file_id: file.file_id,
+        label,
+    }
+    .render()
+    .expect("render file button")
+}
+
+#[derive(Template)]
+#[template(path = "file-dialog.html")]
+struct FileDialogTemplate<'a> {
+    file_id: i64,
+    title: &'a str,
+    location: &'a str,
+    path: &'a str,
+    size: String,
+    quality: &'a str,
+    kind: &'static str,
 }
 
 pub(super) fn file_dialog(file: &DiscoveredFileView, title: &str, location: &str) -> String {
@@ -546,22 +647,17 @@ pub(super) fn file_dialog(file: &DiscoveredFileView, title: &str, location: &str
     } else {
         "Linked"
     };
-    format!(
-        r#"<dialog class="file-detail" id="file-{id}" aria-labelledby="file-title-{id}">
-      <div class="dialog-bar"><h2 id="file-title-{id}">{title} · {location}</h2>
-      <button commandfor="file-{id}" command="close" aria-label="Close">×</button></div>
-      <dl class="metadata"><dt>Path</dt><dd><code>{path}</code></dd>
-      <dt>Size</dt><dd>{size}</dd><dt>Quality</dt><dd>{quality}</dd>
-      <dt>Status</dt><dd>{kind}</dd></dl>
-      <div class="dialog-buttons"><button commandfor="file-{id}" command="close">Close</button></div>
-    </dialog>"#,
-        id = file.file_id,
-        title = escape_html(title),
-        location = escape_html(location),
-        path = escape_html(&file.file_path),
-        size = format_bytes(file.size_bytes),
-        quality = escape_html(file.quality.as_deref().unwrap_or("Unknown"))
-    )
+    FileDialogTemplate {
+        file_id: file.file_id,
+        title,
+        location,
+        path: &file.file_path,
+        size: format_bytes(file.size_bytes),
+        quality: file.quality.as_deref().unwrap_or("Unknown"),
+        kind,
+    }
+    .render()
+    .expect("render file dialog")
 }
 
 pub(super) async fn discovered_file_add_action(
@@ -576,7 +672,7 @@ pub(super) async fn discovered_file_add_action(
     if !verify_csrf(&fields, &sess.csrf_token) {
         return security_headers_html(
             StatusCode::FORBIDDEN,
-            "<h1>403 Invalid CSRF token</h1>".to_owned(),
+            error_page("403 Invalid CSRF token", None, None),
         );
     }
     if !state
@@ -592,14 +688,17 @@ pub(super) async fn discovered_file_add_action(
         return StatusCode::NOT_FOUND.into_response();
     }
     if let Err(err) = state.api.add_discovered_file(file_id).await {
+        let msg = err.to_string();
         let html = render_layout(
             &state,
             &sess,
             "Add Discovered File Error",
-            &format!(
-                r#"<div class="card"><p class="error">{}</p><a href="/library/{}">Back</a></div>"#,
-                escape_html(&err.to_string()),
-                escape_html(&plugin_name)
+            &card_error(
+                "div",
+                "Add Discovered File Error",
+                Some(&msg),
+                true,
+                Some((&format!("/library/{plugin_name}"), "Back")),
             ),
         )
         .await;
@@ -620,7 +719,7 @@ pub(super) async fn media_create_action(
     if !verify_csrf(&fields, &sess.csrf_token) {
         return security_headers_html(
             StatusCode::FORBIDDEN,
-            "<h1>403 Invalid CSRF token</h1>".to_owned(),
+            error_page("403 Invalid CSRF token", None, None),
         );
     }
 
@@ -628,7 +727,7 @@ pub(super) async fn media_create_action(
     let Some(loaded) = schemas.into_iter().find(|s| s.name == plugin_name) else {
         return security_headers_html(
             StatusCode::NOT_FOUND,
-            "<h1>Plugin not found</h1>".to_owned(),
+            error_page("Plugin not found", None, None),
         );
     };
 
@@ -639,7 +738,7 @@ pub(super) async fn media_create_action(
         Err(err) => {
             return security_headers_html(
                 StatusCode::BAD_REQUEST,
-                format!("<p class=\"error\">{}</p>", escape_html(&err.to_string())),
+                inline_error(&err.to_string()),
             );
         }
     };
@@ -657,11 +756,51 @@ pub(super) async fn media_create_action(
     {
         return security_headers_html(
             StatusCode::BAD_REQUEST,
-            format!("<p class=\"error\">{}</p>", escape_html(&err.to_string())),
+            inline_error(&err.to_string()),
         );
     }
 
     Redirect::to(&format!("/library/{}", loaded.name)).into_response()
+}
+
+struct EntityControl {
+    media_id: i64,
+    entity_id: i64,
+    monitored: bool,
+    next_monitored: bool,
+}
+
+enum EntityTitle {
+    Button(String),
+    Text(String),
+}
+
+struct EntityRow {
+    title: EntityTitle,
+    date: String,
+    quality_buttons: Vec<String>,
+    status: &'static str,
+    media_id: i64,
+    entity_id: i64,
+    monitored: bool,
+    next_monitored: bool,
+}
+
+struct EntityGroup {
+    name: Option<String>,
+    available: usize,
+    total: usize,
+    control: Option<EntityControl>,
+    rows: Vec<EntityRow>,
+}
+
+#[derive(Template)]
+#[template(path = "entity-panel.html")]
+struct EntityPanelTemplate<'a> {
+    plugin_name: &'a str,
+    csrf: &'a str,
+    expanded: bool,
+    groups: Vec<EntityGroup>,
 }
 
 pub(super) fn entity_panel(
@@ -686,7 +825,7 @@ pub(super) fn entity_panel(
         .sections
         .iter()
         .find(|s| s.component == "accordion");
-    let mut groups = BTreeMap::<i64, Vec<String>>::new();
+    let mut groups = BTreeMap::<i64, Vec<EntityRow>>::new();
     let mut group_of = HashMap::new();
     let mut counts = HashMap::<i64, (usize, usize)>::new();
     for node in nodes {
@@ -713,7 +852,6 @@ pub(super) fn entity_panel(
         } else {
             "Paused"
         };
-        let action = if node.monitored { "Pause" } else { "Resume" };
         let group = if accordion.is_some_and(|s| {
             s.entity
                 .as_ref()
@@ -729,22 +867,20 @@ pub(super) fn entity_panel(
             *available += usize::from(node.file_count > 0);
             *total += 1;
         }
-        let control = format!(
-            r#"<form method="post" action="/library/{}/{}/entities/{}">
-            <input type="hidden" name="_csrf" value="{}">
-            <button class="secondary" name="monitored" value="{}">{action}</button></form>"#,
-            escape_html(&plugin.name),
-            node.media_id,
-            node.id,
-            escape_html(csrf),
-            !node.monitored
-        );
         let linked = by_entity
             .get(&node.id)
             .map(Vec::as_slice)
             .unwrap_or_default();
         if group == node.id {
-            controls.insert(group, control.clone());
+            controls.insert(
+                group,
+                EntityControl {
+                    media_id: node.media_id,
+                    entity_id: node.id,
+                    monitored: node.monitored,
+                    next_monitored: !node.monitored,
+                },
+            );
             groups.entry(group).or_default();
             if linked.is_empty() {
                 continue;
@@ -754,49 +890,53 @@ pub(super) fn entity_panel(
             Some(title) => format!("{} · {title}", node.value),
             None => format!("{label} {}", node.value),
         };
-        let date = escape_html(node.air_date.as_deref().unwrap_or("—"));
-        let mut quality = String::new();
+        let date = node.air_date.clone().unwrap_or_else(|| "—".into());
+        let mut quality_buttons = Vec::new();
         for (index, file) in linked.iter().enumerate() {
             labels.entry(file.file_id).or_default().push(name.clone());
             let mut text = file.quality.clone().unwrap_or_else(|| "File".into());
             if linked.len() > 1 {
                 text.push_str(&format!(" · {}", index + 1));
             }
-            quality.push_str(&file_button(file, &text));
+            quality_buttons.push(file_button(file, &text));
         }
         let title = if let [file] = linked {
-            file_button(file, &label)
+            EntityTitle::Button(file_button(file, &label))
         } else {
-            escape_html(&label)
+            EntityTitle::Text(label)
         };
-        groups.entry(group).or_default().push(format!(
-            r#"<tr><td>{title}</td><td>{date}</td><td>{quality}</td><td>{status}</td><td>{control}</td></tr>"#
-        ));
+        groups.entry(group).or_default().push(EntityRow {
+            title,
+            date,
+            quality_buttons,
+            status,
+            media_id: node.media_id,
+            entity_id: node.id,
+            monitored: node.monitored,
+            next_monitored: !node.monitored,
+        });
     }
-    if groups.is_empty() {
-        return "<p>Import files from a library to see individual monitoring controls.</p>"
-            .to_owned();
-    }
-    let mut contents = String::new();
-    for (id, rows) in groups {
-        let table = format!(
-            "<table><thead><tr><th>Title</th><th>Air date</th><th>Quality</th><th>Status</th><th>Action</th></tr></thead><tbody>{}</tbody></table>",
-            rows.concat()
-        );
-        if let Some(name) = paths.get(&id) {
+    let groups = groups
+        .into_iter()
+        .map(|(id, rows)| {
             let (available, total) = counts.get(&id).copied().unwrap_or_default();
-            let open = if expanded { " open" } else { "" };
-            let _ = write!(
-                contents,
-                r#"<div class="season-row"><details class="episode-group"{open}><summary>{}<span class="availability" title="Items with files / known items">{available} / {total}</span></summary>{table}</details>{}</div>"#,
-                escape_html(name),
-                controls[&id]
-            );
-        } else {
-            contents.push_str(&table);
-        }
+            EntityGroup {
+                name: paths.get(&id).cloned(),
+                available,
+                total,
+                control: controls.remove(&id),
+                rows,
+            }
+        })
+        .collect();
+    EntityPanelTemplate {
+        plugin_name: &plugin.name,
+        csrf,
+        expanded,
+        groups,
     }
-    format!(r#"<section id="monitoring">{contents}</section>"#)
+    .render()
+    .expect("render entity panel")
 }
 
 pub(super) async fn entity_action(
@@ -809,13 +949,16 @@ pub(super) async fn entity_action(
         return Redirect::to("/login").into_response();
     };
     if !verify_csrf(&fields, &sess.csrf_token) {
-        return security_headers_html(StatusCode::FORBIDDEN, "<h1>Invalid CSRF token</h1>".into());
+        return security_headers_html(
+            StatusCode::FORBIDDEN,
+            error_page("Invalid CSRF token", None, None),
+        );
     }
     let Some(enabled) = form_value(&fields, "monitored").and_then(|s| s.parse::<bool>().ok())
     else {
         return security_headers_html(
             StatusCode::BAD_REQUEST,
-            "<h1>Invalid monitoring value</h1>".into(),
+            error_page("Invalid monitoring value", None, None),
         );
     };
     let Ok(item) = state.api.get_media(id).await else {
@@ -910,6 +1053,26 @@ pub(super) async fn legacy_detail(
     }
 }
 
+struct MediaFilePathRow {
+    path: String,
+    duration: String,
+    button_html: String,
+}
+
+#[derive(Template)]
+#[template(path = "media-file-paths.html")]
+struct MediaFilePathsTemplate {
+    rows: Vec<MediaFilePathRow>,
+}
+
+struct MonitoringLinks {
+    bookmark_icon: String,
+    expand_icon: String,
+    query_id: Option<i64>,
+    expanded: bool,
+    next_expand: bool,
+}
+
 pub(super) async fn media_edit_page(
     Query(query): Query<DetailQuery>,
     State(state): State<WebState>,
@@ -929,7 +1092,7 @@ pub(super) async fn media_edit_page(
     let Some(loaded) = schemas.into_iter().find(|s| s.name == plugin_name) else {
         return security_headers_html(
             StatusCode::NOT_FOUND,
-            "<h1>Plugin not found</h1>".to_owned(),
+            error_page("Plugin not found", None, None),
         );
     };
     let Ok(items) = state.api.list_media(Some(&plugin_name)).await else {
@@ -949,7 +1112,10 @@ pub(super) async fn media_edit_page(
         })
         .cloned()
     else {
-        return security_headers_html(StatusCode::NOT_FOUND, "<h1>Item not found</h1>".into());
+        return security_headers_html(
+            StatusCode::NOT_FOUND,
+            error_page("Item not found", None, None),
+        );
     };
     let id = item.id;
     let mut labels = HashMap::new();
@@ -980,10 +1146,11 @@ pub(super) async fn media_edit_page(
         serde_json::from_str(&item.properties_json).unwrap_or_else(|_| serde_json::json!({}));
     let fields_html = render_schema_form_fields(&loaded.schema, Some(&props), None);
     let mut dialogs = String::new();
-    let mut file_summary = String::new();
-    let mut paths = String::new();
+    let mut file_summary_text: Option<String> = None;
+    let mut file_summary_buttons: Vec<String> = Vec::new();
+    let mut path_rows = Vec::new();
     if files.is_err() {
-        file_summary.push_str("<span>File details unavailable</span>");
+        file_summary_text = Some("File details unavailable".into());
     }
     for (index, file) in rows.iter().enumerate() {
         let location = if let Some(names) = labels.get(&file.file_id) {
@@ -1005,94 +1172,63 @@ pub(super) async fn media_edit_page(
                     .await
                     .map(matching::length)
                     .unwrap_or_else(|| "Unavailable".into());
-                let _ = write!(
-                    paths,
-                    "<tr><td><code>{}</code></td><td>Linked</td><td>{duration}</td><td>{}</td></tr>",
-                    escape_html(&file.file_path),
-                    file_button(file, &label)
-                );
+                path_rows.push(MediaFilePathRow {
+                    path: file.file_path.clone(),
+                    duration,
+                    button_html: file_button(file, &label),
+                });
             } else {
-                file_summary.push_str(&file_button(file, &label));
+                file_summary_buttons.push(file_button(file, &label));
             }
             label
         };
         dialogs.push_str(&file_dialog(file, &item.title, &location));
     }
-    if !paths.is_empty() {
-        paths = format!(
-            r#"<section class="card"><h2>File paths</h2><table><thead><tr><th>Path</th><th>Status</th><th>Video length</th><th>File details</th></tr></thead><tbody>{paths}</tbody></table></section>"#
-        );
-    }
+    let paths = if path_rows.is_empty() {
+        String::new()
+    } else {
+        MediaFilePathsTemplate { rows: path_rows }
+            .render()
+            .expect("render media file paths")
+    };
     if item.media_type == "movie" && !rows.is_empty() {
-        file_summary = if let [file] = rows {
+        file_summary_buttons.clear();
+        file_summary_text = Some(if let [file] = rows {
             let size = format_bytes(file.size_bytes);
             if let Some(quality) = file.quality.as_deref().filter(|q| !q.is_empty()) {
-                format!("<span>1 file · {} · {size}</span>", escape_html(quality))
+                format!("1 file · {quality} · {size}")
             } else {
-                format!("<span>1 file · {size}</span>")
+                format!("1 file · {size}")
             }
         } else {
             let total_size: i64 = rows.iter().map(|f| f.size_bytes).sum();
-            format!(
-                "<span>{} files · {}</span>",
-                rows.len(),
-                format_bytes(total_size)
-            )
-        };
+            format!("{} files · {}", rows.len(), format_bytes(total_size))
+        });
     }
     let metadata = presentation::metadata(&loaded.schema, &props);
 
-    let pname = escape_html(&loaded.name);
-    let csrf = escape_html(&sess.csrf_token);
-    let base = format!("/library/{pname}/{id}");
     let artwork = dashboard::artwork(&item);
     let backdrop = presentation::backdrop(&props);
     let (scores, reviews) = presentation::reviews(&props);
-    let refresh = if loaded.enrich_enabled
-        && (item.media_type != "movie" || props["tmdb_id"].is_string())
-    {
-        format!(
-            r#"<form method="post" action="{base}/enrich"><input type="hidden" name="_csrf" value="{csrf}"><button>{}Refresh metadata</button></form>"#,
-            dashboard::icon("refresh")
-        )
-    } else {
-        String::new()
-    };
-    let mut provider = String::new();
-    if let Some(id) = props
+    let refresh_icon = (loaded.enrich_enabled
+        && (item.media_type != "movie" || props["tmdb_id"].is_string()))
+    .then(|| dashboard::icon("refresh"));
+    let tvmaze_id = props
         .get("tvmaze_id")
         .and_then(|v| v.as_str())
-        .and_then(|s| s.parse::<u64>().ok())
-    {
-        let _ = write!(
-            provider,
-            r#"<small>Data from <a href="https://www.tvmaze.com/shows/{id}">TVMaze</a> · <a href="https://creativecommons.org/licenses/by-sa/4.0/">CC BY-SA</a></small> "#
-        );
-    }
+        .and_then(|s| s.parse::<u64>().ok());
     let status = if item.monitored != 0 {
         "Monitored"
     } else {
         "Paused"
     };
-    let monitoring = if loaded.schema.hierarchy.is_empty() {
-        String::new()
-    } else {
-        let prefix = query
-            .id
-            .map(|id| format!("id={id}&amp;"))
-            .unwrap_or_default();
-        let toggle = if query.expand {
-            "Collapse all"
-        } else {
-            "Expand all"
-        };
-        format!(
-            r##"<a href="#monitoring">{}Monitoring</a><a href="?{prefix}expand={}#monitoring">{}{toggle}</a>"##,
-            dashboard::icon("bookmark"),
-            !query.expand,
-            dashboard::icon("expand")
-        )
-    };
+    let monitoring = (!loaded.schema.hierarchy.is_empty()).then(|| MonitoringLinks {
+        bookmark_icon: dashboard::icon("bookmark"),
+        expand_icon: dashboard::icon("expand"),
+        query_id: query.id,
+        expanded: query.expand,
+        next_expand: !query.expand,
+    });
     let movie = item.media_type == "movie";
     let trailer = if movie {
         presentation::trailer(&props, &item.title)
@@ -1128,12 +1264,13 @@ pub(super) async fn media_edit_page(
         status,
         edit: dashboard::icon("edit"),
         bookmark: dashboard::icon("bookmark"),
-        refresh,
+        refresh_icon,
         monitoring,
         backdrop,
         artwork,
         scores,
-        file_summary,
+        file_summary_text,
+        file_summary_buttons,
         dialogs,
         fields_html,
         metadata,
@@ -1143,7 +1280,7 @@ pub(super) async fn media_edit_page(
         reviews,
         trailer,
         tmdb: props.get("tmdb_id").is_some(),
-        provider,
+        tvmaze_id,
         hierarchy,
     }
     .render()
@@ -1183,14 +1320,15 @@ struct MediaPage<'a> {
     movie: bool,
     monitored: bool,
     files_failed: bool,
-    refresh: String,
-    monitoring: String,
+    refresh_icon: Option<String>,
+    monitoring: Option<MonitoringLinks>,
     edit: String,
     backdrop: String,
     artwork: String,
     scores: String,
     bookmark: String,
-    file_summary: String,
+    file_summary_text: Option<String>,
+    file_summary_buttons: Vec<String>,
     dialogs: String,
     fields_html: String,
     metadata: String,
@@ -1200,7 +1338,7 @@ struct MediaPage<'a> {
     reviews: String,
     trailer: String,
     tmdb: bool,
-    provider: String,
+    tvmaze_id: Option<u64>,
     hierarchy: String,
 }
 
@@ -1226,7 +1364,7 @@ pub(super) async fn media_edit_action(
     if !verify_csrf(&fields, &sess.csrf_token) {
         return security_headers_html(
             StatusCode::FORBIDDEN,
-            "<h1>403 Invalid CSRF token</h1>".to_owned(),
+            error_page("403 Invalid CSRF token", None, None),
         );
     }
     let Some(existing) = state
@@ -1242,7 +1380,7 @@ pub(super) async fn media_edit_action(
     let Some(loaded) = schemas.into_iter().find(|s| s.name == plugin_name) else {
         return security_headers_html(
             StatusCode::NOT_FOUND,
-            "<h1>Plugin not found</h1>".to_owned(),
+            error_page("Plugin not found", None, None),
         );
     };
     let title = form_value(&fields, "title").unwrap_or_default();
@@ -1250,7 +1388,7 @@ pub(super) async fn media_edit_action(
     let Ok(mut properties) = extract_schema_properties(&loaded.schema, &fields) else {
         return security_headers_html(
             StatusCode::BAD_REQUEST,
-            "<h1>Invalid property values</h1>".to_owned(),
+            error_page("Invalid property values", None, None),
         );
     };
 
@@ -1276,7 +1414,7 @@ pub(super) async fn media_edit_action(
         Ok(item) => Redirect::to(&redirect_path(&state, &item).await).into_response(),
         Err(err) => security_headers_html(
             StatusCode::BAD_REQUEST,
-            format!("<p class=\"error\">{}</p>", escape_html(&err.to_string())),
+            inline_error(&err.to_string()),
         ),
     }
 }
@@ -1293,7 +1431,7 @@ pub(super) async fn media_delete_action(
     if !verify_csrf(&fields, &sess.csrf_token) {
         return security_headers_html(
             StatusCode::FORBIDDEN,
-            "<h1>403 Invalid CSRF token</h1>".to_owned(),
+            error_page("403 Invalid CSRF token", None, None),
         );
     }
     if !state
@@ -1322,7 +1460,7 @@ pub(super) async fn media_enrich_action(
     if !verify_csrf(&fields, &sess.csrf_token) {
         return security_headers_html(
             StatusCode::FORBIDDEN,
-            "<h1>403 Invalid CSRF token</h1>".to_owned(),
+            error_page("403 Invalid CSRF token", None, None),
         );
     }
     if !state
@@ -1345,10 +1483,14 @@ pub(super) async fn media_enrich_action(
     match state.api.enrich_media(id).await {
         Ok(item) => Redirect::to(&redirect_path(&state, &item).await).into_response(),
         Err(error) => {
-            let body = format!(
-                r#"<section class="card"><h1>Metadata refresh failed</h1><p>{}</p><a href="/library/{}/{id}/edit">Back to details</a></section>"#,
-                escape_html(&error.to_string()),
-                escape_html(&plugin_name)
+            let msg = error.to_string();
+            let back = format!("/library/{plugin_name}/{id}/edit");
+            let body = card_error(
+                "section",
+                "Metadata refresh failed",
+                Some(&msg),
+                false,
+                Some((&back, "Back to details")),
             );
             return security_headers_html(
                 StatusCode::BAD_REQUEST,
@@ -1356,6 +1498,18 @@ pub(super) async fn media_enrich_action(
             );
         }
     }
+}
+
+struct MissingRow {
+    href: String,
+    title: String,
+    library_slug: String,
+}
+
+#[derive(Template)]
+#[template(path = "missing.html")]
+struct MissingTemplate {
+    rows: Vec<MissingRow>,
 }
 
 pub(super) async fn missing_page(State(state): State<WebState>, headers: HeaderMap) -> Response {
@@ -1373,7 +1527,7 @@ pub(super) async fn missing_page(State(state): State<WebState>, headers: HeaderM
                 &state,
                 &sess,
                 "Missing",
-                "<h1>Missing</h1><p>Library data unavailable.</p>",
+                &error_page("Missing", Some("Library data unavailable."), None),
             )
             .await,
         );
@@ -1394,64 +1548,67 @@ pub(super) async fn missing_page(State(state): State<WebState>, headers: HeaderM
         })
         .collect();
     let paths = detail_paths(&items);
-    let mut rows = String::new();
-    for item in items
+    let rows = items
         .iter()
         .filter(|item| item.monitored != 0 && !present.contains(&item.id))
-    {
-        let _ = write!(
-            rows,
-            r#"<tr><td><a href="{}">{}</a></td><td>{}</td></tr>"#,
-            escape_html(&paths[&item.id]),
-            escape_html(&item.title),
-            escape_html(&item.library_slug)
-        );
-    }
-    if rows.is_empty() {
-        rows.push_str(r#"<tr><td colspan="2">No missing titles.</td></tr>"#);
-    }
-    let body = format!(
-        r#"<section class="card"><h1>Missing</h1><p>Monitored titles with no matching files in scanned libraries. Partially collected titles are excluded.</p><table><thead><tr><th>Title</th><th>Library</th></tr></thead><tbody>{rows}</tbody></table></section>"#
-    );
+        .map(|item| MissingRow {
+            href: paths[&item.id].clone(),
+            title: item.title.clone(),
+            library_slug: item.library_slug.clone(),
+        })
+        .collect();
+    let body = MissingTemplate { rows }
+        .render()
+        .expect("render missing page");
     security_headers_html(
         StatusCode::OK,
         render_layout(&state, &sess, "Missing", &body).await,
     )
 }
 
+struct CandidateRow<'a> {
+    id: i64,
+    release_title: &'a str,
+    release_indexer: &'a str,
+    plugin_name: &'a str,
+    media_title: &'a str,
+    action: &'a str,
+    reason: &'a str,
+    parsed_detail: String,
+}
+
+#[derive(Template)]
+#[template(path = "candidates.html")]
+struct CandidatesTemplate<'a> {
+    csrf: &'a str,
+    rows: Vec<CandidateRow<'a>>,
+}
+
 pub(super) async fn candidates_page(State(state): State<WebState>, headers: HeaderMap) -> Response {
     let Some((_, sess)) = state.validate_session(&headers) else {
         return Redirect::to("/login").into_response();
     };
-    let rows = state.api.list_candidates().await.unwrap_or_default();
-    let mut table_rows = String::new();
-    for c in &rows {
-        let parsed_detail = summarize_parsed_json(&c.candidate.parsed_json);
-        let _ = write!(
-            table_rows,
-            r#"<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><span class="badge">{}</span></td><td>{}</td><td>{}</td><td>
-  <form class="inline" method="post" action="/candidates/{}/approve"><input type="hidden" name="_csrf" value="{}"><button type="submit">Approve</button></form>
-  <form class="inline" method="post" action="/candidates/{}/reject"><input type="hidden" name="_csrf" value="{}"><button class="danger" type="submit">Reject</button></form>
-</td></tr>"#,
-            escape_html(c.release_title.as_deref().unwrap_or("-")),
-            escape_html(c.release_indexer.as_deref().unwrap_or("-")),
-            escape_html(&c.candidate.plugin_name),
-            escape_html(c.media_title.as_deref().unwrap_or("-")),
-            escape_html(&c.candidate.action),
-            escape_html(c.candidate.reason.as_deref().unwrap_or("")),
-            escape_html(&parsed_detail),
-            c.candidate.id,
-            escape_html(&sess.csrf_token),
-            c.candidate.id,
-            escape_html(&sess.csrf_token),
-        );
-    }
+    let raw_rows = state.api.list_candidates().await.unwrap_or_default();
+    let rows = raw_rows
+        .iter()
+        .map(|c| CandidateRow {
+            id: c.candidate.id,
+            release_title: c.release_title.as_deref().unwrap_or("-"),
+            release_indexer: c.release_indexer.as_deref().unwrap_or("-"),
+            plugin_name: &c.candidate.plugin_name,
+            media_title: c.media_title.as_deref().unwrap_or("-"),
+            action: &c.candidate.action,
+            reason: c.candidate.reason.as_deref().unwrap_or(""),
+            parsed_detail: summarize_parsed_json(&c.candidate.parsed_json),
+        })
+        .collect();
 
-    let body = format!(
-        r#"<div class="card"><h1>Candidates</h1><p>To retry a failed download, check the client queue first, then choose Approve again.</p>
-<table><thead><tr><th>Release</th><th>Indexer</th><th>Plugin</th><th>Matched</th><th>Action</th><th>Reason</th><th>Parsed Details</th><th>Review</th></tr></thead>
-<tbody>{table_rows}</tbody></table></div>"#
-    );
+    let body = CandidatesTemplate {
+        csrf: &sess.csrf_token,
+        rows,
+    }
+    .render()
+    .expect("render candidates page");
     let page = render_layout(&state, &sess, "Candidates", &body).await;
     security_headers_html(StatusCode::OK, page)
 }
@@ -1459,7 +1616,11 @@ pub(super) async fn candidates_page(State(state): State<WebState>, headers: Head
 pub(super) fn action_failed() -> Response {
     security_headers_html(
         StatusCode::BAD_GATEWAY,
-        "<h1>Action failed</h1><p>Check the daemon and client logs before retrying.</p>".to_owned(),
+        error_page(
+            "Action failed",
+            Some("Check the daemon and client logs before retrying."),
+            None,
+        ),
     )
 }
 
@@ -1475,7 +1636,7 @@ pub(super) async fn candidate_approve_action(
     if !verify_csrf(&fields, &sess.csrf_token) {
         return security_headers_html(
             StatusCode::FORBIDDEN,
-            "<h1>403 Invalid CSRF token</h1>".to_owned(),
+            error_page("403 Invalid CSRF token", None, None),
         );
     }
     if let Err(err) = state.api.approve_candidate(id).await {
@@ -1487,8 +1648,10 @@ pub(super) async fn candidate_approve_action(
             .unwrap_or_else(|| "Check the download client queue before trying again.".to_owned());
         return security_headers_html(
             StatusCode::BAD_GATEWAY,
-            format!(
-                r#"<h1>Submission failed</h1><p>{detail}</p><a href="/candidates">Back to candidates</a>"#
+            error_page(
+                "Submission failed",
+                Some(&detail),
+                Some(("/candidates", "Back to candidates")),
             ),
         );
     }
@@ -1507,7 +1670,7 @@ pub(super) async fn candidate_reject_action(
     if !verify_csrf(&fields, &sess.csrf_token) {
         return security_headers_html(
             StatusCode::FORBIDDEN,
-            "<h1>403 Invalid CSRF token</h1>".to_owned(),
+            error_page("403 Invalid CSRF token", None, None),
         );
     }
     if state.api.reject_candidate(id).await.is_err() {
@@ -1516,32 +1679,58 @@ pub(super) async fn candidate_reject_action(
     Redirect::to("/candidates").into_response()
 }
 
+struct GrabRow<'a> {
+    release_title: &'a str,
+    media_title: &'a str,
+    client_type: &'a str,
+    client_ref: &'a str,
+    state: &'a str,
+    dry_run: bool,
+    updated_at: &'a str,
+}
+
+#[derive(Template)]
+#[template(path = "grabs.html")]
+struct GrabsTemplate<'a> {
+    rows: Vec<GrabRow<'a>>,
+}
+
 pub(super) async fn grabs_page(State(state): State<WebState>, headers: HeaderMap) -> Response {
     let Some((_, sess)) = state.validate_session(&headers) else {
         return Redirect::to("/login").into_response();
     };
-    let rows = state.api.list_grabs().await.unwrap_or_default();
-    let mut table_rows = String::new();
-    for g in &rows {
-        let _ = write!(
-            table_rows,
-            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-            escape_html(g.release_title.as_deref().unwrap_or("-")),
-            escape_html(g.media_title.as_deref().unwrap_or("-")),
-            escape_html(&g.grab.client_type),
-            escape_html(g.grab.client_ref.as_deref().unwrap_or("-")),
-            escape_html(&g.grab.state),
-            if g.grab.dry_run != 0 { "yes" } else { "no" },
-            escape_html(&g.grab.updated_at),
-        );
-    }
-    let body = format!(
-        r#"<div class="card"><h1>Grabs</h1>
-<table><thead><tr><th>Release</th><th>Media</th><th>Client</th><th>Ref</th><th>State</th><th>Dry Run</th><th>Updated</th></tr></thead>
-<tbody>{table_rows}</tbody></table></div>"#
-    );
+    let raw_rows = state.api.list_grabs().await.unwrap_or_default();
+    let rows = raw_rows
+        .iter()
+        .map(|g| GrabRow {
+            release_title: g.release_title.as_deref().unwrap_or("-"),
+            media_title: g.media_title.as_deref().unwrap_or("-"),
+            client_type: &g.grab.client_type,
+            client_ref: g.grab.client_ref.as_deref().unwrap_or("-"),
+            state: &g.grab.state,
+            dry_run: g.grab.dry_run != 0,
+            updated_at: &g.grab.updated_at,
+        })
+        .collect();
+    let body = GrabsTemplate { rows }
+        .render()
+        .expect("render grabs page");
     let page = render_layout(&state, &sess, "Grabs", &body).await;
     security_headers_html(StatusCode::OK, page)
+}
+
+struct QueueRow {
+    client_type: String,
+    title: String,
+    state: String,
+    progress: String,
+    client_ref: String,
+}
+
+#[derive(Template)]
+#[template(path = "queue.html")]
+struct QueueTemplate {
+    rows: Vec<QueueRow>,
 }
 
 pub(super) async fn queue_page(State(state): State<WebState>, headers: HeaderMap) -> Response {
@@ -1549,27 +1738,45 @@ pub(super) async fn queue_page(State(state): State<WebState>, headers: HeaderMap
         return Redirect::to("/login").into_response();
     };
     let Ok(snap) = state.api.queue().await else {
-        return security_headers_html(StatusCode::BAD_GATEWAY, "<h1>Download queue unavailable</h1><p>Check the daemon and configured download clients.</p>".to_owned());
-    };
-    let mut q_rows = String::new();
-    for item in snap.queue.iter().chain(snap.history.iter()) {
-        let _ = write!(
-            q_rows,
-            "<tr><td>{}</td><td>{}</td><td>{:?}</td><td>{:.0}%</td><td>{}</td></tr>",
-            escape_html(&item.client_type),
-            escape_html(&item.title),
-            item.state,
-            item.progress * 100.0,
-            escape_html(&item.client_ref),
+        return security_headers_html(
+            StatusCode::BAD_GATEWAY,
+            error_page(
+                "Download queue unavailable",
+                Some("Check the daemon and configured download clients."),
+                None,
+            ),
         );
-    }
-    let body = format!(
-        r#"<div class="card"><h1>Download Queue &amp; History</h1>
-<table><thead><tr><th>Client</th><th>Title</th><th>State</th><th>Progress</th><th>Ref</th></tr></thead>
-<tbody>{q_rows}</tbody></table></div>"#
-    );
+    };
+    let rows = snap
+        .queue
+        .iter()
+        .chain(snap.history.iter())
+        .map(|item| QueueRow {
+            client_type: item.client_type.clone(),
+            title: item.title.clone(),
+            state: format!("{:?}", item.state),
+            progress: format!("{:.0}", item.progress * 100.0),
+            client_ref: item.client_ref.clone(),
+        })
+        .collect();
+    let body = QueueTemplate { rows }
+        .render()
+        .expect("render queue page");
     let page = render_layout(&state, &sess, "Queue", &body).await;
     security_headers_html(StatusCode::OK, page)
+}
+
+struct FileEventRow {
+    event_type: String,
+    path: String,
+    size: String,
+    detected_at: String,
+}
+
+#[derive(Template)]
+#[template(path = "file-events.html")]
+struct FileEventsTemplate {
+    rows: Vec<FileEventRow>,
 }
 
 pub(super) async fn file_events_page(
@@ -1579,51 +1786,61 @@ pub(super) async fn file_events_page(
     let Some((_, sess)) = state.validate_session(&headers) else {
         return Redirect::to("/login").into_response();
     };
-    let rows = state.api.list_file_events().await.unwrap_or_default();
-    let mut table_rows = String::new();
-    for ev in &rows {
-        let _ = write!(
-            table_rows,
-            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-            escape_html(&ev.event_type),
-            escape_html(&ev.path),
-            ev.size_bytes
+    let raw_rows = state.api.list_file_events().await.unwrap_or_default();
+    let rows = raw_rows
+        .into_iter()
+        .map(|ev| FileEventRow {
+            event_type: ev.event_type,
+            path: ev.path,
+            size: ev
+                .size_bytes
                 .map(|b| b.to_string())
                 .unwrap_or_else(|| "-".to_owned()),
-            escape_html(&ev.detected_at),
-        );
-    }
-    let body = format!(
-        r#"<div class="card"><h1>Observed File Events</h1>
-<table><thead><tr><th>Event</th><th>Path</th><th>Size</th><th>Detected</th></tr></thead>
-<tbody>{table_rows}</tbody></table></div>"#
-    );
+            detected_at: ev.detected_at,
+        })
+        .collect();
+    let body = FileEventsTemplate { rows }
+        .render()
+        .expect("render file events page");
     let page = render_layout(&state, &sess, "File Events", &body).await;
     security_headers_html(StatusCode::OK, page)
 }
 
+struct IndexerDefRow {
+    name: String,
+    kind: String,
+    version: String,
+    previous_version: String,
+    sha256_prefix: String,
+    installed_at: String,
+}
+
+#[derive(Template)]
+#[template(path = "indexer-definitions.html")]
+struct IndexerDefinitionsTemplate<'a> {
+    csrf: &'a str,
+    rows: Vec<IndexerDefRow>,
+}
+
 pub(super) async fn definitions_panel(state: &WebState, sess: &SessionEntry) -> String {
     let defs = state.api.list_indexers().await.unwrap_or_default();
-    let mut rows = String::new();
-    for d in &defs {
-        let _ = write!(
-            rows,
-            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><code>{}</code></td><td>{}</td></tr>",
-            escape_html(&d.name),
-            escape_html(&d.kind),
-            escape_html(&d.version),
-            escape_html(d.previous_version.as_deref().unwrap_or("-")),
-            escape_html(&d.sha256.chars().take(12).collect::<String>()),
-            escape_html(&d.installed_at),
-        );
+    let rows = defs
+        .into_iter()
+        .map(|d| IndexerDefRow {
+            name: d.name,
+            kind: d.kind,
+            version: d.version,
+            previous_version: d.previous_version.unwrap_or_else(|| "-".into()),
+            sha256_prefix: d.sha256.chars().take(12).collect(),
+            installed_at: d.installed_at,
+        })
+        .collect();
+    IndexerDefinitionsTemplate {
+        csrf: &sess.csrf_token,
+        rows,
     }
-    format!(
-        r#"<details class="card"><summary>Indexer definitions</summary>
-<form method="post" action="/indexers/reload"><input type="hidden" name="_csrf" value="{}"><button type="submit">Reload Definitions</button></form>
-<table><thead><tr><th>Name</th><th>Kind</th><th>Version</th><th>Previous</th><th>SHA-256</th><th>Installed</th></tr></thead>
-<tbody>{rows}</tbody></table></details>"#,
-        escape_html(&sess.csrf_token)
-    )
+    .render()
+    .expect("render indexer definitions")
 }
 
 pub(super) async fn indexers_reload_action(
@@ -1637,13 +1854,32 @@ pub(super) async fn indexers_reload_action(
     if !verify_csrf(&fields, &sess.csrf_token) {
         return security_headers_html(
             StatusCode::FORBIDDEN,
-            "<h1>403 Invalid CSRF token</h1>".to_owned(),
+            error_page("403 Invalid CSRF token", None, None),
         );
     }
     if state.api.reload_indexers().await.is_err() {
         return action_failed();
     }
     Redirect::to("/indexers").into_response()
+}
+
+struct LibraryFolderRow {
+    id: i64,
+    path: String,
+    library_name: String,
+    file_count: i64,
+    created_at: String,
+    is_movie: bool,
+}
+
+#[derive(Template)]
+#[template(path = "libraries.html")]
+struct LibrariesTemplate<'a> {
+    error_msg: Option<&'a str>,
+    settings_html: String,
+    csrf: &'a str,
+    rows: Vec<LibraryFolderRow>,
+    catalog_options: Vec<(&'a str, &'a str)>,
 }
 
 pub(super) async fn render_libraries_view(
@@ -1655,85 +1891,58 @@ pub(super) async fn render_libraries_view(
     let schemas = state.api.schemas().await.unwrap_or_default();
 
     if schemas.is_empty() {
-        return render_layout(state, sess, "Libraries", r#"<h1>Libraries</h1><p>Enable a plugin and restart Annatarr to add or scan folders. <a href="/settings">Review retained data</a></p>"#).await;
+        return render_layout(
+            state,
+            sess,
+            "Libraries",
+            &error_page(
+                "Libraries",
+                Some("Enable a plugin and restart Annatarr to add or scan folders."),
+                Some(("/settings", "Review retained data")),
+            ),
+        )
+        .await;
     }
     let summary = state.api.summary().await.ok();
     let catalogs = summary
         .as_ref()
         .map(|s| s.catalogs.as_slice())
         .unwrap_or_default();
-    let settings = catalog::settings(catalogs, &schemas, &escape_html(&sess.csrf_token));
-    let mut rows = String::new();
-    for lib in &libs {
-        let scan_label = if schemas
-            .iter()
-            .any(|s| s.name == lib.plugin_name && s.schema.media_type == "movie")
-        {
-            "Scan &amp; Review"
-        } else {
-            "Scan &amp; Add Items"
-        };
-        let _ = write!(
-            rows,
-            r#"<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td><td>
-  <form class="inline" method="post" action="/libraries/{}/scan"><input type="hidden" name="_csrf" value="{}"><button type="submit">Scan Now</button></form>
-  <form class="inline" method="post" action="/libraries/{}/import"><input type="hidden" name="_csrf" value="{}"><button type="submit">{scan_label}</button></form>
-  <details><summary>Detach folder</summary><form method="post" action="/libraries/{}/delete"><input type="hidden" name="_csrf" value="{}"><p>Stop watching this folder and clear its file associations? Files stay on disk.</p><button class="danger" type="submit">Confirm detach</button></form></details>
-</td></tr>"#,
-            escape_html(&lib.path),
-            escape_html(
-                catalogs
-                    .iter()
-                    .find(|c| c.id == lib.catalog_id)
-                    .map(|c| c.name.as_str())
-                    .unwrap_or(&lib.library_slug)
-            ),
-            lib.file_count,
-            escape_html(&lib.created_at),
-            lib.id,
-            escape_html(&sess.csrf_token),
-            lib.id,
-            escape_html(&sess.csrf_token),
-            lib.id,
-            escape_html(&sess.csrf_token),
-        );
+    let settings_html = catalog::settings(catalogs, &schemas, &sess.csrf_token);
+    let rows = libs
+        .into_iter()
+        .map(|lib| {
+            let is_movie = schemas
+                .iter()
+                .any(|s| s.name == lib.plugin_name && s.schema.media_type == "movie");
+            let library_name = catalogs
+                .iter()
+                .find(|c| c.id == lib.catalog_id)
+                .map(|c| c.name.clone())
+                .unwrap_or(lib.library_slug);
+            LibraryFolderRow {
+                id: lib.id,
+                path: lib.path,
+                library_name,
+                file_count: lib.file_count,
+                created_at: lib.created_at,
+                is_movie,
+            }
+        })
+        .collect();
+    let catalog_options = catalogs
+        .iter()
+        .map(|c| (c.slug.as_str(), c.name.as_str()))
+        .collect();
+    let body = LibrariesTemplate {
+        error_msg,
+        settings_html,
+        csrf: &sess.csrf_token,
+        rows,
+        catalog_options,
     }
-
-    let mut plugin_options = String::new();
-    for c in catalogs {
-        let _ = write!(
-            plugin_options,
-            r#"<option value="{}">{}</option>"#,
-            escape_html(&c.slug),
-            escape_html(&c.name)
-        );
-    }
-
-    let err_html = error_msg
-        .map(|m| format!(r#"<p class="error">{}</p>"#, escape_html(m)))
-        .unwrap_or_default();
-
-    let body = format!(
-        r#"{err_html}{settings}<div class="card">
-<h2>Library folders</h2>
-<p>Configured directories are observed read-only for existing quality information and live filesystem events.</p>
-<table>
-  <thead><tr><th>Directory Path</th><th>Library</th><th>Observed Files</th><th>Added</th><th>Actions</th></tr></thead>
-  <tbody>{rows}</tbody>
-</table>
-</div>
-<div class="card">
-<h2>Add Library Folder</h2>
-<form method="post" action="/libraries/add">
-  <input type="hidden" name="_csrf" value="{csrf}">
-  <div class="field-row"><label>Directory Path *</label><input type="text" name="path" placeholder="/media/shows" required></div>
-  <div class="field-row"><label>Library *</label><select name="plugin_name" required>{plugin_options}</select></div>
-  <div class="field-row"><label>On adding a folder</label><select name="scan"><option value="import" selected>Scan and import (movies require review)</option><option value="true">Scan only for manual review</option><option value="false">Skip initial scan</option></select></div>
-  <button type="submit">Add folder</button>
-</form>
-</div>"#,
-        csrf = escape_html(&sess.csrf_token),
-    );
+    .render()
+    .expect("render libraries view");
     render_layout(state, sess, "Libraries", &body).await
 }
 
@@ -1756,7 +1965,7 @@ pub(super) async fn library_create_action(
     if !verify_csrf(&fields, &sess.csrf_token) {
         return security_headers_html(
             StatusCode::FORBIDDEN,
-            "<h1>403 Invalid CSRF token</h1>".to_owned(),
+            error_page("403 Invalid CSRF token", None, None),
         );
     }
 
@@ -1820,7 +2029,7 @@ pub(super) async fn library_scan_action(
     if !verify_csrf(&fields, &sess.csrf_token) {
         return security_headers_html(
             StatusCode::FORBIDDEN,
-            "<h1>403 Invalid CSRF token</h1>".to_owned(),
+            error_page("403 Invalid CSRF token", None, None),
         );
     }
     if state.api.scan_library(id).await.is_err() {
@@ -1841,7 +2050,7 @@ pub(super) async fn library_import_action(
     if !verify_csrf(&fields, &sess.csrf_token) {
         return security_headers_html(
             StatusCode::FORBIDDEN,
-            "<h1>403 Invalid CSRF token</h1>".to_owned(),
+            error_page("403 Invalid CSRF token", None, None),
         );
     }
     if state.api.import_library(id).await.is_err() {
@@ -1874,13 +2083,47 @@ pub(super) async fn library_delete_action(
     if !verify_csrf(&fields, &sess.csrf_token) {
         return security_headers_html(
             StatusCode::FORBIDDEN,
-            "<h1>403 Invalid CSRF token</h1>".to_owned(),
+            error_page("403 Invalid CSRF token", None, None),
         );
     }
     if state.api.delete_library(id).await.is_err() {
         return action_failed();
     }
     Redirect::to("/libraries").into_response()
+}
+
+struct QualityOption<'a> {
+    value: &'a str,
+    selected: bool,
+}
+
+enum FieldWidget<'a> {
+    Textarea,
+    Date,
+    QualitySelect(Vec<QualityOption<'a>>),
+    FlagSelect,
+    Number { step_any: bool },
+    Text,
+}
+
+struct FormFieldView<'a> {
+    input_name: String,
+    label: &'a str,
+    required: bool,
+    value: String,
+    widget: FieldWidget<'a>,
+}
+
+struct FieldGroupView<'a> {
+    name: String,
+    fields: Vec<FormFieldView<'a>>,
+}
+
+#[derive(Template)]
+#[template(path = "schema-form-fields.html")]
+struct SchemaFormFieldsTemplate<'a> {
+    hidden_fields: Vec<(&'a str, String)>,
+    groups: Vec<FieldGroupView<'a>>,
 }
 
 pub(super) fn render_schema_form_fields(
@@ -1891,7 +2134,7 @@ pub(super) fn render_schema_form_fields(
     let mut ranked_qualities: Vec<&QualityDef> = schema.qualities.iter().collect();
     ranked_qualities.sort_by_key(|q| q.rank);
 
-    let mut out = String::new();
+    let mut hidden_fields = Vec::new();
     let mut groups: BTreeMap<String, Vec<&FieldDef>> = BTreeMap::new();
     for f in &schema.fields {
         if PROVIDER_FIELDS.contains(&f.name.as_str())
@@ -1908,12 +2151,7 @@ pub(super) fn render_schema_form_fields(
                 .any(|child| schema.hierarchy.contains(&child.name) && child.group == f.group)
         {
             if let Some(value) = existing.and_then(|obj| obj.get(&f.name)) {
-                let _ = write!(
-                    out,
-                    r#"<input type="hidden" name="prop_{}" value="{}">"#,
-                    escape_html(&f.name),
-                    escape_html(&format_prop_for_display(Some(value)))
-                );
+                hidden_fields.push((f.name.as_str(), format_prop_for_display(Some(value))));
             }
             continue;
         }
@@ -1921,116 +2159,61 @@ pub(super) fn render_schema_form_fields(
         groups.entry(grp).or_default().push(f);
     }
 
-    for (group_name, fields) in groups {
-        let _ = write!(
-            out,
-            "<fieldset><legend>{}</legend>",
-            escape_html(&group_name)
-        );
-        for f in fields {
-            let current_val = existing
-                .and_then(|obj| obj.get(&f.name))
-                .map(|v| format_prop_for_display(Some(v)))
-                .or_else(|| {
-                    quality
-                        .filter(|_| f.name == "quality_cutoff")
-                        .map(str::to_owned)
-                })
-                .unwrap_or_default();
-            let req_attr = if f.required { " required" } else { "" };
-            let req_mark = if f.required { " *" } else { "" };
-            let input_name = format!("prop_{}", f.name);
-
-            let _ = write!(
-                out,
-                r#"<div class="field-row"><label for="{}">{}{}</label>"#,
-                escape_html(&input_name),
-                escape_html(&f.label),
-                req_mark
-            );
-            match f.widget.as_deref() {
-                Some("textarea") => {
-                    let _ = write!(
-                        out,
-                        r#"<textarea id="{0}" name="{}" rows="3"{req_attr}>{}</textarea>"#,
-                        escape_html(&input_name),
-                        escape_html(&current_val)
-                    );
-                }
-                Some("date") => {
-                    let _ = write!(
-                        out,
-                        r#"<input type="date" id="{0}" name="{}" value="{}"{req_attr}>"#,
-                        escape_html(&input_name),
-                        escape_html(&current_val)
-                    );
-                }
-                Some("select") if f.name.contains("quality") => {
-                    let _ = write!(
-                        out,
-                        r#"<select id="{0}" name="{}"{req_attr}><option value="">-- none --</option>"#,
-                        escape_html(&input_name)
-                    );
-                    for q in &ranked_qualities {
-                        let sel = if q.label == current_val {
-                            " selected"
-                        } else {
-                            ""
-                        };
-                        let _ = write!(
-                            out,
-                            r#"<option value="{}"{sel}>{}</option>"#,
-                            escape_html(&q.label),
-                            escape_html(&q.label)
-                        );
+    let groups = groups
+        .into_iter()
+        .map(|(group_name, fields)| {
+            let field_views = fields
+                .into_iter()
+                .map(|f| {
+                    let value = existing
+                        .and_then(|obj| obj.get(&f.name))
+                        .map(|v| format_prop_for_display(Some(v)))
+                        .or_else(|| {
+                            quality
+                                .filter(|_| f.name == "quality_cutoff")
+                                .map(str::to_owned)
+                        })
+                        .unwrap_or_default();
+                    let widget = match f.widget.as_deref() {
+                        Some("textarea") => FieldWidget::Textarea,
+                        Some("date") => FieldWidget::Date,
+                        Some("select") if f.name.contains("quality") => FieldWidget::QualitySelect(
+                            ranked_qualities
+                                .iter()
+                                .map(|q| QualityOption {
+                                    value: q.label.as_str(),
+                                    selected: q.label == value,
+                                })
+                                .collect(),
+                        ),
+                        _ if f.kind == "flag" => FieldWidget::FlagSelect,
+                        _ if f.kind == "int" || f.kind == "real" => FieldWidget::Number {
+                            step_any: f.kind == "real",
+                        },
+                        _ if f.kind == "date" => FieldWidget::Date,
+                        _ => FieldWidget::Text,
+                    };
+                    FormFieldView {
+                        input_name: format!("prop_{}", f.name),
+                        label: &f.label,
+                        required: f.required,
+                        value,
+                        widget,
                     }
-                    out.push_str("</select>");
-                }
-                _ if f.kind == "flag" => {
-                    let sel_true = if current_val == "true" {
-                        " selected"
-                    } else {
-                        ""
-                    };
-                    let sel_false = if current_val == "false" {
-                        " selected"
-                    } else {
-                        ""
-                    };
-                    let _ = write!(
-                        out,
-                        r#"<select id="{0}" name="{}"><option value="">-- unset --</option><option value="true"{sel_true}>Yes</option><option value="false"{sel_false}>No</option></select>"#,
-                        escape_html(&input_name)
-                    );
-                }
-                _ if f.kind == "int" || f.kind == "real" => {
-                    let step = if f.kind == "real" {
-                        r#" step="any""#
-                    } else {
-                        ""
-                    };
-                    let _ = write!(
-                        out,
-                        r#"<input type="number"{step} id="{0}" name="{}" value="{}"{req_attr}>"#,
-                        escape_html(&input_name),
-                        escape_html(&current_val)
-                    );
-                }
-                _ => {
-                    let input_type = if f.kind == "date" { "date" } else { "text" };
-                    let _ = write!(
-                        out,
-                        r#"<input type="{input_type}" id="{0}" name="{}" value="{}"{req_attr}>"#,
-                        escape_html(&input_name),
-                        escape_html(&current_val)
-                    );
-                }
+                })
+                .collect();
+            FieldGroupView {
+                name: group_name,
+                fields: field_views,
             }
-            out.push_str("</div>");
-        }
-        out.push_str("</fieldset>");
+        })
+        .collect();
+    SchemaFormFieldsTemplate {
+        hidden_fields,
+        groups,
     }
-    out
+    .render()
+    .expect("render schema form fields")
 }
 
 pub(super) fn extract_schema_properties(

@@ -101,6 +101,7 @@ impl wit_host::Host for HostState {
 }
 
 struct RegisteredPlugin {
+    discovery_role: bool,
     feeds: Vec<wire::Feed>,
     sidecar: Option<sidecar::SidecarCapability>,
     loaded: Arc<LoadedPlugin>,
@@ -115,7 +116,7 @@ struct RegisteredPlugin {
 
 impl RegisteredPlugin {
     fn is_media_plugin(&self) -> bool {
-        self.feeds.is_empty() && self.sidecar.is_none()
+        !self.discovery_role && self.sidecar.is_none()
     }
 }
 
@@ -510,9 +511,10 @@ impl PluginRuntime for WasmtimeRuntime {
                     .map_err(|e| wt("sidecar exports", e))?;
                 let responses = responses
                     .into_iter()
-                    .map(|r| s_enrich::HttpResponse {
+                    .map(|r| sidecar::wire::SidecarHttpResponse {
                         id: r.id,
                         status: r.status,
+                        headers: r.headers,
                         body: r.body,
                         error: r.error.map(|e| match e {
                             FetchError::Timeout => s_enrich::FetchError::Timeout,
@@ -582,6 +584,7 @@ impl PluginRuntime for WasmtimeRuntime {
 
         let discovery_role = manifest.capabilities.discover.is_some();
         let sidecar_role = manifest.capabilities.sidecar.is_some();
+        let allowed_hosts: Vec<String> = policy.allow_hosts.iter().cloned().collect();
         let (mut schema, feeds, sidecar_cap) = tokio::time::timeout(
             self.limits.call_timeout,
             tokio::task::spawn_blocking(
@@ -591,12 +594,37 @@ impl PluginRuntime for WasmtimeRuntime {
                         .instantiate(&mut store)
                         .map_err(|e| wt("component instantiation failed", e))?;
                     if discovery_role {
-                        let provider = wire::DiscoveryPlugin::new(&mut store, &component_instance)
-                            .map_err(|e| wt("invalid discovery exports", e))?;
-                        let feeds = provider
-                            .call_list_feeds(&mut store)
-                            .map_err(|e| wt("list-feeds", e))?;
-                        discovery::validate_feeds(&feeds)?;
+                        let feeds = if component_instance
+                            .get_func(&mut store, "list-feeds-for-hosts")
+                            .is_some()
+                        {
+                            let provider = discovery::filtered_wire::FilteredDiscoveryPlugin::new(
+                                &mut store,
+                                &component_instance,
+                            )
+                            .map_err(|e| wt("invalid filtered discovery exports", e))?;
+                            let feeds = provider
+                                .call_list_feeds_for_hosts(&mut store, &allowed_hosts)
+                                .map_err(|e| wt("list-feeds-for-hosts", e))?
+                                .into_iter()
+                                .map(|f| wire::Feed {
+                                    id: f.id,
+                                    title: f.title,
+                                    media_type: f.media_type,
+                                })
+                                .collect::<Vec<_>>();
+                            discovery::validate_feeds_allow_empty(&feeds)?;
+                            feeds
+                        } else {
+                            let provider =
+                                wire::DiscoveryPlugin::new(&mut store, &component_instance)
+                                    .map_err(|e| wt("invalid discovery exports", e))?;
+                            let feeds = provider
+                                .call_list_feeds(&mut store)
+                                .map_err(|e| wt("list-feeds", e))?;
+                            discovery::validate_feeds(&feeds)?;
+                            feeds
+                        };
                         return Ok((
                             MediaSchema {
                                 display_name: plugin_name,
@@ -724,6 +752,7 @@ impl PluginRuntime for WasmtimeRuntime {
             map.insert(
                 cfg.name.clone(),
                 RegisteredPlugin {
+                    discovery_role,
                     feeds,
                     sidecar: sidecar_cap,
                     loaded: Arc::new(loaded.clone()),
@@ -1150,6 +1179,9 @@ fn from_wit_step(raw: wit_enrich::Step) -> EnrichStep {
                     headers: r.headers,
                     body: None,
                     credential: r.credential,
+                    extra_credentials: Vec::new(),
+                    session_bearer: None,
+                    cookies: Vec::new(),
                 })
                 .collect(),
             state: n.state,

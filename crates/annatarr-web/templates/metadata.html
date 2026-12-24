@@ -1,0 +1,29 @@
+<h1>Metadata</h1><p>Choose a source for each library. Changes apply on the next metadata refresh.</p>
+{% if !message.is_empty() %}<p class="provider-message" role="status">{{ message }}</p>{% endif %}
+<section id="providers" class="card provider"><h2>Metadata providers</h2>
+{% for form in providers %}
+<form method="post" action="/metadata" class="provider-choice">
+  <input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="plugin" value="{{ form.plugin_name }}">
+  <label>{{ form.display_name }}<select name="provider" required>{% for opt in form.options %}<option value="{{ opt.value }}"{% if opt.selected %} selected{% endif %}{% if !opt.available %} disabled{% endif %}>{{ opt.label }}{% if !opt.available %} (not configured){% endif %}</option>{% endfor %}</select></label>
+  <button name="action" value="provider"{% if !form.enrich_enabled %} disabled{% endif %}>Save provider</button></form>
+{% endfor %}
+<p>TVMaze and the hosted Skyhook services use no API key. Skyhook is operated by Sonarr and Radarr. Check their usage terms before enabling it.</p>
+<small>Custom proxies require an HTTPS <code>proxy_url</code> in the plugin grants.</small></section>
+<section class="card provider"><div class="section-head"><h2>TMDB Direct</h2><span class="badge">{{ state_label }}</span></div>
+{% if consumers.is_empty() %}
+<p>No plugins have a TMDB credential grant. The offline demo disables all network providers.</p>
+{% else %}
+<p>Available to <strong>{{ consumers }}</strong>. Only TMDB Direct uses this credential.</p>
+{% if !external.is_empty() %}<p>A saved credential overrides external settings for {{ external }} until removed.</p>{% endif %}
+<form method="post" action="/metadata">
+  <input type="hidden" name="_csrf" value="{{ csrf }}">
+  <label class="field-row">TMDB API key or API Read Access Token
+  <input type="password" name="credential" autocomplete="new-password" maxlength="4096" required placeholder="Paste a key or token">
+  <small>Stored in an owner-only file on the daemon host. <a href="https://www.themoviedb.org/settings/api" rel="noreferrer" target="_blank">Get a credential from TMDB ↗</a></small></label>
+  <button name="action" value="save">Test &amp; save</button></form>
+{% endif %}
+{% if saved %}
+<form method="post" action="/metadata"><input type="hidden" name="_csrf" value="{{ csrf }}">
+<button class="danger" name="action" value="remove">Remove saved credential</button></form>
+{% endif %}
+</section>

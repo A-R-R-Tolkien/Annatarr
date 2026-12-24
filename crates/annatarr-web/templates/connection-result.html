@@ -1,0 +1,8 @@
+<section class="card"><h2 role="status">{{ message }}</h2><p><a href="{{ path }}">Back to settings</a></p>
+{% if !categories.is_empty() %}
+<details><summary>Available categories</summary><ul>{% for cat in categories %}<li>{{ cat.0 }} · {{ cat.1 }}</li>{% endfor %}</ul></details>
+{% endif %}
+{% if let Some(editor) = editor_html %}
+<p>Re-enter any new credentials before saving. Saved credentials stay hidden.</p>{{ editor|safe }}
+{% endif %}
+</section>

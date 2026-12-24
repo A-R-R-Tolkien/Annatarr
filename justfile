@@ -9,7 +9,9 @@ default:
 build-plugins:
     #!/usr/bin/env bash
     set -euo pipefail
-    cargo build -p sandbox-test-plugin --target wasm32-wasip2 --release
+    RUSTFLAGS="--remap-path-prefix=$HOME=/build/runner" cargo build -p sandbox-test-plugin --target wasm32-wasip2 --release
+    mkdir -p plugins/sandbox-test-plugin
+    cp crates/sandbox-test-plugin/plugin.toml plugins/sandbox-test-plugin/plugin.toml
     cp target/wasm32-wasip2/release/sandbox_test_plugin.wasm plugins/sandbox-test-plugin/sandbox_test_plugin.wasm
 
     plugins_dir="${ANNATARR_PLUGINS_DIR:-../annatar-plugins}"
@@ -17,7 +19,7 @@ build-plugins:
         echo "Missing annatar-plugins checkout at '$plugins_dir' (set ANNATARR_PLUGINS_DIR to override)." >&2
         exit 1
     fi
-    cargo build --manifest-path "$plugins_dir/Cargo.toml" -p saga -p kino -p discovery -p babel --target wasm32-wasip2 --release
+    RUSTFLAGS="--remap-path-prefix=$HOME=/build/runner" cargo build --manifest-path "$plugins_dir/Cargo.toml" -p saga -p kino -p discovery -p babel --target wasm32-wasip2 --release
     for plugin in saga kino discovery babel; do
         wasm="${plugin//-/_}.wasm"
         mkdir -p "plugins/$plugin"
