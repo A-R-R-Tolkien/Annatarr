@@ -1,7 +1,13 @@
-<div class="card"><h1>Grabs</h1>
-<table><thead><tr><th>Release</th><th>Media</th><th>Client</th><th>Ref</th><th>State</th><th>Dry Run</th><th>Updated</th></tr></thead>
+<header class="page-head"><div><h1>Grabs</h1><p>Releases sent to your download clients and their latest status.</p></div></header>
+<section class="card">
+{% if rows.is_empty() %}
+<div class="empty-state"><h2>No grabs yet</h2><p>Approved releases sent to your download clients will appear here.</p></div>
+{% else %}
+<table><thead><tr><th>Release</th><th>Title</th><th>Client</th><th>State</th><th>Updated</th></tr></thead>
 <tbody>
 {% for row in rows %}
-<tr><td>{{ row.release_title }}</td><td>{{ row.media_title }}</td><td>{{ row.client_type }}</td><td>{{ row.client_ref }}</td><td>{{ row.state }}</td><td>{% if row.dry_run %}yes{% else %}no{% endif %}</td><td>{{ row.updated_at }}</td></tr>
+<tr><td><div><strong>{{ row.release_title }}</strong></div>{% if row.client_ref != "-" %}<small><code>{{ row.client_ref }}</code></small>{% endif %}</td><td>{{ row.media_title }}</td><td>{{ row.client_label }}</td><td><span class="badge {{ row.state_badge }}">{{ row.state }}</span>{% if row.dry_run %} <span class="badge warn">Dry run</span>{% endif %}</td><td><time datetime="{{ row.updated_at }}" title="{{ row.updated_at }}">{{ row.updated_label }}</time></td></tr>
 {% endfor %}
-</tbody></table></div>
+</tbody></table>
+{% endif %}
+</section>

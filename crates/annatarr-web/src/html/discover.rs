@@ -276,7 +276,17 @@ fn build_card(
     csrf: &str,
     lazy: bool,
 ) -> DiscoverCard {
-    let poster = poster(&item, lazy).unwrap_or_else(|| dashboard::icon("film"));
+    let poster = poster(&item, lazy).unwrap_or_else(|| {
+        let tint = item
+            .title
+            .bytes()
+            .fold(0usize, |acc, b| acc.wrapping_add(b as usize))
+            % 5;
+        format!(
+            r#"<span class="art tint-{tint}" aria-hidden="true"><span>{}</span></span>"#,
+            escape_html(&item.title)
+        )
+    });
     let year = item.year.map(|y| y.to_string()).unwrap_or_default();
     let action = if owned {
         CardAction::Owned

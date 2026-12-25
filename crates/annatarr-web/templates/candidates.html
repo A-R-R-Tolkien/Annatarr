@@ -1,10 +1,17 @@
-<div class="card"><h1>Candidates</h1><p>To retry a failed download, check the client queue first, then choose Approve again.</p>
-<table><thead><tr><th>Release</th><th>Indexer</th><th>Plugin</th><th>Matched</th><th>Action</th><th>Reason</th><th>Parsed Details</th><th>Review</th></tr></thead>
+<header class="page-head"><div><h1>Candidates</h1><p>Evaluated releases awaiting review before sending to a download client.</p></div></header>
+<section class="card">
+{% if rows.is_empty() %}
+<div class="empty-state"><h2>No pending candidates</h2><p>Matching releases from your indexers will appear here when review is needed.</p></div>
+{% else %}
+<p><small>To retry a failed download, check the client queue first, then choose Approve again.</small></p>
+<table><thead><tr><th>Release</th><th>Matched</th><th>Decision</th><th>Review</th></tr></thead>
 <tbody>
 {% for row in rows %}
-<tr><td>{{ row.release_title }}</td><td>{{ row.release_indexer }}</td><td>{{ row.plugin_name }}</td><td>{{ row.media_title }}</td><td><span class="badge">{{ row.action }}</span></td><td>{{ row.reason }}</td><td>{{ row.parsed_detail }}</td><td>
+<tr><td><div><strong>{{ row.release_title }}</strong></div><small>{{ row.release_indexer }} · {{ row.plugin_name }}{% if !row.parsed_detail.is_empty() %} · {{ row.parsed_detail }}{% endif %}</small>{% if !row.reason.is_empty() %}<div><small>{{ row.reason }}</small></div>{% endif %}</td><td>{{ row.media_title }}</td><td><span class="badge {{ row.action_badge }}">{{ row.action }}</span></td><td><div class="plugin-actions">
   <form class="inline" method="post" action="/candidates/{{ row.id }}/approve"><input type="hidden" name="_csrf" value="{{ csrf }}"><button type="submit">Approve</button></form>
-  <form class="inline" method="post" action="/candidates/{{ row.id }}/reject"><input type="hidden" name="_csrf" value="{{ csrf }}"><button class="danger" type="submit">Reject</button></form>
-</td></tr>
+  <form class="inline" method="post" action="/candidates/{{ row.id }}/reject"><input type="hidden" name="_csrf" value="{{ csrf }}"><button class="secondary" type="submit">Reject</button></form>
+</div></td></tr>
 {% endfor %}
-</tbody></table></div>
+</tbody></table>
+{% endif %}
+</section>

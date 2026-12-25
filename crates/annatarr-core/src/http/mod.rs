@@ -1309,11 +1309,42 @@ pub struct LocalClientHttp {
 impl LocalClientHttp {
     /// Creates a cookie-enabled local HTTP client for download client APIs.
     pub fn new() -> Result<Self> {
-        let client = reqwest::Client::builder()
+        Self::build(None)
+    }
+
+    /// Creates a cookie-enabled local HTTP client that sends matching `Origin`
+    /// and `Referer` headers derived from `base_url` (required by qBittorrent
+    /// WebUI CSRF protection).
+    pub fn with_origin(base_url: &str) -> Result<Self> {
+        Self::build(Some(base_url))
+    }
+
+    fn build(origin_base_url: Option<&str>) -> Result<Self> {
+        let mut builder = reqwest::Client::builder()
             .user_agent(DEFAULT_USER_AGENT)
             .cookie_store(true)
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(15));
+        if let Some(base) = origin_base_url
+            && let Ok(parsed) = Url::parse(base)
+            && matches!(parsed.scheme(), "http" | "https")
+        {
+            let mut headers = HeaderMap::new();
+            let origin = parsed.origin().ascii_serialization();
+            if origin != "null"
+                && let Ok(val) = HeaderValue::from_str(&origin)
+            {
+                headers.insert(reqwest::header::ORIGIN, val);
+            }
+            let referer = format!("{}/", base.trim_end_matches('/'));
+            if let Ok(val) = HeaderValue::from_str(&referer) {
+                headers.insert(reqwest::header::REFERER, val);
+            }
+            if !headers.is_empty() {
+                builder = builder.default_headers(headers);
+            }
+        }
+        let client = builder
             .build()
             .context("failed to initialize download client HTTP transport")?;
         Ok(Self { client })
@@ -1345,6 +1376,7 @@ impl LocalClientHttp {
             .form(form)
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .context("download client POST form failed")?;
         let status = resp.status().as_u16();
         let text = resp

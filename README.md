@@ -496,39 +496,6 @@ to `annatarr` and `annatarr-web`, rename the web environment variables to
 `ANNATARR_WEB_USER` and `ANNATARR_WEB_PASSWORD`, and align `api.unix_socket` with the
 web client's `--socket` option. Both default to `./data/annatarr.sock`.
 
-## Downloader components
-
-The qBittorrent and SABnzbd downloader WASM components live in the
-`annatar-plugins` repository (`plugins/qbittorrent` and
-`plugins/sabnzbd`). Existing download client settings work
-unchanged. Run `just build-plugins` (with `rustup target add wasm32-wasip2`)
-to build and stage them into `plugins/`. At runtime the daemon searches
-`app.plugins_dir`, `data/plugins/`, and `plugins/` for
-`<client>/<client>.wasm`.
-
-The [downloader interface](wit/downloader/world.wit) is separate from media
-plugins. Each component describes requests, normalizes queue and history items,
-and interprets submission responses. The host checks the operation and endpoint,
-handles credentials, cookies, HTTP and payloads, and retains the grab policy
-and dry-run gate. A component receives response bodies but has no direct
-network or filesystem access.
-
-To test a trusted replacement, build the components in `annatar-plugins` and
-point the daemon to the desired file before starting it.
-
-```sh
-cargo build --manifest-path ../annatar-plugins/Cargo.toml --locked --release \
-  --target wasm32-wasip2 -p qbittorrent -p sabnzbd
-export ANNATARR_QBITTORRENT_WASM="$PWD/../annatar-plugins/target/wasm32-wasip2/release/qbittorrent.wasm"
-export ANNATARR_SABNZBD_WASM="$PWD/../annatar-plugins/target/wasm32-wasip2/release/sabnzbd.wasm"
-```
-
-Each override applies to one client type. The daemon caches the loaded
-component for a given path. Restart after changing a file or unset the variable
-and restart to restore the staged version. Only use trusted components
-because their reported job states and paths affect imports. A new client
-protocol also needs a host request policy and connection settings.
-
 ## Connect SABnzbd and indexers
 
 Open **Settings → Download Clients** and enter the SABnzbd base URL reachable

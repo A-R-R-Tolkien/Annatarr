@@ -1,4 +1,6 @@
-<section class="card"><h2 role="status">{{ message }}</h2><p><a href="{{ path }}">Back to settings</a></p>
+<header class="page-head"><div><h1>{{ title }}</h1></div><div class="page-actions"><a class="add-link" href="{{ path }}">← {{ back_label }}</a></div></header>
+<p role="status">{{ message }}</p>
+<section class="card">
 {% if !categories.is_empty() %}
 <details><summary>Available categories</summary><ul>{% for cat in categories %}<li>{{ cat.0 }} · {{ cat.1 }}</li>{% endfor %}</ul></details>
 {% endif %}

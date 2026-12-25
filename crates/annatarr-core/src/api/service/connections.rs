@@ -131,26 +131,22 @@ impl Saved {
         (!self.key.is_empty()).then(|| SecretString::new(&self.key))
     }
     #[cfg(feature = "sabnzbd")]
-    fn client(&self, plugins_dir: &std::path::Path) -> Result<Arc<crate::clients::sabnzbd::SabnzbdClient>> {
+    fn client(&self) -> Result<Arc<crate::clients::sabnzbd::SabnzbdClient>> {
         Ok(Arc::new(
             crate::clients::sabnzbd::SabnzbdClient::new(
                 self.spec.url.clone(),
                 self.secret().context("Missing API key")?,
             )?
-            .with_category(Some(self.spec.category.clone()))
-            .with_plugins_dir(plugins_dir),
+            .with_category(Some(self.spec.category.clone())),
         ))
     }
     #[cfg(feature = "qbittorrent")]
-    fn qbit_client(&self, plugins_dir: &std::path::Path) -> Result<Arc<crate::clients::qbittorrent::QbittorrentClient>> {
-        Ok(Arc::new(
-            crate::clients::qbittorrent::QbittorrentClient::new(
-                self.spec.url.clone(),
-                self.spec.username.clone(),
-                self.secret().context("Missing password")?,
-            )?
-            .with_plugins_dir(plugins_dir),
-        ))
+    fn qbit_client(&self) -> Result<Arc<crate::clients::qbittorrent::QbittorrentClient>> {
+        Ok(Arc::new(crate::clients::qbittorrent::QbittorrentClient::new(
+            self.spec.url.clone(),
+            self.spec.username.clone(),
+            self.secret().context("Missing password")?,
+        )?))
     }
 }
 
@@ -198,18 +194,17 @@ impl ApiService {
             || (name == "qBittorrent" && self.external_qbit())
     }
     fn activate(&self, entries: Vec<Saved>, persist: bool) -> Result<()> {
-        let plugins_dir = self.config.app.plugins_dir();
         #[cfg(feature = "sabnzbd")]
         let client = entries
             .iter()
             .find(|e| e.spec.is_sab() && e.spec.enabled && !self.external_sab())
-            .map(|e| e.client(&plugins_dir))
+            .map(Saved::client)
             .transpose()?;
         #[cfg(feature = "qbittorrent")]
         let qbit = entries
             .iter()
             .find(|e| e.spec.is_qbit() && e.spec.enabled && !self.external_qbit())
-            .map(|e| e.qbit_client(&plugins_dir))
+            .map(Saved::qbit_client)
             .transpose()?;
         if persist {
             let dir = &self.config.app.data_dir;
@@ -363,7 +358,11 @@ impl ApiService {
                 if editing != previous.is_some() {
                     return fail("Connection already exists or was removed. Reload settings.");
                 }
-                let mut key = key.trim().to_owned();
+                let mut key = if spec.is_qbit() {
+                    key
+                } else {
+                    key.trim().to_owned()
+                };
                 if key.is_empty()
                     && let Some(old) = previous
                 {
@@ -376,10 +375,12 @@ impl ApiService {
                     }
                     key.clone_from(&old.key);
                 }
-                if (spec.is_client() && key.is_empty())
-                    || key.len() > 4096
-                    || key.contains(char::is_whitespace)
-                {
+                let invalid_chars = if spec.is_qbit() {
+                    key.contains(char::is_control)
+                } else {
+                    key.contains(char::is_whitespace)
+                };
+                if (spec.is_client() && key.is_empty()) || key.len() > 4096 || invalid_chars {
                     return fail("Enter a valid API key or password.");
                 }
                 let entry = Saved { spec, key };
@@ -412,12 +413,23 @@ impl ApiService {
         if entry.spec.is_sab() {
             #[cfg(feature = "sabnzbd")]
             {
+                if let Some(k) = entry.secret() {
+                    self.fetcher.register_secret(&k);
+                }
                 let client = entry
-                    .client(&self.config.app.plugins_dir())
+                    .client()
                     .map_err(|_| "Cannot initialize SABnzbd.".to_owned())?;
-                client.queue().await.map_err(|_| {
-                    "Cannot read the SABnzbd queue. Check the base URL and full API key.".to_owned()
-                })?;
+                if let Err(err) = client.queue().await {
+                    tracing::warn!(
+                        url = %entry.spec.url,
+                        error = %self.fetcher.redact_str(&format!("{err:#}")),
+                        "SABnzbd connection test failed"
+                    );
+                    return Err(
+                        "Cannot read the SABnzbd queue. Check the base URL and full API key."
+                            .to_owned(),
+                    );
+                }
                 return Ok(());
             }
             #[cfg(not(feature = "sabnzbd"))]
@@ -426,13 +438,23 @@ impl ApiService {
         if entry.spec.is_qbit() {
             #[cfg(feature = "qbittorrent")]
             {
+                if let Some(k) = entry.secret() {
+                    self.fetcher.register_secret(&k);
+                }
                 let client = entry
-                    .qbit_client(&self.config.app.plugins_dir())
+                    .qbit_client()
                     .map_err(|_| "Cannot initialize qBittorrent.".to_owned())?;
-                client.queue().await.map_err(|_| {
-                    "Cannot read the qBittorrent queue. Check the base URL, username, and password."
-                        .to_owned()
-                })?;
+                if let Err(err) = client.queue().await {
+                    tracing::warn!(
+                        url = %entry.spec.url,
+                        error = %self.fetcher.redact_str(&format!("{err:#}")),
+                        "qBittorrent connection test failed"
+                    );
+                    return Err(
+                        "Cannot read the qBittorrent queue. Check the base URL, username, and password."
+                            .to_owned(),
+                    );
+                }
                 return Ok(());
             }
             #[cfg(not(feature = "qbittorrent"))]
@@ -682,7 +704,10 @@ async fn connection_qbit_lifecycle() -> Result<()> {
         .route(
             "/api/v2/auth/login",
             post(|body: String| async move {
-                if body.contains("username=admin") && body.contains("password=qbit-secret") {
+                if body.contains("username=admin")
+                    && (body.contains("password=qbit-secret")
+                        || body.contains("password=qbit+secret+phrase"))
+                {
                     "Ok."
                 } else {
                     "Fails."
@@ -717,6 +742,16 @@ async fn connection_qbit_lifecycle() -> Result<()> {
     assert!(
         !ctx.api
             .connections(save(&spec, "wrong", false))
+            .await
+            .success
+    );
+    assert!(
+        ctx.api
+            .connections(Request::Test {
+                spec: spec.clone(),
+                key: "qbit secret phrase".into(),
+                editing: false
+            })
             .await
             .success
     );

@@ -193,14 +193,11 @@ impl AppContext {
             )?
             .context("qBittorrent enabled without resolved password")?;
             fetcher.register_secret(&password);
-            let client = Arc::new(
-                crate::clients::qbittorrent::QbittorrentClient::new(
-                    qbit_cfg.url.clone(),
-                    qbit_cfg.username.clone(),
-                    password,
-                )?
-                .with_plugins_dir(config.app.plugins_dir()),
-            );
+            let client = Arc::new(crate::clients::qbittorrent::QbittorrentClient::new(
+                qbit_cfg.url.clone(),
+                qbit_cfg.username.clone(),
+                password,
+            )?);
             client_readers.push(client.clone());
             downloaders.push(client);
             tracing::info!(
@@ -223,8 +220,7 @@ impl AppContext {
             fetcher.register_secret(&api_key);
             let client = Arc::new(
                 crate::clients::sabnzbd::SabnzbdClient::new(sab_cfg.url.clone(), api_key)?
-                    .with_category(sab_cfg.category.clone())
-                    .with_plugins_dir(config.app.plugins_dir()),
+                    .with_category(sab_cfg.category.clone()),
             );
             client_readers.push(client.clone());
             downloaders.push(client);

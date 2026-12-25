@@ -1,18 +1,23 @@
+<header class="page-head">
+  <h1>Add to {{ display_name }}</h1>
+  <div class="page-actions"><a href="/library/{{ plugin_name }}">Back to {{ display_name }}</a></div>
+</header>
+<nav class="discover-tabs" aria-label="Add mode">
+  <a{% if is_new %} aria-current="page"{% endif %} href="/library/{{ plugin_name }}/add">Add new</a>
+  <a{% if is_import %} aria-current="page"{% endif %} href="/library/{{ plugin_name }}/add?mode=import">Import and match</a>
+</nav>
 <div class="card">
-  <div class="section-head"><h1>Add to {{ display_name }}</h1><a href="/library/{{ plugin_name }}">Back to {{ display_name }}</a></div>
-  <div class="add-tabs"><a aria-current="{{ is_new }}" href="/library/{{ plugin_name }}/add">Add new</a>
-  <a aria-current="{{ is_import }}" href="/library/{{ plugin_name }}/add?mode=import">Import and match</a></div>
   {% match mode %}
   {% when AddMode::Import { submit_label, help_text, files_html } %}
-  <form method="post" action="/libraries/add">
+  <form class="movie-search" method="post" action="/libraries/add">
     <input type="hidden" name="_csrf" value="{{ csrf }}">
     <input type="hidden" name="plugin_name" value="{{ plugin_name }}">
-    <label>Folder on the server <input name="path" placeholder="/media" required></label>
+    <input name="path" placeholder="/media" aria-label="Folder on the server" required>
     <button type="submit">{{ submit_label }}</button>
   </form>
   <p>{{ help_text }}</p>
-  <h2>Unlinked files</h2>
-  <a href="/libraries">Manage folders and scan for files</a>{{ files_html|safe }}
+  <div class="section-head"><h2>Unlinked files</h2><a href="/libraries">Manage folders and scan for files</a></div>
+  {{ files_html|safe }}
   {% when AddMode::New { search_html, suggested_title, monitored, form_fields_html } %}
   {{ search_html|safe }}<p>Track a title without a file on disk.</p>
   <form method="post" action="/library/{{ plugin_name }}/add">

@@ -1,8 +1,16 @@
 <details class="card"><summary>Indexer definitions</summary>
-<form method="post" action="/indexers/reload"><input type="hidden" name="_csrf" value="{{ csrf }}"><button type="submit">Reload Definitions</button></form>
-<table><thead><tr><th>Name</th><th>Kind</th><th>Version</th><th>Previous</th><th>SHA-256</th><th>Installed</th></tr></thead>
+<div class="section-head">
+  <p>Installed indexer schemas and active versions.</p>
+  <form class="inline" method="post" action="/indexers/reload"><input type="hidden" name="_csrf" value="{{ csrf }}"><button class="secondary" type="submit">Reload Definitions</button></form>
+</div>
+{% if rows.is_empty() %}
+<div class="empty-state"><p>No indexer definitions installed.</p></div>
+{% else %}
+<table><thead><tr><th>Definition</th><th>Kind</th><th>Version</th><th>Installed</th></tr></thead>
 <tbody>
 {% for row in rows %}
-<tr><td>{{ row.name }}</td><td>{{ row.kind }}</td><td>{{ row.version }}</td><td>{{ row.previous_version }}</td><td><code>{{ row.sha256_prefix }}</code></td><td>{{ row.installed_at }}</td></tr>
+<tr><td><div><strong>{{ row.name }}</strong></div><small><code>{{ row.sha256_prefix }}</code></small></td><td><span class="badge muted">{{ row.kind }}</span></td><td>{{ row.version }}{% if row.previous_version != "—" %} <small>(prev {{ row.previous_version }})</small>{% endif %}</td><td>{{ row.installed_at }}</td></tr>
 {% endfor %}
-</tbody></table></details>
+</tbody></table>
+{% endif %}
+</details>

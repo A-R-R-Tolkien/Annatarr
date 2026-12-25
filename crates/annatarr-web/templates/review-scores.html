@@ -1,1 +1,1 @@
-<div class="scores">{% for item in scores %}<span><b>{{ item.source }}</b> {{ item.score }}/10</span>{% if let Some(votes) = item.votes %}<small>{{ votes }} votes</small>{% endif %}{% endfor %}{% if has_reviews %}<a href="#reviews">Read reviews ↓</a>{% endif %}</div>
+<div class="scores">{% for item in scores %}<span><b class="{{ item.class }}">{{ item.source }}</b> {{ item.score }}</span>{% endfor %}{% if has_reviews %}<a href="#reviews">Read reviews ↓</a>{% endif %}</div>

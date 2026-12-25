@@ -1,26 +1,33 @@
-{% if let Some(err) = error_msg %}<p class="error">{{ err }}</p>{% endif %}{{ settings_html|safe }}<div class="card">
+<header class="page-head"><div><h1>Libraries</h1><p>Each library has its own titles, folders, and defaults. Renaming a library keeps its URL.</p></div></header>
+{% if let Some(err) = error_msg %}<p class="error">{{ err }}</p>{% endif %}{{ settings_html|safe }}<section class="card">
 <h2>Library folders</h2>
 <p>Configured directories are observed read-only for existing quality information and live filesystem events.</p>
+{% if rows.is_empty() %}
+<div class="empty-state"><p>No library folders configured yet. Add a folder below to start observing files on disk.</p></div>
+{% else %}
 <table>
-  <thead><tr><th>Directory Path</th><th>Library</th><th>Observed Files</th><th>Added</th><th>Actions</th></tr></thead>
+  <thead><tr><th>Directory path</th><th>Library</th><th>Observed files</th><th>Added</th><th>Actions</th></tr></thead>
   <tbody>
   {% for row in rows %}
-  <tr><td><code>{{ row.path }}</code></td><td>{{ row.library_name }}</td><td>{{ row.file_count }}</td><td>{{ row.created_at }}</td><td>
-    <form class="inline" method="post" action="/libraries/{{ row.id }}/scan"><input type="hidden" name="_csrf" value="{{ csrf }}"><button type="submit">Scan Now</button></form>
-    <form class="inline" method="post" action="/libraries/{{ row.id }}/import"><input type="hidden" name="_csrf" value="{{ csrf }}"><button type="submit">{% if row.is_movie %}Scan &amp; Review{% else %}Scan &amp; Add Items{% endif %}</button></form>
+  <tr><td><code>{{ row.path }}</code></td><td><span class="badge muted">{{ row.library_name }}</span></td><td>{{ row.file_count }}</td><td>{{ row.created_at }}</td><td>
+    <div class="plugin-actions">
+      <form class="inline" method="post" action="/libraries/{{ row.id }}/import"><input type="hidden" name="_csrf" value="{{ csrf }}"><button type="submit">{% if row.is_movie %}Scan &amp; Review{% else %}Scan &amp; Add Items{% endif %}</button></form>
+      <form class="inline" method="post" action="/libraries/{{ row.id }}/scan"><input type="hidden" name="_csrf" value="{{ csrf }}"><button class="secondary" type="submit">Scan Now</button></form>
+    </div>
     <details><summary>Detach folder</summary><form method="post" action="/libraries/{{ row.id }}/delete"><input type="hidden" name="_csrf" value="{{ csrf }}"><p>Stop watching this folder and clear its file associations? Files stay on disk.</p><button class="danger" type="submit">Confirm detach</button></form></details>
   </td></tr>
   {% endfor %}
   </tbody>
 </table>
-</div>
-<div class="card">
-<h2>Add Library Folder</h2>
+{% endif %}
+</section>
+<section class="card">
+<h2>Add library folder</h2>
 <form method="post" action="/libraries/add">
   <input type="hidden" name="_csrf" value="{{ csrf }}">
-  <div class="field-row"><label>Directory Path *</label><input type="text" name="path" placeholder="/media/shows" required></div>
-  <div class="field-row"><label>Library *</label><select name="plugin_name" required>{% for opt in catalog_options %}<option value="{{ opt.0 }}">{{ opt.1 }}</option>{% endfor %}</select></div>
+  <div class="field-row"><label>Directory path</label><input type="text" name="path" placeholder="/media/shows" required></div>
+  <div class="field-row"><label>Library</label><select name="plugin_name" required>{% for opt in catalog_options %}<option value="{{ opt.0 }}">{{ opt.1 }}</option>{% endfor %}</select></div>
   <div class="field-row"><label>On adding a folder</label><select name="scan"><option value="import" selected>Scan and import (movies require review)</option><option value="true">Scan only for manual review</option><option value="false">Skip initial scan</option></select></div>
   <button type="submit">Add folder</button>
 </form>
-</div>
+</section>

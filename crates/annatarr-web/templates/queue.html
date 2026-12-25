@@ -1,7 +1,13 @@
-<div class="card"><h1>Download Queue &amp; History</h1>
-<table><thead><tr><th>Client</th><th>Title</th><th>State</th><th>Progress</th><th>Ref</th></tr></thead>
+<header class="page-head"><div><h1>Download Queue &amp; History</h1><p>Active transfers and recent completions from your connected download clients.</p></div></header>
+<section class="card">
+{% if rows.is_empty() %}
+<div class="empty-state"><h2>Queue is clear</h2><p>No active downloads or recent client history. Check <a href="/download-clients">Download Clients</a> to verify your connections.</p></div>
+{% else %}
+<table><thead><tr><th>Title</th><th>Client</th><th>State</th><th>Progress</th></tr></thead>
 <tbody>
 {% for row in rows %}
-<tr><td>{{ row.client_type }}</td><td>{{ row.title }}</td><td>{{ row.state }}</td><td>{{ row.progress }}%</td><td>{{ row.client_ref }}</td></tr>
+<tr><td><div><strong>{{ row.title }}</strong></div>{% if !row.client_ref.is_empty() %}<small><code>{{ row.client_ref }}</code></small>{% endif %}</td><td>{{ row.client_label }}</td><td><span class="badge {{ row.state_badge }}">{{ row.state }}</span></td><td><div class="progress-bar"><progress value="{{ row.progress_pct }}" max="100">{{ row.progress }}%</progress></div><small>{{ row.progress }}%</small></td></tr>
 {% endfor %}
-</tbody></table></div>
+</tbody></table>
+{% endif %}
+</section>

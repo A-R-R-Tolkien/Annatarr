@@ -13,8 +13,10 @@ pub use html::escape_html;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
 
 use annatarr_core::api::UnixApiClient;
 use annatarr_core::api::service::connections::{
@@ -41,14 +43,18 @@ use axum::Router;
 use axum::http::HeaderMap;
 use axum::http::header::COOKIE;
 use axum::routing::get;
+use chrono::{DateTime, TimeDelta, Utc};
 use constant_time_eq::constant_time_eq;
 use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 /// Only integrity-pinned UI scripts are allowed by default.
-pub const STRICT_CSP: &str = "default-src 'self'; script-src 'sha256-aIlWCOf8wYkCye96F/TdxoMRIGcdxH5ca0YHZ9I7ODU=' 'sha256-pcjwUKMLtMDq7JoH8FpqNxjRoIg4WhNfSmtccVum+3E=' 'sha256-YmzZ2i8eG3WHyMJ+4ASXgHkN4W4fHznmoGcG8DgS9sk='; style-src 'self'; img-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
+pub const STRICT_CSP: &str = "default-src 'self'; script-src 'sha256-aIlWCOf8wYkCye96F/TdxoMRIGcdxH5ca0YHZ9I7ODU=' 'sha256-e8/PbpH7o2nnzCmJeR+DcugqEfomvtIK9reXn9fy5gY=' 'sha256-YmzZ2i8eG3WHyMJ+4ASXgHkN4W4fHznmoGcG8DgS9sk='; style-src 'self'; img-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
 
 const SESSION_COOKIE_NAME: &str = "annatarr_session";
-const SESSION_TTL: Duration = Duration::from_secs(12 * 3600);
+const SESSION_TTL: TimeDelta = TimeDelta::hours(12);
+const SESSION_STORE_VERSION: u32 = 1;
 
 /// Abstract core API client so `annatarr-web` uses [`UnixApiClient`] in
 /// production and an in-memory [`ApiService`] adapter in unit tests.
@@ -390,10 +396,23 @@ pub struct WebAuthConfig {
 struct SessionEntry {
     username: String,
     csrf_token: String,
-    expires_at: Instant,
+    expires_at: DateTime<Utc>,
     #[cfg(feature = "search")]
     searches: html::search::History,
     pending: Vec<html::matching::Pending>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedSession {
+    username: String,
+    csrf_token: String,
+    expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedSessionStore {
+    version: u32,
+    sessions: HashMap<String, PersistedSession>,
 }
 
 #[derive(Clone)]
@@ -401,6 +420,7 @@ pub struct WebState {
     api: Arc<dyn CoreApiClient>,
     auth: WebAuthConfig,
     sessions: Arc<RwLock<HashMap<String, SessionEntry>>>,
+    session_store: Option<PathBuf>,
     posters: Arc<posters::PosterCache>,
     backdrops: Arc<posters::PosterCache>,
     tvmaze_posters: Arc<posters::PosterCache>,
@@ -413,6 +433,7 @@ impl WebState {
             api,
             auth,
             sessions: Arc::new(RwLock::new(HashMap::new())),
+            session_store: None,
             posters: Arc::new(posters::PosterCache::new(None)),
             backdrops: Arc::new(posters::PosterCache::backdrops(None)),
             tvmaze_posters: Arc::new(posters::PosterCache::tvmaze(None)),
@@ -427,22 +448,56 @@ impl WebState {
         self
     }
 
+    /// Configures a disk path for persisting active login sessions across restarts.
+    ///
+    /// Loads any non-expired sessions already stored at `path` (keyed by SHA-256
+    /// token hash). Missing or corrupt files log a warning and start with an empty
+    /// session table; expired sessions found on load are pruned immediately.
+    pub fn with_session_store(mut self, path: PathBuf) -> Self {
+        let (loaded, pruned) = load_persisted_sessions(&path);
+        if pruned && let Err(err) = save_persisted_sessions(&path, &loaded) {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "failed to persist pruned web sessions on startup"
+            );
+        }
+        self.sessions = Arc::new(RwLock::new(loaded));
+        self.session_store = Some(path);
+        self
+    }
+
+    fn persist_sessions(&self, map: &HashMap<String, SessionEntry>) {
+        if let Some(path) = &self.session_store
+            && let Err(err) = save_persisted_sessions(path, map)
+        {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "failed to persist web sessions"
+            );
+        }
+    }
+
     fn create_session(&self, username: &str) -> (String, String) {
         let sid = random_hex(32);
+        let sid_hash = hash_session_token(&sid);
         let csrf = random_hex(32);
+        let now = Utc::now();
         if let Ok(mut map) = self.sessions.write() {
-            map.retain(|_, v| v.expires_at > Instant::now());
+            map.retain(|_, v| v.expires_at > now);
             map.insert(
-                sid.clone(),
+                sid_hash,
                 SessionEntry {
                     username: username.to_owned(),
                     csrf_token: csrf.clone(),
-                    expires_at: Instant::now() + SESSION_TTL,
+                    expires_at: now + SESSION_TTL,
                     #[cfg(feature = "search")]
                     searches: Default::default(),
                     pending: Vec::new(),
                 },
             );
+            self.persist_sessions(&map);
         }
         (sid, csrf)
     }
@@ -450,19 +505,160 @@ impl WebState {
     fn validate_session(&self, headers: &HeaderMap) -> Option<(String, SessionEntry)> {
         let cookie_hdr = headers.get(COOKIE)?.to_str().ok()?;
         let sid = extract_cookie(cookie_hdr, SESSION_COOKIE_NAME)?;
-        let map = self.sessions.read().ok()?;
-        let entry = map.get(&sid)?;
-        if entry.expires_at <= Instant::now() {
-            return None;
+        let sid_hash = hash_session_token(&sid);
+        let now = Utc::now();
+        let expired = {
+            let map = self.sessions.read().ok()?;
+            let entry = map.get(&sid_hash)?;
+            if entry.expires_at > now {
+                return Some((sid_hash, entry.clone()));
+            }
+            true
+        };
+        if expired && let Ok(mut map) = self.sessions.write() {
+            let before = map.len();
+            map.retain(|_, v| v.expires_at > now);
+            if map.len() != before {
+                self.persist_sessions(&map);
+            }
         }
-        Some((sid, entry.clone()))
+        None
     }
 
-    fn destroy_session(&self, sid: &str) {
+    fn destroy_session(&self, sid_hash: &str) {
         if let Ok(mut map) = self.sessions.write() {
-            map.remove(sid);
+            let removed = map.remove(sid_hash).is_some();
+            let now = Utc::now();
+            let before_prune = map.len();
+            map.retain(|_, v| v.expires_at > now);
+            if removed || map.len() != before_prune {
+                self.persist_sessions(&map);
+            }
         }
     }
+}
+
+fn hash_session_token(token: &str) -> String {
+    let digest = Sha256::digest(token.as_bytes());
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn load_persisted_sessions(path: &Path) -> (HashMap<String, SessionEntry>, bool) {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            tracing::warn!(
+                path = %path.display(),
+                "web session store not found; starting with empty sessions"
+            );
+            return (HashMap::new(), false);
+        }
+        Err(err) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "failed to read web session store; starting with empty sessions"
+            );
+            return (HashMap::new(), false);
+        }
+    };
+
+    let store: PersistedSessionStore = match serde_json::from_slice(&bytes) {
+        Ok(store) => store,
+        Err(err) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "corrupt web session store; starting with empty sessions"
+            );
+            return (HashMap::new(), false);
+        }
+    };
+
+    let now = Utc::now();
+    let total = store.sessions.len();
+    let active: HashMap<String, SessionEntry> = store
+        .sessions
+        .into_iter()
+        .filter(|(_, entry)| entry.expires_at > now)
+        .map(|(token_hash, entry)| {
+            (
+                token_hash,
+                SessionEntry {
+                    username: entry.username,
+                    csrf_token: entry.csrf_token,
+                    expires_at: entry.expires_at,
+                    #[cfg(feature = "search")]
+                    searches: Default::default(),
+                    pending: Vec::new(),
+                },
+            )
+        })
+        .collect();
+    let pruned = active.len() != total;
+    (active, pruned)
+}
+
+fn save_persisted_sessions(path: &Path, sessions: &HashMap<String, SessionEntry>) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+
+    let store = PersistedSessionStore {
+        version: SESSION_STORE_VERSION,
+        sessions: sessions
+            .iter()
+            .map(|(token_hash, entry)| {
+                (
+                    token_hash.clone(),
+                    PersistedSession {
+                        username: entry.username.clone(),
+                        csrf_token: entry.csrf_token.clone(),
+                        expires_at: entry.expires_at,
+                    },
+                )
+            })
+            .collect(),
+    };
+    let bytes = serde_json::to_vec(&store)?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("web-sessions.json");
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}", random_hex(8)));
+
+    let write_result = (|| -> Result<()> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+
+    if write_result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_result
 }
 
 /// Builds the Axum router for `annatarr-web`.
@@ -1385,8 +1581,10 @@ mod tests {
                 .to_vec(),
         )
         .unwrap();
-        assert_eq!(html.matches("<details open>").count(), 2);
-        for group in ["Library", "Activity", "Wanted", "Settings", "System"] {
+        assert_eq!(html.matches("<details open>").count(), 1);
+        assert!(html.contains(r#"<div class="nav-library-head">"#));
+        assert!(html.contains("<span>Library</span>"));
+        for group in ["Activity", "Wanted", "Settings", "System"] {
             assert!(html.contains(&format!("{group}</summary>")));
         }
         assert!(html.contains(r#"<a href="/missing" aria-current="page">Missing</a>"#));
@@ -2007,8 +2205,8 @@ mod tests {
         .expect("utf8");
         assert!(after_html.contains(r#"value="data_table" aria-pressed="true""#));
         assert!(after_html.contains("Refresh metadata"));
-        assert!(after_html.contains("<details open><summary>"));
-        assert!(after_html.contains("Library</summary>"));
+        assert!(after_html.contains(r#"<div class="nav-library-head">"#));
+        assert!(after_html.contains("<span>Library</span>"));
         assert!(after_html.contains("/library/movies/title/12-angry-men"));
         assert_eq!(after_html.matches("<td>12 Angry Men</td>").count(), 1);
         assert!(after_html.contains("<td>1957</td>"));
@@ -3157,5 +3355,342 @@ mod tests {
             STRICT_CSP.contains(&format!("'{integrity}'")),
             "STRICT_CSP must pin {integrity}"
         );
+    }
+
+    fn router_with_session_store(ctx: &AppContext, session_store: PathBuf) -> Router {
+        let client = Arc::new(InMemoryCoreClient {
+            api: Arc::clone(&ctx.api),
+        });
+        let state = WebState::new(
+            client,
+            WebAuthConfig {
+                username: "admin".to_owned(),
+                password: "test-password".to_owned(),
+                cookie_secure: false,
+            },
+        )
+        .with_session_store(session_store);
+        build_router(state)
+    }
+
+    #[tokio::test]
+    async fn session_persists_across_restart_preserving_csrf_and_hashing_token() -> anyhow::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let store_path = dir.path().join("web-sessions.json");
+
+        let db = Database::open_in_memory().await?;
+        let ctx = AppContext::with_database(Config::default(), db).await?;
+
+        let app1 = router_with_session_store(&ctx, store_path.clone());
+        let (cookie, csrf) = login_and_get_cookie_and_csrf(&app1, "/").await;
+        let raw_token = cookie
+            .strip_prefix(&format!("{SESSION_COOKIE_NAME}="))
+            .expect("session cookie prefix");
+
+        // Verify persisted file exists, has 0o600 permissions on Unix, and stores only the hash.
+        let disk_contents = fs::read_to_string(&store_path)?;
+        assert!(
+            !disk_contents.contains(raw_token),
+            "raw session token must never be stored in plaintext on disk"
+        );
+        assert!(
+            disk_contents.contains(&hash_session_token(raw_token)),
+            "hashed session token must be stored on disk"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&store_path)?.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "session store must have 0o600 permissions");
+        }
+
+        // Simulate server restart with a brand-new WebState pointed at the same file.
+        let app2 = router_with_session_store(&ctx, store_path.clone());
+        let resp = app2
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header(COOKIE, &cookie)
+                    .body(axum::body::Body::empty())?,
+            )
+            .await?;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Verify the CSRF token was preserved across restart by submitting a CSRF-protected POST.
+        let bad_csrf_resp = app2
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/logout")
+                    .header(COOKIE, &cookie)
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(axum::body::Body::from("_csrf=wrong-token"))?,
+            )
+            .await?;
+        assert_eq!(bad_csrf_resp.status(), StatusCode::FORBIDDEN);
+
+        let good_csrf_resp = app2
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/logout")
+                    .header(COOKIE, &cookie)
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(axum::body::Body::from(format!("_csrf={csrf}")))?,
+            )
+            .await?;
+        assert_eq!(good_csrf_resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            good_csrf_resp
+                .headers()
+                .get(LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("/login")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn logout_removes_persisted_session_across_restart() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store_path = dir.path().join("web-sessions.json");
+
+        let db = Database::open_in_memory().await?;
+        let ctx = AppContext::with_database(Config::default(), db).await?;
+
+        let app1 = router_with_session_store(&ctx, store_path.clone());
+        let (cookie, csrf) = login_and_get_cookie_and_csrf(&app1, "/").await;
+
+        let logout_resp = app1
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/logout")
+                    .header(COOKIE, &cookie)
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(axum::body::Body::from(format!("_csrf={csrf}")))?,
+            )
+            .await?;
+        assert_eq!(logout_resp.status(), StatusCode::SEE_OTHER);
+
+        // Construct a fresh WebState after logout and verify the session does not survive.
+        let app2 = router_with_session_store(&ctx, store_path);
+        let resp = app2
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header(COOKIE, &cookie)
+                    .body(axum::body::Body::empty())?,
+            )
+            .await?;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            resp.headers().get(LOCATION).and_then(|v| v.to_str().ok()),
+            Some("/login")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn expired_persisted_sessions_are_pruned_on_reload_and_rejected() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store_path = dir.path().join("web-sessions.json");
+
+        let expired_token = "expired-session-token-1234";
+        let valid_token = "valid-session-token-5678";
+        let expired_hash = hash_session_token(expired_token);
+        let valid_hash = hash_session_token(valid_token);
+
+        let mut sessions = HashMap::new();
+        sessions.insert(
+            expired_hash.clone(),
+            PersistedSession {
+                username: "admin".to_owned(),
+                csrf_token: "expired-csrf".to_owned(),
+                expires_at: Utc::now() - TimeDelta::minutes(5),
+            },
+        );
+        sessions.insert(
+            valid_hash.clone(),
+            PersistedSession {
+                username: "admin".to_owned(),
+                csrf_token: "valid-csrf".to_owned(),
+                expires_at: Utc::now() + TimeDelta::hours(1),
+            },
+        );
+        let store = PersistedSessionStore {
+            version: SESSION_STORE_VERSION,
+            sessions,
+        };
+        fs::write(&store_path, serde_json::to_vec(&store)?)?;
+
+        let db = Database::open_in_memory().await?;
+        let ctx = AppContext::with_database(Config::default(), db).await?;
+        let app = router_with_session_store(&ctx, store_path.clone());
+
+        // Expired session must be rejected.
+        let expired_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header(COOKIE, format!("{SESSION_COOKIE_NAME}={expired_token}"))
+                    .body(axum::body::Body::empty())?,
+            )
+            .await?;
+        assert_eq!(expired_resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            expired_resp
+                .headers()
+                .get(LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("/login")
+        );
+
+        // Valid session must still be accepted.
+        let valid_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header(COOKIE, format!("{SESSION_COOKIE_NAME}={valid_token}"))
+                    .body(axum::body::Body::empty())?,
+            )
+            .await?;
+        assert_eq!(valid_resp.status(), StatusCode::OK);
+
+        // Expired session must have been pruned from disk on reload.
+        let on_disk: PersistedSessionStore = serde_json::from_slice(&fs::read(&store_path)?)?;
+        assert!(!on_disk.sessions.contains_key(&expired_hash));
+        assert!(on_disk.sessions.contains_key(&valid_hash));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn corrupt_session_store_starts_cleanly_with_empty_sessions() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store_path = dir.path().join("web-sessions.json");
+        fs::write(&store_path, b"{not valid json")?;
+
+        let db = Database::open_in_memory().await?;
+        let ctx = AppContext::with_database(Config::default(), db).await?;
+        let app = router_with_session_store(&ctx, store_path);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header(COOKIE, format!("{SESSION_COOKIE_NAME}=anything"))
+                    .body(axum::body::Body::empty())?,
+            )
+            .await?;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            resp.headers().get(LOCATION).and_then(|v| v.to_str().ok()),
+            Some("/login")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn media_monitor_action_toggles_and_enforces_csrf() -> anyhow::Result<()> {
+        let app = setup_web_app().await;
+        let (cookie, csrf) = login_and_get_cookie_and_csrf(&app, "/library/movies/add").await;
+
+        // Create an unmonitored movie via the web form.
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/library/movies/add")
+                    .header(COOKIE, &cookie)
+                    .header("Content-Type", "application/x-www-form-urlencoded")
+                    .body(axum::body::Body::from(format!(
+                        "_csrf={csrf}&title=Solaris&monitored=false&prop_year=1972"
+                    )))?,
+            )
+            .await?;
+        assert_eq!(create_resp.status(), StatusCode::SEE_OTHER);
+
+        // Find the created item ID by loading the detail page.
+        let detail_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/library/movies/title/solaris")
+                    .header(COOKIE, &cookie)
+                    .body(axum::body::Body::empty())?,
+            )
+            .await?;
+        assert_eq!(detail_resp.status(), StatusCode::OK);
+        let detail_html = String::from_utf8(
+            detail_resp.into_body().collect().await?.to_bytes().to_vec(),
+        )?;
+        let id: i64 = detail_html
+            .split_once("/monitor\"")
+            .and_then(|(before, _)| before.rsplit_once("/library/movies/"))
+            .map(|(_, id)| id)
+            .expect("monitor form action in detail HTML")
+            .parse()?;
+
+        // Missing CSRF must be rejected with 403.
+        let bad_csrf = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/library/movies/{id}/monitor"))
+                    .header(COOKIE, &cookie)
+                    .header("Accept", "application/json")
+                    .header("Content-Type", "application/x-www-form-urlencoded")
+                    .body(axum::body::Body::from("monitored=true"))?,
+            )
+            .await?;
+        assert_eq!(bad_csrf.status(), StatusCode::FORBIDDEN);
+
+        // Toggle false -> true with JSON response.
+        let to_true = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/library/movies/{id}/monitor"))
+                    .header(COOKIE, &cookie)
+                    .header("Accept", "application/json")
+                    .header("Content-Type", "application/x-www-form-urlencoded")
+                    .body(axum::body::Body::from(format!(
+                        "_csrf={csrf}&monitored=true"
+                    )))?,
+            )
+            .await?;
+        assert_eq!(to_true.status(), StatusCode::OK);
+        let body_true: serde_json::Value =
+            serde_json::from_slice(&to_true.into_body().collect().await?.to_bytes())?;
+        assert_eq!(body_true, serde_json::json!({ "monitored": true }));
+
+        // Toggle true -> false with JSON response.
+        let to_false = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/library/movies/{id}/monitor"))
+                    .header(COOKIE, &cookie)
+                    .header("Accept", "application/json")
+                    .header("Content-Type", "application/x-www-form-urlencoded")
+                    .body(axum::body::Body::from(format!(
+                        "_csrf={csrf}&monitored=false"
+                    )))?,
+            )
+            .await?;
+        assert_eq!(to_false.status(), StatusCode::OK);
+        let body_false: serde_json::Value =
+            serde_json::from_slice(&to_false.into_body().collect().await?.to_bytes())?;
+        assert_eq!(body_false, serde_json::json!({ "monitored": false }));
+
+        Ok(())
     }
 }

@@ -1,5 +1,5 @@
 {% match kind %}
-{% when DurationView::Both { local, runtime, delta, confidence, score, reason } %}<p>Video length <strong>{{ local }}</strong> · Movie runtime <strong>{{ runtime }}</strong> · Difference {{ delta }} · <strong>{{ confidence }} ({{ score }}%)</strong> — {{ reason }}</p>
+{% when DurationView::Both { local, runtime, delta, confidence, score, reason } %}<p>Video length <strong>{{ local }}</strong> · Movie runtime <strong>{{ runtime }}</strong> · Difference {{ delta }} · <span class="badge">{{ confidence }} ({{ score }}%)</span> {{ reason }}</p>
 {% when DurationView::RuntimeOnly(runtime) %}<p>Movie runtime <strong>{{ runtime }}</strong></p>
 {% when DurationView::LocalOnly(local) %}<p>Video length <strong>{{ local }}</strong> · Movie runtime <strong>Unavailable</strong></p>
 {% when DurationView::Unavailable %}<p>Movie runtime <strong>Unavailable</strong></p>

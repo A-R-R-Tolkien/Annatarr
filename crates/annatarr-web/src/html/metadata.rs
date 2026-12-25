@@ -42,6 +42,7 @@ struct MetadataPageTemplate<'a> {
     csrf: &'a str,
     providers: Vec<ProviderForm<'a>>,
     state_label: &'static str,
+    state_badge: &'static str,
     consumers: String,
     external: String,
     saved: bool,
@@ -108,12 +109,12 @@ pub(super) async fn page(
         }
         _ => "",
     };
-    let state_label = if status.saved {
-        "Saved in Annatarr"
+    let (state_label, state_badge) = if status.saved {
+        ("Saved in Annatarr", "ok")
     } else if !status.external.is_empty() {
-        "Externally configured"
+        ("Externally configured", "ok")
     } else {
-        "Not configured"
+        ("Not configured", "muted")
     };
     let Ok(plugins) = state.api.schemas().await else {
         return action_failed();
@@ -124,6 +125,7 @@ pub(super) async fn page(
         csrf: &sess.csrf_token,
         providers,
         state_label,
+        state_badge,
         consumers: status.consumers.join(", "),
         external: status.external.join(", "),
         saved: status.saved,

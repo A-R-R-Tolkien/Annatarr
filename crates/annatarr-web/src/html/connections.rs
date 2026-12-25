@@ -8,6 +8,17 @@ fn is_client(kind: &str) -> bool {
     matches!(kind, "sabnzbd" | "qbittorrent")
 }
 
+fn humanize_kind(kind: &str) -> String {
+    match kind.to_ascii_lowercase().as_str() {
+        "sabnzbd" => "SABnzbd".to_owned(),
+        "qbittorrent" => "qBittorrent".to_owned(),
+        "torznab" => "Torznab".to_owned(),
+        "newznab" => "Newznab".to_owned(),
+        "rss" => "RSS".to_owned(),
+        _ => kind.to_owned(),
+    }
+}
+
 struct SelectOption<'a> {
     value: &'a str,
     label: &'a str,
@@ -44,7 +55,7 @@ struct ConnectionEditorTemplate<'a> {
 
 struct ManagedConnectionView<'a> {
     name: &'a str,
-    kind: &'a str,
+    kind: String,
     enabled: bool,
     editor_html: String,
 }
@@ -67,6 +78,8 @@ struct ConnectionsPageTemplate<'a> {
 #[derive(Template)]
 #[template(path = "connection-result.html")]
 struct ConnectionResultTemplate<'a> {
+    title: &'a str,
+    back_label: &'a str,
     message: &'a str,
     path: &'a str,
     categories: Vec<(String, String)>,
@@ -236,6 +249,7 @@ pub(super) async fn page(
         .external
         .into_iter()
         .filter(|(_, kind)| clients_page == is_client(kind))
+        .map(|(name, kind)| (name, humanize_kind(&kind)))
         .collect();
     let preset = q.get("add").map(String::as_str).or_else(|| {
         if clients_page && !has_sab {
@@ -294,7 +308,7 @@ pub(super) async fn page(
         .filter(|s| clients_page == is_client(&s.kind))
         .map(|s| ManagedConnectionView {
             name: &s.name,
-            kind: &s.kind,
+            kind: humanize_kind(&s.kind),
             enabled: s.enabled,
             editor_html: editor(s, true, &sess.csrf_token),
         })
@@ -375,15 +389,20 @@ pub(super) async fn save(
         interval: field("interval").parse().unwrap_or(0),
         enabled: field("enabled") == "on",
     };
+    let raw_key = if kind == "qbittorrent" {
+        form_value(&fields, "key").unwrap_or_default().to_owned()
+    } else {
+        field("key")
+    };
     let req = match action.as_str() {
         "test" => ConnectionRequest::Test {
             spec: spec.clone(),
-            key: field("key"),
+            key: raw_key,
             editing,
         },
         "save" => ConnectionRequest::Save {
             spec: spec.clone(),
-            key: field("key"),
+            key: raw_key,
             editing,
         },
         "remove" => ConnectionRequest::Remove {
@@ -406,7 +425,14 @@ pub(super) async fn save(
         ))
         .into_response();
     }
+    let (title, back_label) = if clients_page {
+        ("Download Clients", "Back to Download Clients")
+    } else {
+        ("Indexers", "Back to Indexers")
+    };
     let html = ConnectionResultTemplate {
+        title,
+        back_label,
         message: &reply.message,
         path: uri.path(),
         categories: reply.categories,
@@ -420,16 +446,6 @@ pub(super) async fn save(
         } else {
             StatusCode::BAD_REQUEST
         },
-        render_layout(
-            &state,
-            &sess,
-            if clients_page {
-                "Download Clients"
-            } else {
-                "Indexers"
-            },
-            &html,
-        )
-        .await,
+        render_layout(&state, &sess, title, &html).await,
     )
 }

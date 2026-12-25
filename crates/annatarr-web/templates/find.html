@@ -1,30 +1,30 @@
-<h1>Search media</h1><form class="movie-search" method="get" action="/find"><input type="search" name="q" maxlength="256" value="{{ q }}" placeholder="Search movies, shows, or titles…" aria-label="Search media" required><button type="submit">Search</button></form>
+<header class="page-head"><h1>Search media</h1></header><form class="movie-search" method="get" action="/find"><input type="search" name="q" maxlength="256" value="{{ q }}" placeholder="Search movies, shows, or titles…" aria-label="Search media" required><button type="submit">Search</button></form>
 {% if q.is_empty() %}
-<p>Search across your libraries and enabled movie metadata providers.</p>
+<div class="empty-state"><p>Search across your libraries and enabled movie metadata providers.</p></div>
 {% else %}
-<section class="card"><h2>In your library</h2>
+<section><div class="section-head"><h2>In your library</h2></div>
 {% if library_matches.is_empty() %}
-<p>No matching titles in your library.</p>
+<div class="empty-state"><p>No matching titles in your library.</p></div>
 {% else %}
-<div class="collection posters">{% for item in library_matches %}<article><a class="tile" href="{{ item.href }}">{{ item.artwork|safe }}<strong>{{ item.title }}</strong></a><span class="badge">{{ item.library_label }}</span></article>{% endfor %}</div>
+<div class="collection posters">{% for item in library_matches %}<article><a class="tile" href="{{ item.href }}">{{ item.artwork|safe }}<strong>{{ item.title }}</strong></a><span class="badge muted">{{ item.library_label }}</span></article>{% endfor %}</div>
 {% endif %}
 </section>
 {% if let Some(online) = online_results %}
 <section class="card"><h2>Online results · {{ online.library_display }}</h2>
 {% match online.state %}
 {% when OnlineSearchState::Error(msg) %}<p>Metadata search unavailable. {{ msg }}</p>
-{% when OnlineSearchState::Empty %}<p>No online movie matches found.</p>
+{% when OnlineSearchState::Empty %}<div class="empty-state"><p>No online movie matches found.</p></div>
 {% when OnlineSearchState::Hits(hits) %}
-<table><thead><tr><th>Title</th><th>Year</th><th>TMDB ID</th><th>Action</th></tr></thead><tbody>
+<table><thead><tr><th>Title</th><th>Year</th><th>Action</th></tr></thead><tbody>
 {% for hit in hits %}
-<tr><td>{{ hit.title }}</td><td>{{ hit.year }}</td><td>{{ hit.id }}</td><td>{% if hit.in_library %}<strong>In library</strong>{% else %}<form class="inline movie-preview-form" data-movie-title="{{ hit.title }} ({{ hit.year }})" method="post" action="/movies/match"><input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="plugin" value="{{ online.plugin_name }}"><button name="choice" value="{{ hit.choice_json }}">Preview &amp; add</button></form>{% endif %}</td></tr>
+<tr><td><strong>{{ hit.title }}</strong><br><small>TMDB #{{ hit.id }}</small></td><td>{{ hit.year }}</td><td>{% if hit.in_library %}<span class="badge ok">In library</span>{% else %}<form class="inline movie-preview-form" data-movie-title="{{ hit.title }} ({{ hit.year }})" method="post" action="/movies/match"><input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="plugin" value="{{ online.plugin_name }}"><button class="secondary" name="choice" value="{{ hit.choice_json }}">Preview &amp; add</button></form>{% endif %}</td></tr>
 {% endfor %}
 </tbody></table>
 {% endmatch %}
 </section>
 {% endif %}
 {% if !other_libs.is_empty() %}
-<section class="card"><h2>Add to another library</h2><div class="actions">{% for lib in other_libs %}<a class="add-link" href="/library/{{ lib.name }}/add?title={{ encoded_q }}">+ Add &ldquo;{{ q }}&rdquo; to {{ lib.display_name }}</a>{% endfor %}</div></section>
+<section class="card"><h2>Add to another library</h2><div class="page-actions">{% for lib in other_libs %}<a class="add-link" href="/library/{{ lib.name }}/add?title={{ encoded_q }}">+ Add &ldquo;{{ q }}&rdquo; to {{ lib.display_name }}</a>{% endfor %}</div></section>
 {% endif %}
 {% endif %}
 <script defer src="/static/movie-add-modal.js" integrity="sha256-YmzZ2i8eG3WHyMJ+4ASXgHkN4W4fHznmoGcG8DgS9sk="></script>

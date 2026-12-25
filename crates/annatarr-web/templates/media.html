@@ -1,13 +1,17 @@
-<div class="media-tools">
-  {% if let Some(icon) = refresh_icon %}<form method="post" action="/library/{{ pname }}/{{ id }}/enrich"><input type="hidden" name="_csrf" value="{{ csrf }}"><button>{{ icon|safe }}Refresh metadata</button></form>{% endif %}
-  {% if let Some(mon) = monitoring %}<a href="#monitoring">{{ mon.bookmark_icon|safe }}Monitoring</a><a href="?{% if let Some(qid) = mon.query_id %}id={{ qid }}&amp;{% endif %}expand={{ mon.next_expand }}#monitoring">{{ mon.expand_icon|safe }}{% if mon.expanded %}Collapse all{% else %}Expand all{% endif %}</a>{% endif %}
-  <button commandfor="editor" command="show-modal">{{ edit|safe }}Edit</button>
-</div>
 <section class="media-hero">
+  <details class="media-overflow">
+    <summary aria-label="More actions">⋯</summary>
+    <div class="overflow-menu">
+      <button type="button" commandfor="editor" command="show-modal">{{ edit|safe }} Edit</button>
+      {% if let Some(icon) = refresh_icon %}<form method="post" action="/library/{{ pname }}/{{ id }}/enrich"><input type="hidden" name="_csrf" value="{{ csrf }}"><button>{{ icon|safe }} Refresh metadata</button></form>{% endif %}
+    </div>
+  </details>
   {{ backdrop|safe }}
   {{ artwork|safe }}
-  <div class="media-info"><h1>{{ title }}</h1>{{ scores|safe }}
-  <div class="media-status"><span class="badge">{{ bookmark|safe }} {{ status }}</span> {% if let Some(text) = file_summary_text %}<span>{{ text }}</span>{% endif %}{% for btn in file_summary_buttons %}{{ btn|safe }}{% endfor %}</div>
+  <div class="media-info"><h1>{{ title }}</h1>
+  {% if certification.is_some() || year.is_some() || runtime_text.is_some() %}<div class="media-byline">{% if let Some(cert) = certification %}<span class="cert-badge">{{ cert }}</span>{% endif %}{% if let Some(y) = year %}<span>{{ y }}</span>{% endif %}{% if let Some(rt) = runtime_text %}<span>{{ rt }}</span>{% endif %}</div>{% endif %}
+  {{ scores|safe }}
+  <div class="media-status"><form class="monitor-form" method="post" action="/library/{{ pname }}/{{ id }}/monitor"><input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="monitored" value="{% if monitored %}false{% else %}true{% endif %}"><button type="submit" class="badge monitor-toggle" aria-pressed="{% if monitored %}true{% else %}false{% endif %}" aria-label="{% if monitored %}Monitored — click to unmonitor{% else %}Unmonitored — click to monitor{% endif %}" title="{% if monitored %}Monitored (click to unmonitor){% else %}Unmonitored (click to monitor){% endif %}">{{ bookmark|safe }}<span class="monitor-label">Monitored</span></button></form> {% if let Some(text) = file_summary_text %}<span>{{ text }}</span>{% endif %}{% for btn in file_summary_buttons %}{{ btn|safe }}{% endfor %}</div>
   </div>
   {% if tmdb %}
   <small class="tmdb-credit">This product uses the TMDB API but is not endorsed or certified by TMDB.</small>
@@ -16,7 +20,9 @@
 {% if movie %}
 {% include "movie-tabs.html" %}
 {% else %}
-{{ metadata|safe }}{% if let Some(id) = tvmaze_id %}<small>Data from <a href="https://www.tvmaze.com/shows/{{ id }}">TVMaze</a> · <a href="https://creativecommons.org/licenses/by-sa/4.0/">CC BY-SA</a></small> {% endif %}{{ hierarchy|safe }}{{ paths|safe }}
+{% if !metadata.is_empty() %}<section class="media-overview">{{ metadata|safe }}{% if let Some(id) = tvmaze_id %}<p><small>Data from <a href="https://www.tvmaze.com/shows/{{ id }}">TVMaze</a> · <a href="https://creativecommons.org/licenses/by-sa/4.0/">CC BY-SA</a></small></p>{% endif %}</section>{% else if let Some(id) = tvmaze_id %}<p><small>Data from <a href="https://www.tvmaze.com/shows/{{ id }}">TVMaze</a> · <a href="https://creativecommons.org/licenses/by-sa/4.0/">CC BY-SA</a></small></p>{% endif %}
+{% if let Some(mon) = monitoring %}<div class="section-head" id="monitoring"><h2>Seasons</h2><a href="?{% if let Some(qid) = mon.query_id %}id={{ qid }}&amp;{% endif %}expand={{ mon.next_expand }}#monitoring">{{ mon.expand_icon|safe }}{% if mon.expanded %}Collapse all{% else %}Expand all{% endif %}</a></div>{% endif %}
+{{ hierarchy|safe }}{{ paths|safe }}
 {% endif %}
 {{ dialogs|safe }}
 <dialog id="editor" aria-labelledby="editor-title">

@@ -1,3 +1,12 @@
-<section id="system" class="card"><div class="section-head"><h1>System status</h1>
-<form method="post" action="/feeds/poll"><input type="hidden" name="_csrf" value="{{ csrf }}"><button>Poll feeds now</button></form></div>
-<p>{{ mode }} · {{ active }} active plugins</p><table><thead><tr><th>Plugin</th><th>Section</th><th>Media type</th><th>State</th><th>Effective hosts</th></tr></thead><tbody>{% for row in rows %}<tr><td>{{ row.name }}</td><td>{{ row.display_name }}</td><td>{{ row.media_type }}</td><td>{% if row.enabled %}Enabled{% else %}Disabled{% endif %}</td><td>{{ row.hosts }}</td></tr>{% endfor %}</tbody></table></section>
+<header class="page-head"><div><h1>System status</h1><p>Daemon runtime mode and active plugin inventory.</p></div><div class="page-actions"><form class="inline" method="post" action="/feeds/poll"><input type="hidden" name="_csrf" value="{{ csrf }}"><button type="submit">Poll feeds now</button></form></div></header>
+<div class="metrics">
+  <div class="metric"><strong>Mode</strong><b>{{ mode }}</b></div>
+  <div class="metric"><strong>Active plugins</strong><b>{{ active }}</b></div>
+</div>
+<section id="system" class="card"><h2>Plugins</h2>
+{% if rows.is_empty() %}
+<div class="empty-state"><p>No plugins loaded.</p></div>
+{% else %}
+<table><thead><tr><th>Plugin</th><th>Section</th><th>Media type</th><th>State</th><th>Effective hosts</th></tr></thead><tbody>{% for row in rows %}<tr><td><code>{{ row.name }}</code></td><td>{{ row.display_name }}</td><td><span class="badge muted">{{ row.media_type }}</span></td><td>{% if row.enabled %}<span class="badge ok">Enabled</span>{% else %}<span class="badge muted">Disabled</span>{% endif %}</td><td>{% if row.hosts.is_empty() %}—{% else %}<small><code>{{ row.hosts }}</code></small>{% endif %}</td></tr>{% endfor %}</tbody></table>
+{% endif %}
+</section>

@@ -1,14 +1,14 @@
-<section class="card"><h1>Libraries</h1><p>Each library has its own titles, folders and defaults. Renaming a library keeps its URL.</p>
+<section class="card"><h2>Configured libraries</h2>
 {% for row in rows %}
-<details class="library-editor"><summary>{{ row.name }} · /library/{{ row.slug }}</summary>
+<details class="library-editor"><summary><strong>{{ row.name }}</strong> · <small>/library/{{ row.slug }}</small> {% if row.monitored %}<span class="badge ok">Monitored</span>{% else %}<span class="badge muted">Paused</span>{% endif %}{% if row.metadata_enabled %} <span class="badge muted">Metadata</span>{% endif %}</summary>
   <form method="post" action="/libraries/manage">
     <input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="id" value="{{ row.id }}">
     <input type="hidden" name="plugin" value="{{ row.plugin_name }}">
     <label>Library name<input name="name" value="{{ row.name }}" maxlength="80" required></label>
     <label>Default view<select name="layout">{% for opt in row.layout_options %}<option value="{{ opt.value }}"{% if opt.selected %} selected{% endif %}>{{ opt.label }}</option>{% endfor %}</select></label>
     <label>Quality cutoff for new titles<select name="quality">{% for opt in row.quality_options %}<option value="{{ opt.value }}"{% if opt.selected %} selected{% endif %}>{{ opt.label }}</option>{% endfor %}</select></label>
-    <label><input type="checkbox" name="monitored"{% if row.monitored %} checked{% endif %}> Monitor new titles</label>
-    <label><input type="checkbox" name="metadata"{% if row.metadata_enabled %} checked{% endif %}> Enable metadata refresh</label>
+    <label class="switch"><input type="checkbox" name="monitored"{% if row.monitored %} checked{% endif %}> Monitor new titles</label>
+    <label class="switch"><input type="checkbox" name="metadata"{% if row.metadata_enabled %} checked{% endif %}> Enable metadata refresh</label>
     <button>Save changes</button></form>
   {% if !row.is_default %}
   <details><summary>Remove library</summary><form method="post" action="/libraries/manage">
@@ -19,7 +19,7 @@
 </details>
 {% endfor %}
 <form id="new-library" class="library-editor" method="post" action="/libraries/manage">
-  <h2>Add library</h2><input type="hidden" name="_csrf" value="{{ csrf }}">
+  <h3>Add library</h3><input type="hidden" name="_csrf" value="{{ csrf }}">
   <label>Name<input name="name" placeholder="Kids Movies" maxlength="80" required></label>
   <label>Media plugin<select name="plugin">{% for opt in plugin_options %}<option value="{{ opt.value }}"{% if opt.selected %} selected{% endif %}>{{ opt.label }}</option>{% endfor %}</select></label>
   <input type="hidden" name="monitored" value="on"><input type="hidden" name="metadata" value="on">

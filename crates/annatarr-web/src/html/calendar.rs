@@ -10,12 +10,23 @@ struct CalendarEvent {
     href: String,
     title: String,
     label: String,
+    kind_class: &'static str,
+}
+
+fn kind_class(media_type: &str) -> &'static str {
+    match media_type.to_ascii_lowercase().as_str() {
+        "show" | "series" | "tv" => "cal-show",
+        "movie" => "cal-movie",
+        "music" | "album" | "artist" => "cal-music",
+        _ => "",
+    }
 }
 
 type Events = BTreeMap<NaiveDate, Vec<CalendarEvent>>;
 
 struct CalendarNavLink {
     label: &'static str,
+    class: &'static str,
     month: String,
 }
 
@@ -117,12 +128,14 @@ pub(super) async fn page(
                     .or_insert_with(|| vec![field.label.clone()]);
             }
         }
+        let event_kind = kind_class(&item.media_type);
         for (date, labels) in dates.range(month..month + Months::new(1)) {
             for label in labels {
                 events.entry(*date).or_default().push(CalendarEvent {
                     href: paths[&item.id].clone(),
                     title: item.title.clone(),
                     label: label.clone(),
+                    kind_class: event_kind,
                 });
             }
         }
@@ -136,14 +149,15 @@ pub(super) async fn page(
 
 fn render(month: NaiveDate, today: NaiveDate, events: &Events, incomplete: bool) -> String {
     let nav_links = [
-        ("Previous", month - Months::new(1)),
-        ("Today", today),
-        ("Next", month + Months::new(1)),
+        ("Previous", "cal-prev", month - Months::new(1)),
+        ("Today", "cal-today", today),
+        ("Next", "cal-next", month + Months::new(1)),
     ]
     .into_iter()
-    .filter(|(_, target)| (1..=9999).contains(&target.year()))
-    .map(|(label, target)| CalendarNavLink {
+    .filter(|(_, _, target)| (1..=9999).contains(&target.year()))
+    .map(|(label, class, target)| CalendarNavLink {
         label,
+        class,
         month: target.format("%Y-%m").to_string(),
     })
     .collect();
@@ -179,4 +193,45 @@ fn leap_month() {
     assert!(html.contains(r#"aria-current="date"><time datetime="2024-02-29""#));
     assert!(html.contains("month=2024-01"));
     assert!(html.contains("month=2024-03"));
+}
+
+#[test]
+fn media_type_event_classes() {
+    let first = parse_date("2024-02-01").unwrap();
+    let day = parse_date("2024-02-14").unwrap();
+    let mut events = Events::new();
+    events.insert(
+        day,
+        vec![
+            CalendarEvent {
+                href: "/library/shows/title/severance".into(),
+                title: "Severance".into(),
+                label: "Episode 1".into(),
+                kind_class: kind_class("Show"),
+            },
+            CalendarEvent {
+                href: "/library/movies/title/dune".into(),
+                title: "Dune".into(),
+                label: "Release Date".into(),
+                kind_class: kind_class("movie"),
+            },
+            CalendarEvent {
+                href: "/library/music/title/blue".into(),
+                title: "Blue".into(),
+                label: "Album".into(),
+                kind_class: kind_class("ALBUM"),
+            },
+            CalendarEvent {
+                href: "/library/books/title/other".into(),
+                title: "Other".into(),
+                label: "Release".into(),
+                kind_class: kind_class("book"),
+            },
+        ],
+    );
+    let html = render(first, first, &events, false);
+    assert!(html.contains(r#"<a class="cal-show" href="/library/shows/title/severance">"#));
+    assert!(html.contains(r#"<a class="cal-movie" href="/library/movies/title/dune">"#));
+    assert!(html.contains(r#"<a class="cal-music" href="/library/music/title/blue">"#));
+    assert!(html.contains(r#"<a href="/library/books/title/other">"#));
 }

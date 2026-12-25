@@ -1066,7 +1066,6 @@ struct MediaFilePathsTemplate {
 }
 
 struct MonitoringLinks {
-    bookmark_icon: String,
     expand_icon: String,
     query_id: Option<i64>,
     expanded: bool,
@@ -1210,6 +1209,9 @@ pub(super) async fn media_edit_page(
     let artwork = dashboard::artwork(&item);
     let backdrop = presentation::backdrop(&props);
     let (scores, reviews) = presentation::reviews(&props);
+    let certification = presentation::certification(&props);
+    let year = presentation::year(&props);
+    let runtime_text = presentation::runtime_text(&props);
     let refresh_icon = (loaded.enrich_enabled
         && (item.media_type != "movie" || props["tmdb_id"].is_string()))
     .then(|| dashboard::icon("refresh"));
@@ -1217,19 +1219,54 @@ pub(super) async fn media_edit_page(
         .get("tvmaze_id")
         .and_then(|v| v.as_str())
         .and_then(|s| s.parse::<u64>().ok());
-    let status = if item.monitored != 0 {
-        "Monitored"
-    } else {
-        "Paused"
-    };
     let monitoring = (!loaded.schema.hierarchy.is_empty()).then(|| MonitoringLinks {
-        bookmark_icon: dashboard::icon("bookmark"),
         expand_icon: dashboard::icon("expand"),
         query_id: query.id,
         expanded: query.expand,
         next_expand: !query.expand,
     });
     let movie = item.media_type == "movie";
+    let babel_enabled = if movie {
+        state
+            .api
+            .plugins()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .any(|p| p.name.eq_ignore_ascii_case("babel") && p.enabled && !p.disabled_due_to_errors)
+    } else {
+        false
+    };
+    let file_facts = {
+        let quality_raw = format_prop_for_display(props.get("quality_cutoff"));
+        let quality_profile = if quality_raw.is_empty()
+            || quality_raw.eq_ignore_ascii_case("none")
+            || quality_raw.eq_ignore_ascii_case("any")
+        {
+            "Any".to_owned()
+        } else {
+            quality_raw
+        };
+        let size = (!rows.is_empty()).then(|| {
+            let total_size: i64 = rows.iter().map(|f| f.size_bytes).sum();
+            format_bytes(total_size)
+        });
+        let path = rows.first().map(|f| {
+            std::path::Path::new(&f.file_path)
+                .parent()
+                .and_then(|p| p.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&f.file_path)
+                .to_owned()
+        });
+        FileFacts {
+            downloaded: !rows.is_empty(),
+            quality_profile,
+            size,
+            path,
+            babel_enabled,
+        }
+    };
     let trailer = if movie {
         presentation::trailer(&props, &item.title)
     } else {
@@ -1261,7 +1298,6 @@ pub(super) async fn media_edit_page(
         movie,
         monitored: item.monitored != 0,
         files_failed: files.is_err(),
-        status,
         edit: dashboard::icon("edit"),
         bookmark: dashboard::icon("bookmark"),
         refresh_icon,
@@ -1269,6 +1305,10 @@ pub(super) async fn media_edit_page(
         backdrop,
         artwork,
         scores,
+        certification,
+        year,
+        runtime_text,
+        file_facts,
         file_summary_text,
         file_summary_buttons,
         dialogs,
@@ -1307,6 +1347,14 @@ pub(super) async fn media_edit_page(
     response
 }
 
+struct FileFacts {
+    downloaded: bool,
+    quality_profile: String,
+    size: Option<String>,
+    path: Option<String>,
+    babel_enabled: bool,
+}
+
 #[derive(Template)]
 #[template(path = "media.html")]
 struct MediaPage<'a> {
@@ -1315,7 +1363,6 @@ struct MediaPage<'a> {
     library: &'a str,
     csrf: &'a str,
     nonce: &'a str,
-    status: &'a str,
     id: i64,
     movie: bool,
     monitored: bool,
@@ -1326,6 +1373,10 @@ struct MediaPage<'a> {
     backdrop: String,
     artwork: String,
     scores: String,
+    certification: Option<String>,
+    year: Option<String>,
+    runtime_text: Option<String>,
+    file_facts: FileFacts,
     bookmark: String,
     file_summary_text: Option<String>,
     file_summary_buttons: Vec<String>,
@@ -1349,6 +1400,7 @@ const PROVIDER_FIELDS: &[&str] = &[
     "tmdb_rating",
     "tmdb_votes",
     "imdb_rating",
+    "rotten_tomatoes_rating",
     "youtube_trailer_id",
 ];
 
@@ -1412,6 +1464,84 @@ pub(super) async fn media_edit_action(
         .await
     {
         Ok(item) => Redirect::to(&redirect_path(&state, &item).await).into_response(),
+        Err(err) => security_headers_html(
+            StatusCode::BAD_REQUEST,
+            inline_error(&err.to_string()),
+        ),
+    }
+}
+
+pub(super) async fn media_monitor_action(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Path((plugin_name, id)): Path<(String, i64)>,
+    Form(fields): Form<Vec<(String, String)>>,
+) -> Response {
+    let wants_json = headers
+        .get(axum::http::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.contains("application/json"));
+    let Some((_, sess)) = state.validate_session(&headers) else {
+        if wants_json {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        return Redirect::to("/login").into_response();
+    };
+    if !verify_csrf(&fields, &sess.csrf_token) {
+        return security_headers_html(
+            StatusCode::FORBIDDEN,
+            error_page("403 Invalid CSRF token", None, None),
+        );
+    }
+    let Some(existing) = state
+        .api
+        .get_media(id)
+        .await
+        .ok()
+        .filter(|m| m.library_slug == plugin_name)
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let monitored = match form_value(&fields, "monitored").as_deref() {
+        Some("true") => true,
+        Some("false") => false,
+        _ => existing.monitored == 0,
+    };
+    let properties: serde_json::Value =
+        serde_json::from_str(&existing.properties_json).unwrap_or_else(|_| serde_json::json!({}));
+    match state
+        .api
+        .update_media(
+            id,
+            &UpdateMediaRequest {
+                title: existing.title,
+                monitored,
+                properties,
+            },
+        )
+        .await
+    {
+        Ok(updated) => {
+            if wants_json {
+                let body =
+                    serde_json::json!({ "monitored": updated.monitored != 0 }).to_string();
+                let mut resp = (StatusCode::OK, body).into_response();
+                let h = resp.headers_mut();
+                h.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                h.insert(
+                    CONTENT_SECURITY_POLICY,
+                    HeaderValue::from_static(STRICT_CSP),
+                );
+                h.insert(
+                    "X-Content-Type-Options",
+                    HeaderValue::from_static("nosniff"),
+                );
+                h.insert("X-Frame-Options", HeaderValue::from_static("DENY"));
+                resp
+            } else {
+                Redirect::to(&redirect_path(&state, &updated).await).into_response()
+            }
+        }
         Err(err) => security_headers_html(
             StatusCode::BAD_REQUEST,
             inline_error(&err.to_string()),
@@ -1500,10 +1630,83 @@ pub(super) async fn media_enrich_action(
     }
 }
 
+fn humanize_client_type(kind: &str) -> String {
+    match kind.to_ascii_lowercase().as_str() {
+        "sabnzbd" => "SABnzbd".to_owned(),
+        "qbittorrent" => "qBittorrent".to_owned(),
+        "torznab" => "Torznab".to_owned(),
+        "newznab" => "Newznab".to_owned(),
+        "rss" => "RSS".to_owned(),
+        _ => kind.to_owned(),
+    }
+}
+
+fn state_badge_class(state: &str) -> &'static str {
+    let s = state.to_ascii_lowercase();
+    if s.contains("complete")
+        || s.contains("import")
+        || s.contains("approv")
+        || s.contains("grab")
+        || s.contains("active")
+        || s.contains("seed")
+        || s.contains("ok")
+        || s.contains("accept")
+    {
+        "ok"
+    } else if s.contains("fail")
+        || s.contains("error")
+        || s.contains("reject")
+        || s.contains("revok")
+        || s.contains("abort")
+    {
+        "danger"
+    } else if s.contains("download")
+        || s.contains("queue")
+        || s.contains("pend")
+        || s.contains("wait")
+        || s.contains("review")
+        || s.contains("pause")
+        || s.contains("dry")
+    {
+        "warn"
+    } else {
+        "muted"
+    }
+}
+
+fn humanize_state(state: &str) -> String {
+    let mut out = String::with_capacity(state.len() + 4);
+    for (i, ch) in state.chars().enumerate() {
+        if ch == '_' || ch == '-' {
+            out.push(' ');
+        } else if i > 0 && ch.is_uppercase() && !out.ends_with(' ') {
+            out.push(' ');
+            out.push(ch.to_ascii_lowercase());
+        } else if i == 0 {
+            for c in ch.to_uppercase() {
+                out.push(c);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn format_short_timestamp(ts: &str) -> String {
+    if ts.len() >= 16 && ts.as_bytes().get(10) == Some(&b'T') {
+        format!("{} {}", &ts[..10], &ts[11..16])
+    } else if ts.len() >= 10 {
+        ts[..10].to_owned()
+    } else {
+        ts.to_owned()
+    }
+}
+
 struct MissingRow {
     href: String,
     title: String,
-    library_slug: String,
+    library_name: String,
 }
 
 #[derive(Template)]
@@ -1516,10 +1719,11 @@ pub(super) async fn missing_page(State(state): State<WebState>, headers: HeaderM
     let Some((_, sess)) = state.validate_session(&headers) else {
         return Redirect::to("/login").into_response();
     };
-    let (Ok(mut items), Ok(files), Ok(plugins)) = tokio::join!(
+    let (Ok(mut items), Ok(files), Ok(plugins), summary) = tokio::join!(
         state.api.list_media(None),
         state.api.list_discovered_files(None),
         state.api.schemas(),
+        state.api.summary(),
     ) else {
         return security_headers_html(
             StatusCode::BAD_GATEWAY,
@@ -1532,6 +1736,11 @@ pub(super) async fn missing_page(State(state): State<WebState>, headers: HeaderM
             .await,
         );
     };
+    let summary = summary.ok();
+    let catalogs = summary
+        .as_ref()
+        .map(|s| s.catalogs.as_slice())
+        .unwrap_or_default();
     items.retain(|item| plugins.iter().any(|p| p.name == item.plugin_name));
     let movie_ids: std::collections::HashSet<_> = items
         .iter()
@@ -1551,10 +1760,17 @@ pub(super) async fn missing_page(State(state): State<WebState>, headers: HeaderM
     let rows = items
         .iter()
         .filter(|item| item.monitored != 0 && !present.contains(&item.id))
-        .map(|item| MissingRow {
-            href: paths[&item.id].clone(),
-            title: item.title.clone(),
-            library_slug: item.library_slug.clone(),
+        .map(|item| {
+            let library_name = catalogs
+                .iter()
+                .find(|c| c.slug == item.library_slug)
+                .map(|c| c.name.clone())
+                .unwrap_or_else(|| item.library_slug.clone());
+            MissingRow {
+                href: paths[&item.id].clone(),
+                title: item.title.clone(),
+                library_name,
+            }
         })
         .collect();
     let body = MissingTemplate { rows }
@@ -1572,7 +1788,8 @@ struct CandidateRow<'a> {
     release_indexer: &'a str,
     plugin_name: &'a str,
     media_title: &'a str,
-    action: &'a str,
+    action: String,
+    action_badge: &'static str,
     reason: &'a str,
     parsed_detail: String,
 }
@@ -1597,7 +1814,8 @@ pub(super) async fn candidates_page(State(state): State<WebState>, headers: Head
             release_indexer: c.release_indexer.as_deref().unwrap_or("-"),
             plugin_name: &c.candidate.plugin_name,
             media_title: c.media_title.as_deref().unwrap_or("-"),
-            action: &c.candidate.action,
+            action: humanize_state(&c.candidate.action),
+            action_badge: state_badge_class(&c.candidate.action),
             reason: c.candidate.reason.as_deref().unwrap_or(""),
             parsed_detail: summarize_parsed_json(&c.candidate.parsed_json),
         })
@@ -1682,11 +1900,13 @@ pub(super) async fn candidate_reject_action(
 struct GrabRow<'a> {
     release_title: &'a str,
     media_title: &'a str,
-    client_type: &'a str,
+    client_label: String,
     client_ref: &'a str,
-    state: &'a str,
+    state: String,
+    state_badge: &'static str,
     dry_run: bool,
     updated_at: &'a str,
+    updated_label: String,
 }
 
 #[derive(Template)]
@@ -1705,11 +1925,13 @@ pub(super) async fn grabs_page(State(state): State<WebState>, headers: HeaderMap
         .map(|g| GrabRow {
             release_title: g.release_title.as_deref().unwrap_or("-"),
             media_title: g.media_title.as_deref().unwrap_or("-"),
-            client_type: &g.grab.client_type,
+            client_label: humanize_client_type(&g.grab.client_type),
             client_ref: g.grab.client_ref.as_deref().unwrap_or("-"),
-            state: &g.grab.state,
+            state: humanize_state(&g.grab.state),
+            state_badge: state_badge_class(&g.grab.state),
             dry_run: g.grab.dry_run != 0,
             updated_at: &g.grab.updated_at,
+            updated_label: format_short_timestamp(&g.grab.updated_at),
         })
         .collect();
     let body = GrabsTemplate { rows }
@@ -1720,10 +1942,12 @@ pub(super) async fn grabs_page(State(state): State<WebState>, headers: HeaderMap
 }
 
 struct QueueRow {
-    client_type: String,
+    client_label: String,
     title: String,
     state: String,
+    state_badge: &'static str,
     progress: String,
+    progress_pct: u8,
     client_ref: String,
 }
 
@@ -1751,12 +1975,18 @@ pub(super) async fn queue_page(State(state): State<WebState>, headers: HeaderMap
         .queue
         .iter()
         .chain(snap.history.iter())
-        .map(|item| QueueRow {
-            client_type: item.client_type.clone(),
-            title: item.title.clone(),
-            state: format!("{:?}", item.state),
-            progress: format!("{:.0}", item.progress * 100.0),
-            client_ref: item.client_ref.clone(),
+        .map(|item| {
+            let raw_state = format!("{:?}", item.state);
+            let pct = (item.progress * 100.0).clamp(0.0, 100.0).round() as u8;
+            QueueRow {
+                client_label: humanize_client_type(&item.client_type),
+                title: item.title.clone(),
+                state_badge: state_badge_class(&raw_state),
+                state: humanize_state(&raw_state),
+                progress: pct.to_string(),
+                progress_pct: pct,
+                client_ref: item.client_ref.clone(),
+            }
         })
         .collect();
     let body = QueueTemplate { rows }
@@ -1828,11 +2058,11 @@ pub(super) async fn definitions_panel(state: &WebState, sess: &SessionEntry) -> 
         .into_iter()
         .map(|d| IndexerDefRow {
             name: d.name,
-            kind: d.kind,
+            kind: humanize_client_type(&d.kind),
             version: d.version,
-            previous_version: d.previous_version.unwrap_or_else(|| "-".into()),
+            previous_version: d.previous_version.unwrap_or_else(|| "—".into()),
             sha256_prefix: d.sha256.chars().take(12).collect(),
-            installed_at: d.installed_at,
+            installed_at: format_short_timestamp(&d.installed_at),
         })
         .collect();
     IndexerDefinitionsTemplate {
@@ -1925,7 +2155,7 @@ pub(super) async fn render_libraries_view(
                 path: lib.path,
                 library_name,
                 file_count: lib.file_count,
-                created_at: lib.created_at,
+                created_at: format_short_timestamp(&lib.created_at),
                 is_movie,
             }
         })

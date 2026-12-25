@@ -801,26 +801,24 @@ fn genre_values(val: Option<&serde_json::Value>) -> Vec<String> {
     }
 }
 
-fn initials(name: &str) -> String {
+fn initials(name: &str) -> (String, Option<String>) {
     let mut parts = name.split_whitespace();
-    let Some(first) = parts.next() else {
-        return String::new();
-    };
-    let mut out = String::new();
-    if let Some(ch) = first.chars().next() {
-        out.extend(ch.to_uppercase());
-    }
-    if let Some(last) = parts.last()
-        && let Some(ch) = last.chars().next()
-    {
-        out.extend(ch.to_uppercase());
-    }
-    out
+    let first = parts
+        .next()
+        .and_then(|word| word.chars().next())
+        .map(|ch| ch.to_uppercase().to_string())
+        .unwrap_or_else(|| "?".to_owned());
+    let second = parts
+        .last()
+        .and_then(|word| word.chars().next())
+        .map(|ch| ch.to_uppercase().to_string());
+    (first, second)
 }
 
 const MOVIE_OVERVIEW_FIELDS: &[&str] = &[
     "release_date",
     "runtime",
+    "studio",
     "quality_cutoff",
     "overview",
     "genres",
@@ -837,10 +835,15 @@ enum MetadataEntry<'a> {
     },
 }
 
+struct MetadataPanel<'a> {
+    synopsis: Option<String>,
+    entries: Vec<MetadataEntry<'a>>,
+}
+
 #[derive(Template)]
 #[template(path = "metadata-panel.html")]
 struct MetadataPanelTemplate<'a> {
-    panels: Vec<Vec<MetadataEntry<'a>>>,
+    panels: Vec<MetadataPanel<'a>>,
 }
 
 fn build_metadata_entry<'a>(field: &'a FieldDef, props: &serde_json::Value) -> Option<MetadataEntry<'a>> {
@@ -866,10 +869,18 @@ pub(super) fn metadata(schema: &MediaSchema, props: &serde_json::Value) -> Strin
         .iter()
         .filter(|s| s.component == "metadata_panel")
     {
+        let mut synopsis = None;
         let mut entries = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for field in fields(schema, &panel.fields) {
             seen.insert(field.name.as_str());
+            if field.name == "overview" {
+                let text = format_prop_for_display(props.get(&field.name));
+                if !text.is_empty() {
+                    synopsis = Some(text);
+                }
+                continue;
+            }
             if let Some(entry) = build_metadata_entry(field, props) {
                 entries.push(entry);
             }
@@ -879,15 +890,32 @@ pub(super) fn metadata(schema: &MediaSchema, props: &serde_json::Value) -> Strin
                 if seen.contains(key) {
                     continue;
                 }
-                if let Some(field) = schema.fields.iter().find(|f| f.name == key)
-                    && let Some(entry) = build_metadata_entry(field, props)
-                {
-                    entries.push(entry);
+                if let Some(field) = schema.fields.iter().find(|f| f.name == key) {
+                    seen.insert(field.name.as_str());
+                    if field.name == "overview" {
+                        let text = format_prop_for_display(props.get(&field.name));
+                        if !text.is_empty() {
+                            synopsis = Some(text);
+                        }
+                        continue;
+                    }
+                    if let Some(entry) = build_metadata_entry(field, props) {
+                        entries.push(entry);
+                    }
+                } else if key == "studio" {
+                    let text = format_prop_for_display(props.get("studio"));
+                    if !text.is_empty() {
+                        seen.insert("studio");
+                        entries.push(MetadataEntry::Text {
+                            label: "Studio",
+                            value: text,
+                        });
+                    }
                 }
             }
         }
-        if !entries.is_empty() {
-            panels.push(entries);
+        if synopsis.is_some() || !entries.is_empty() {
+            panels.push(MetadataPanel { synopsis, entries });
         }
     }
     if panels.is_empty() {
@@ -899,11 +927,10 @@ pub(super) fn metadata(schema: &MediaSchema, props: &serde_json::Value) -> Strin
 }
 
 struct GridCard<'a> {
-    id: i64,
     detail: &'a str,
     image: String,
     title: &'a str,
-    status: &'static str,
+    monitored: bool,
     subtitle: String,
     badges: Vec<String>,
 }
@@ -912,9 +939,6 @@ struct GridCard<'a> {
 #[template(path = "media-grid.html")]
 struct MediaGridTemplate<'a> {
     layout_class: &'static str,
-    plugin_name: &'a str,
-    csrf: &'a str,
-    enrich_enabled: bool,
     cards: Vec<GridCard<'a>>,
 }
 
@@ -923,7 +947,7 @@ pub(super) fn grid(
     items: &[MediaItemRow],
     paths: &std::collections::HashMap<i64, String>,
     layout: &str,
-    csrf: &str,
+    _csrf: &str,
 ) -> String {
     let hints = &plugin.schema.ui.library;
     let layout_class = if layout == "cover_grid" {
@@ -949,15 +973,10 @@ pub(super) fn grid(
                 .filter(|t| !t.is_empty())
                 .collect();
             GridCard {
-                id: item.id,
                 detail: paths[&item.id].as_str(),
                 image: dashboard::artwork_with_loading(item, idx >= 12),
                 title: &item.title,
-                status: if item.monitored != 0 {
-                    "Monitored"
-                } else {
-                    "Paused"
-                },
+                monitored: item.monitored != 0,
                 subtitle,
                 badges,
             }
@@ -965,9 +984,6 @@ pub(super) fn grid(
         .collect();
     MediaGridTemplate {
         layout_class,
-        plugin_name: &plugin.name,
-        csrf,
-        enrich_enabled: layout == "cover_grid" && plugin.enrich_enabled,
         cards,
     }
     .render()
@@ -983,6 +999,22 @@ fn validate_youtube_id(raw: &str) -> Option<&str> {
     .then_some(id)
 }
 
+fn extract_youtube_id(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if let Some(id) = validate_youtube_id(trimmed) {
+        return Some(id);
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("https://www.youtube.com/watch?v=")
+        .or_else(|| trimmed.strip_prefix("https://youtube.com/watch?v="))
+        .or_else(|| trimmed.strip_prefix("https://youtu.be/"))
+    {
+        let candidate = rest.split(['&', '?', '#']).next().unwrap_or(rest);
+        return validate_youtube_id(candidate);
+    }
+    None
+}
+
 #[derive(Template)]
 #[template(path = "trailer.html")]
 struct TrailerTemplate<'a> {
@@ -993,8 +1025,9 @@ struct TrailerTemplate<'a> {
 pub(super) fn trailer(props: &serde_json::Value, title: &str) -> String {
     let raw = props["youtube_trailer_id"]
         .as_str()
+        .or_else(|| props["youtube_trailer"].as_str())
         .or_else(|| props["trailer_id"].as_str());
-    let Some(id) = raw.and_then(validate_youtube_id) else {
+    let Some(id) = raw.and_then(extract_youtube_id) else {
         return String::new();
     };
     TrailerTemplate { id, title }
@@ -1028,8 +1061,8 @@ pub(super) fn backdrop(props: &serde_json::Value) -> String {
 
 struct ScoreItem {
     source: &'static str,
+    class: &'static str,
     score: String,
-    votes: Option<u64>,
 }
 
 #[derive(Template)]
@@ -1050,21 +1083,96 @@ struct ReviewListTemplate<'a> {
     reviews: Vec<ReviewItem<'a>>,
 }
 
+pub(super) fn year(props: &serde_json::Value) -> Option<String> {
+    props["year"]
+        .as_i64()
+        .filter(|&y| y > 0)
+        .map(|y| y.to_string())
+        .or_else(|| {
+            props["year"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            props["release_date"]
+                .as_str()
+                .or_else(|| props["first_air_date"].as_str())
+                .and_then(|d| d.trim().get(..4))
+                .filter(|y| y.bytes().all(|b| b.is_ascii_digit()))
+                .map(str::to_owned)
+        })
+}
+
+pub(super) fn runtime_text(props: &serde_json::Value) -> Option<String> {
+    let mins = props["runtime"]
+        .as_u64()
+        .or_else(|| props["runtime"].as_str().and_then(|s| s.trim().parse().ok()))
+        .filter(|&m| m > 0)?;
+    let hours = mins / 60;
+    let rem = mins % 60;
+    Some(match (hours, rem) {
+        (0, m) => format!("{m}m"),
+        (h, 0) => format!("{h}h"),
+        (h, m) => format!("{h}h {m}m"),
+    })
+}
+
+pub(super) fn certification(props: &serde_json::Value) -> Option<String> {
+    let items: Vec<&str> = match props.get("certifications") {
+        Some(serde_json::Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect(),
+        Some(serde_json::Value::String(s)) => s
+            .split([',', '·'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect(),
+        _ => Vec::new(),
+    };
+    let chosen = items
+        .iter()
+        .copied()
+        .find(|s| s.to_ascii_uppercase().starts_with("US:"))
+        .or_else(|| items.first().copied())?;
+    let stripped = match chosen.split_once(':') {
+        Some((prefix, rest))
+            if prefix.len() == 2 && prefix.bytes().all(|b| b.is_ascii_alphabetic()) =>
+        {
+            rest.trim()
+        }
+        _ => chosen,
+    };
+    (!stripped.is_empty()).then(|| stripped.to_owned())
+}
+
 pub(super) fn reviews(props: &serde_json::Value) -> (String, String) {
     let mut scores = Vec::new();
-    for (key, source) in [("tmdb_rating", "TMDB"), ("imdb_rating", "IMDb")] {
+    for (key, source, class) in [
+        ("tmdb_rating", "TMDB", "tmdb"),
+        ("imdb_rating", "IMDb", "imdb"),
+    ] {
         if let Some(score) = props[key].as_f64().filter(|v| *v > 0.0 && *v <= 10.0) {
-            let votes = if key == "tmdb_rating" {
-                props["tmdb_votes"].as_u64().filter(|n| *n > 0)
-            } else {
-                None
-            };
             scores.push(ScoreItem {
                 source,
+                class,
                 score: format!("{score:.1}"),
-                votes,
             });
         }
+    }
+    if let Some(rt) = props["rotten_tomatoes_rating"]
+        .as_f64()
+        .filter(|v| *v > 0.0 && *v <= 100.0)
+    {
+        scores.push(ScoreItem {
+            source: "RT",
+            class: "rt",
+            score: format!("{}%", rt.round() as i64),
+        });
     }
     let review_items: Vec<ReviewItem<'_>> = props["tmdb_reviews"]
         .as_array()
@@ -1099,16 +1207,58 @@ pub(super) fn reviews(props: &serde_json::Value) -> (String, String) {
 
 #[test]
 fn review_content_and_backdrop_are_validated() {
-    let mut props = serde_json::json!({"poster_path":"/cover.jpg","backdrop_path":"/cover.jpg","tmdb_rating":8.6,"tmdb_reviews":["Ada\n<script>"]});
+    let mut props = serde_json::json!({
+        "poster_path": "/cover.jpg",
+        "backdrop_path": "/cover.jpg",
+        "tmdb_rating": 8.6,
+        "rotten_tomatoes_rating": 96.0,
+        "certifications": ["GB:U", "US:NR"],
+        "tmdb_reviews": ["Ada\n<script>"]
+    });
     assert!(backdrop(&props).is_empty());
     props["backdrop_path"] = "/scene.jpg".into();
     assert!(backdrop(&props).contains("/backdrops/scene.jpg"));
     let (scores, text) = reviews(&props);
-    assert!(scores.contains("8.6/10"));
+    assert!(scores.contains("8.6") && !scores.contains("/10"));
+    assert!(scores.contains(r#"<b class="rt">RT</b> 96%"#));
     assert!(text.contains("&#60;script&#62;") && !text.contains("<script>"));
+    assert_eq!(certification(&props).as_deref(), Some("NR"));
+    assert_eq!(
+        certification(&serde_json::json!({"certifications": ["PG-13"]})).as_deref(),
+        Some("PG-13")
+    );
+    assert_eq!(
+        certification(&serde_json::json!({"certifications": ["GB:15"]})).as_deref(),
+        Some("15")
+    );
+    assert_eq!(certification(&serde_json::json!({})), None);
+    assert_eq!(
+        year(&serde_json::json!({"year": 1957})).as_deref(),
+        Some("1957")
+    );
+    assert_eq!(
+        year(&serde_json::json!({"release_date": "1957-04-10"})).as_deref(),
+        Some("1957")
+    );
+    assert_eq!(year(&serde_json::json!({})), None);
+    assert_eq!(
+        runtime_text(&serde_json::json!({"runtime": 97})).as_deref(),
+        Some("1h 37m")
+    );
+    assert_eq!(
+        runtime_text(&serde_json::json!({"runtime": 60})).as_deref(),
+        Some("1h")
+    );
+    assert_eq!(
+        runtime_text(&serde_json::json!({"runtime": "45"})).as_deref(),
+        Some("45m")
+    );
+    assert_eq!(runtime_text(&serde_json::json!({"runtime": 0})), None);
 }
 
-fn parse_credits(props: &serde_json::Value) -> (Vec<(String, String, Option<String>, String)>, Vec<(String, String, Option<String>, String)>) {
+type ParsedCredit = (String, String, Option<String>, String, Option<String>);
+
+fn parse_credits(props: &serde_json::Value) -> (Vec<ParsedCredit>, Vec<ParsedCredit>) {
     let mut cast = Vec::new();
     let mut crew = Vec::new();
     for entry in props["tmdb_credits"].as_array().into_iter().flatten() {
@@ -1119,7 +1269,7 @@ fn parse_credits(props: &serde_json::Value) -> (Vec<(String, String, Option<Stri
         else {
             continue;
         };
-        let initial = initials(&name);
+        let (first_initial, second_initial) = initials(&name);
         let role = role.unwrap_or_default();
         let photo = photo.and_then(|path| {
             path.strip_prefix('/')
@@ -1127,8 +1277,8 @@ fn parse_credits(props: &serde_json::Value) -> (Vec<(String, String, Option<Stri
                 .map(str::to_owned)
         });
         match kind.as_str() {
-            "cast" => cast.push((name, role, photo, initial)),
-            "crew" => crew.push((name, role, photo, initial)),
+            "cast" => cast.push((name, role, photo, first_initial, second_initial)),
+            "crew" => crew.push((name, role, photo, first_initial, second_initial)),
             _ => {}
         }
     }
@@ -1139,7 +1289,8 @@ struct OverviewPerson {
     name: String,
     role: String,
     photo: Option<String>,
-    initial: String,
+    first_initial: String,
+    second_initial: Option<String>,
 }
 
 #[derive(Template)]
@@ -1159,12 +1310,15 @@ pub(super) fn overview_credits(props: &serde_json::Value) -> String {
         .into_iter()
         .take(cast_take)
         .chain(crew.into_iter().take(crew_take))
-        .map(|(name, role, photo, initial)| OverviewPerson {
-            name,
-            role,
-            photo,
-            initial,
-        })
+        .map(
+            |(name, role, photo, first_initial, second_initial)| OverviewPerson {
+                name,
+                role,
+                photo,
+                first_initial,
+                second_initial,
+            },
+        )
         .collect();
     OverviewCreditsTemplate { people }
         .render()
@@ -1176,7 +1330,8 @@ pub(super) fn credits(props: &serde_json::Value) -> String {
         name: String,
         role: String,
         photo: Option<String>,
-        initial: String,
+        first_initial: String,
+        second_initial: Option<String>,
     }
     struct Group {
         label: &'static str,
@@ -1188,13 +1343,14 @@ pub(super) fn credits(props: &serde_json::Value) -> String {
         groups: [Group; 2],
     }
     let (cast, crew) = parse_credits(props);
-    let to_people = |rows: Vec<(String, String, Option<String>, String)>| {
+    let to_people = |rows: Vec<ParsedCredit>| {
         rows.into_iter()
-            .map(|(name, role, photo, initial)| Person {
+            .map(|(name, role, photo, first_initial, second_initial)| Person {
                 name,
                 role,
                 photo,
-                initial,
+                first_initial,
+                second_initial,
             })
             .collect()
     };
@@ -1220,8 +1376,8 @@ fn credits_escape_names_and_validate_images() {
         &serde_json::json!({"tmdb_credits":[r#"["cast","A & B","Hero","/actor.jpg"]"#,r#"["cast","Maya Lin","Clara",null]"#,r#"["cast","Cher","Self",null]"#,r#"["crew","Director","Film","/../bad.jpg"]"#]}),
     );
     assert!(html.contains("A &#38; B") && html.contains("/posters/actor.jpg"));
-    assert!(html.contains(">ML</span>"));
-    assert!(html.contains(">C</span>"));
+    assert!(html.contains(r#"<span class="person-monogram" aria-hidden="true"><i>M</i><i>L</i></span>"#));
+    assert!(html.contains(r#"<span class="person-monogram" aria-hidden="true"><i>C</i></span>"#));
     assert!(html.contains("Crew") && !html.contains("bad.jpg"));
     assert!(html.contains("data-island=\"carousel\""));
     assert!(credits(&serde_json::json!({})).is_empty());
@@ -1292,9 +1448,9 @@ fn overview_credits_caps_at_six_and_escapes() {
             r#"["crew","Third Crew","Sound",null]"#
         ]
     }));
-    assert!(html.contains(r#"<section class="overview-credits"><h2>Cast &amp; crew</h2>"#));
+    assert!(html.contains(r##"<section class="overview-credits"><div class="section-head"><h2>Cast &amp; crew</h2><a href="#credits">All cast &amp; crew →</a></div>"##));
     assert_eq!(html.matches("<article>").count(), 6);
-    assert!(html.contains(">ML</span>"));
+    assert!(html.contains(r#"<span class="person-monogram" aria-hidden="true"><i>M</i><i>L</i></span>"#));
     assert!(html.contains("Elena &#38; Novak"));
     assert!(html.contains("/posters/dir.jpg"));
     assert!(!html.contains("Extra Actor"));
@@ -1314,6 +1470,18 @@ fn trailer_validates_youtube_id_and_escapes_title() {
 
     let fallback = trailer(&serde_json::json!({"trailer_id": " _aBc-123456 "}), "Film");
     assert!(fallback.contains(r#"embed/_aBc-123456""#));
+
+    let from_url = trailer(
+        &serde_json::json!({"youtube_trailer": "https://www.youtube.com/watch?v=vKQi3bBA1y8"}),
+        "The Matrix",
+    );
+    assert!(from_url.contains(r#"src="https://www.youtube-nocookie.com/embed/vKQi3bBA1y8""#));
+
+    let from_short_url = trailer(
+        &serde_json::json!({"youtube_trailer": "https://youtu.be/vKQi3bBA1y8?si=abc"}),
+        "The Matrix",
+    );
+    assert!(from_short_url.contains(r#"src="https://www.youtube-nocookie.com/embed/vKQi3bBA1y8""#));
 
     for bad in [
         "",

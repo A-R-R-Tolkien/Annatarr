@@ -1,5 +1,7 @@
-<h1>Metadata</h1><p>Choose a source for each library. Changes apply on the next metadata refresh.</p>
+<header class="page-head"><div><h1>Metadata</h1><p>Choose a source for each library. Changes apply on the next metadata refresh.</p></div></header>
+<div class="settings-layout">
 {% if !message.is_empty() %}<p class="provider-message" role="status">{{ message }}</p>{% endif %}
+{% if !providers.is_empty() %}
 <section id="providers" class="card provider"><h2>Metadata providers</h2>
 {% for form in providers %}
 <form method="post" action="/metadata" class="provider-choice">
@@ -9,7 +11,8 @@
 {% endfor %}
 <p>TVMaze and the hosted Skyhook services use no API key. Skyhook is operated by Sonarr and Radarr. Check their usage terms before enabling it.</p>
 <small>Custom proxies require an HTTPS <code>proxy_url</code> in the plugin grants.</small></section>
-<section class="card provider"><div class="section-head"><h2>TMDB Direct</h2><span class="badge">{{ state_label }}</span></div>
+{% endif %}
+<section class="card provider"><div class="section-head"><h2>TMDB Direct</h2><span class="badge {{ state_badge }}">{{ state_label }}</span></div>
 {% if consumers.is_empty() %}
 <p>No plugins have a TMDB credential grant. The offline demo disables all network providers.</p>
 {% else %}
@@ -27,3 +30,4 @@
 <button class="danger" name="action" value="remove">Remove saved credential</button></form>
 {% endif %}
 </section>
+</div>

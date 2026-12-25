@@ -89,6 +89,7 @@ pub(crate) fn routes() -> Router<WebState> {
         )
         .route("/library/{plugin}/{id}/delete", post(media_delete_action))
         .route("/library/{plugin}/{id}/enrich", post(media_enrich_action))
+        .route("/library/{plugin}/{id}/monitor", post(media_monitor_action))
         .route("/candidates", get(candidates_page))
         .route("/candidates/{id}/approve", post(candidate_approve_action))
         .route("/candidates/{id}/reject", post(candidate_reject_action))

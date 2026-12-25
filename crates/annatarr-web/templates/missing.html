@@ -1,9 +1,12 @@
-<section class="card"><h1>Missing</h1><p>Monitored titles with no matching files in scanned libraries. Partially collected titles are excluded.</p><table><thead><tr><th>Title</th><th>Library</th></tr></thead><tbody>
+<header class="page-head"><div><h1>Missing</h1><p>Monitored titles with no matching files in scanned libraries. Partially collected titles are excluded.</p></div></header>
+<section class="card">
 {% if rows.is_empty() %}
-<tr><td colspan="2">No missing titles.</td></tr>
+<div class="empty-state"><h2>All caught up</h2><p>No missing titles.</p></div>
 {% else %}
+<table><thead><tr><th>Title</th><th>Library</th></tr></thead><tbody>
 {% for row in rows %}
-<tr><td><a href="{{ row.href }}">{{ row.title }}</a></td><td>{{ row.library_slug }}</td></tr>
+<tr><td><a href="{{ row.href }}"><strong>{{ row.title }}</strong></a></td><td><span class="badge muted">{{ row.library_name }}</span></td></tr>
 {% endfor %}
+</tbody></table>
 {% endif %}
-</tbody></table></section>
+</section>

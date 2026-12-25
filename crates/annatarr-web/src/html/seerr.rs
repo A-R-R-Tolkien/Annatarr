@@ -13,7 +13,24 @@ fn card(item: &Item, csrf: &str, page: u32, libraries: &[LoadedPlugin]) -> Strin
     let title = escape_html(&item.title);
     let user = escape_html(&item.requester);
     let kind = if item.tv { "TV" } else { "Movie" };
-    let resolution = if item.uhd { " · 4K" } else { "" };
+    let resolution = if item.uhd {
+        r#" <span class="badge warn">4K</span>"#
+    } else {
+        ""
+    };
+    let resolution_text = if item.uhd { " · 4K" } else { "" };
+    let seasons_badge = if item.seasons.is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#" <span class="badge muted">Seasons {}</span>"#,
+            item.seasons
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
     let seasons = if item.seasons.is_empty() {
         String::new()
     } else {
@@ -27,7 +44,7 @@ fn card(item: &Item, csrf: &str, page: u32, libraries: &[LoadedPlugin]) -> Strin
         )
     };
     let mut html = format!(
-        r#"<article class="card request"><div><small>#{id} · {kind}{resolution}{seasons}</small><h2>{title}</h2><p>Requested by {user}</p></div><div class="actions">"#
+        r#"<article class="card request"><div><p><span class="badge muted">{kind}</span>{resolution}{seasons_badge} <small>#{id}</small></p><h2>{title}</h2><p>Requested by {user}</p></div><div class="actions">"#
     );
     for (action, label, style, notice) in [
         (
@@ -59,7 +76,7 @@ fn card(item: &Item, csrf: &str, page: u32, libraries: &[LoadedPlugin]) -> Strin
                 .collect::<String>();
             if !choices.is_empty() {
                 destination = format!(
-                    r#"<input type="hidden" name="title" value="{title}"><label>After approval<select name="library"><option value="">Seerr only</option>{choices}</select><small>Select a library to review and add this title locally.</small></label>"#
+                    r#"<input type="hidden" name="title" value="{title}"><label class="field-row">After approval<select name="library"><option value="">Seerr only</option>{choices}</select><small>Select a library to review and add this title locally.</small></label>"#
                 );
             }
         }
@@ -67,11 +84,12 @@ fn card(item: &Item, csrf: &str, page: u32, libraries: &[LoadedPlugin]) -> Strin
             html,
             r#"<button class="{style}" commandfor="{action}-{id}" command="show-modal">{label}</button>
         <dialog id="{action}-{id}" aria-labelledby="heading-{action}-{id}">
-        <div class="card"><h2 id="heading-{action}-{id}">{label} {title}?</h2><p>#{id} · {user}{resolution}{seasons}</p><p>{notice}</p></div>
-        <form class="dialog-buttons" method="post" action="/requests/{id}/{action}?page={page}">
-        <input type="hidden" name="_csrf" value="{}">{destination}
-        <button type="button" class="secondary" commandfor="{action}-{id}" command="close">Cancel</button>
-        <button type="submit">{label} request</button></form></dialog>"#,
+        <div class="dialog-bar"><h2 id="heading-{action}-{id}">{label} {title}?</h2><button type="button" commandfor="{action}-{id}" command="close" aria-label="Close">×</button></div>
+        <form method="post" action="/requests/{id}/{action}?page={page}">
+        <input type="hidden" name="_csrf" value="{}">
+        <div class="dialog-body"><p>#{id} · {user}{resolution_text}{seasons}</p><p>{notice}</p>{destination}</div>
+        <div class="dialog-buttons"><button type="button" class="secondary" commandfor="{action}-{id}" command="close">Cancel</button>
+        <button type="submit">{label} request</button></div></form></dialog>"#,
             escape_html(csrf)
         );
     }
@@ -81,30 +99,36 @@ fn card(item: &Item, csrf: &str, page: u32, libraries: &[LoadedPlugin]) -> Strin
 
 async fn render(state: &WebState, sess: &SessionEntry, reply: Reply, page: u32) -> Response {
     let mut body = String::from(
-        r#"<div class="section-head"><h1>Seerr requests</h1><a href="/requests">Refresh</a></div>"#,
+        r#"<header class="page-head"><div><h1>Seerr requests</h1><p>Review and approve pending media requests.</p></div><div class="page-actions"><a class="add-link" href="/requests">Refresh</a></div></header>"#,
     );
     let (status, message) = match reply {
         Reply::Pending { items, more } => {
             if items.is_empty() {
-                body.push_str("<p>No pending requests on this page.</p>");
+                body.push_str(
+                    r#"<section class="card"><div class="empty-state"><h2>No pending requests</h2><p>No pending requests on this page.</p></div></section>"#,
+                );
             }
             let libraries = catalog::schemas(state).await.unwrap_or_default();
             for item in items {
                 body.push_str(&card(&item, &sess.csrf_token, page, &libraries));
             }
-            if page > 0 {
-                let _ = write!(
-                    body,
-                    r#"<a href="/requests?page={}">Previous</a> "#,
-                    page - 1
-                );
-            }
-            if more && page < u32::MAX {
-                let _ = write!(
-                    body,
-                    r#"<a href="/requests?page={}">Next page</a>"#,
-                    page + 1
-                );
+            if page > 0 || (more && page < u32::MAX) {
+                body.push_str(r#"<nav class="pagination" aria-label="Pagination">"#);
+                if page > 0 {
+                    let _ = write!(
+                        body,
+                        r#"<a href="/requests?page={}">← Previous</a>"#,
+                        page - 1
+                    );
+                }
+                if more && page < u32::MAX {
+                    let _ = write!(
+                        body,
+                        r#"<a href="/requests?page={}">Next page →</a>"#,
+                        page + 1
+                    );
+                }
+                body.push_str("</nav>");
             }
             (StatusCode::OK, "")
         }

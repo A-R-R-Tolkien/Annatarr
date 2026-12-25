@@ -15,7 +15,7 @@
   {% endif %}
   <label>Poll interval in seconds<input name="interval" type="number" min="1" max="86400" required value="{{ interval }}"></label>
   {% if is_client %}
-  <details><summary>Advanced import settings</summary><small>Applies when imports are enabled in Settings and imports.download_root is set in config.toml.</small><label>Method<select name="import_method">{% for opt in method_options %}<option value="{{ opt.value }}"{% if opt.selected %} selected{% endif %}>{{ opt.label }}</option>{% endfor %}</select></label><label>After import<select name="import_cleanup">{% for opt in cleanup_options %}<option value="{{ opt.value }}"{% if opt.selected %} selected{% endif %}>{{ opt.label }}</option>{% endfor %}</select></label></details>
+  <details><summary>Advanced import settings</summary><p><small>Applies when imports are enabled in Settings and <code>imports.download_root</code> is set in <code>config.toml</code>.</small></p><div class="connection"><label>Method<select name="import_method">{% for opt in method_options %}<option value="{{ opt.value }}"{% if opt.selected %} selected{% endif %}>{{ opt.label }}</option>{% endfor %}</select></label><label>After import<select name="import_cleanup">{% for opt in cleanup_options %}<option value="{{ opt.value }}"{% if opt.selected %} selected{% endif %}>{{ opt.label }}</option>{% endfor %}</select></label></div></details>
   {% else if is_rss %}
   <input type="hidden" name="priority" value="10">
   {% else %}

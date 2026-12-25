@@ -14,10 +14,21 @@ struct ApiKeyRow {
     id: i64,
     name: String,
     key_prefix: String,
-    scope: String,
+    scope_label: &'static str,
     created_at: String,
+    created_label: String,
     last_used: String,
     revoked: bool,
+}
+
+fn format_date(ts: &str) -> String {
+    if ts.len() >= 16 && ts.as_bytes().get(10) == Some(&b'T') {
+        format!("{} {}", &ts[..10], &ts[11..16])
+    } else if ts.len() >= 10 {
+        ts[..10].to_owned()
+    } else {
+        ts.to_owned()
+    }
 }
 
 enum KeysState {
@@ -44,14 +55,27 @@ pub(super) async fn render_section(
         Ok(keys) if keys.is_empty() => KeysState::Empty,
         Ok(keys) => KeysState::Loaded(
             keys.into_iter()
-                .map(|key| ApiKeyRow {
-                    id: key.id,
-                    name: key.name,
-                    key_prefix: key.key_prefix,
-                    scope: key.scope.as_str().to_owned(),
-                    created_at: key.created_at,
-                    last_used: key.last_used_at.unwrap_or_else(|| "Never".to_owned()),
-                    revoked: key.revoked_at.is_some(),
+                .map(|key| {
+                    let scope_label = match key.scope {
+                        ApiKeyScope::Read => "Read-only",
+                        ApiKeyScope::Full => "Full access",
+                    };
+                    let created_label = format_date(&key.created_at);
+                    let last_used = key
+                        .last_used_at
+                        .as_deref()
+                        .map(format_date)
+                        .unwrap_or_else(|| "Never".to_owned());
+                    ApiKeyRow {
+                        id: key.id,
+                        name: key.name,
+                        key_prefix: key.key_prefix,
+                        scope_label,
+                        created_at: key.created_at,
+                        created_label,
+                        last_used,
+                        revoked: key.revoked_at.is_some(),
+                    }
                 })
                 .collect(),
         ),

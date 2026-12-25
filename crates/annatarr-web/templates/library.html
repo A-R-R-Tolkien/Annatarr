@@ -1,8 +1,10 @@
-<div class="card">
-<div class="section-head"><h1>{{ display_name }}</h1><a class="add-link" href="/library/{{ plugin_name }}/add">+ Add to {{ display_name }}</a></div>
+<header class="page-head">
+  <h1>{{ display_name }}</h1>
+  <div class="page-actions"><a class="add-link" href="/library/{{ plugin_name }}/add">+ Add to {{ display_name }}</a></div>
+</header>
 <form method="get" action="/library/{{ plugin_name }}">
   <input type="text" name="q" value="{{ search_q }}" placeholder="Search title or searchable fields">
-  <button type="submit" name="view" value="{{ layout }}">Filter</button>
+  <button type="submit" name="view" value="{{ layout }}" class="secondary">Filter</button>
   <div class="view-options" role="group" aria-label="View">
     <span>View</span>
     <button name="view" value="poster_grid" aria-pressed="{{ is_posters }}">Posters</button>
@@ -11,16 +13,17 @@
   </div>
 </form>
 {% match collection %}
-{% when LibraryCollection::Empty %}<p>No titles found. Use Add to import a file or track a new title.</p>
+{% when LibraryCollection::Empty %}<div class="empty-state"><p>No titles found. Use Add to import a file or track a new title.</p></div>
 {% when LibraryCollection::Grid(html) %}{{ html|safe }}
 {% when LibraryCollection::Table { headers, rows } %}
+<div class="card">
 <table><thead><tr><th>Title</th><th>Monitored</th>{% for h in headers %}<th>{{ h }}</th>{% endfor %}<th>Metadata status</th><th>Actions</th></tr></thead><tbody>
 {% for row in rows %}
-<tr><td>{{ row.title }}</td><td>{% if row.monitored %}yes{% else %}no{% endif %}</td>{% for cell in row.cells %}<td>{{ cell }}</td>{% endfor %}<td>{{ row.enrich_status }}</td><td>
+<tr><td>{{ row.title }}</td><td>{% if row.monitored %}<span class="badge ok">Monitored</span>{% else %}<span class="badge muted">Paused</span>{% endif %}</td>{% for cell in row.cells %}<td>{{ cell }}</td>{% endfor %}<td>{{ row.enrich_status }}</td><td>
   <a href="{{ row.href }}">Details</a>
-  {% if enrich_enabled %}<form class="inline" method="post" action="/library/{{ plugin_name }}/{{ row.id }}/enrich"><input type="hidden" name="_csrf" value="{{ csrf }}"><button type="submit">Refresh metadata</button></form>{% endif %}
+  {% if enrich_enabled %}<form class="inline" method="post" action="/library/{{ plugin_name }}/{{ row.id }}/enrich"><input type="hidden" name="_csrf" value="{{ csrf }}"><button class="secondary" type="submit">Refresh metadata</button></form>{% endif %}
 </td></tr>
 {% endfor %}
 </tbody></table>
-{% endmatch %}
 </div>
+{% endmatch %}

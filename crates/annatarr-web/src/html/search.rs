@@ -1,4 +1,6 @@
 //! Standalone search application. Stream each source into a script-free page.
+use std::time::Instant;
+
 use super::*;
 use annatarr_core::{api::service::search::Item, grab::GrabOutcome};
 use futures_util::{
@@ -66,7 +68,7 @@ async fn page(
     else {
         return security_headers_html(StatusCode::BAD_GATEWAY, "Search unavailable".into());
     };
-    let mut body = String::from("<h1>Search</h1>");
+    let mut body = String::from("<header class=\"page-head\"><h1>Search</h1></header>");
     if indexers.is_empty() {
         body.push_str(
             "<p>Configure a Torznab or Newznab indexer in the daemon to start searching.</p>",

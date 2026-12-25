@@ -19,8 +19,8 @@ build-plugins:
         echo "Missing annatar-plugins checkout at '$plugins_dir' (set ANNATARR_PLUGINS_DIR to override)." >&2
         exit 1
     fi
-    RUSTFLAGS="--remap-path-prefix=$HOME=/build/runner" cargo build --manifest-path "$plugins_dir/Cargo.toml" -p saga -p kino -p discovery -p babel -p qbittorrent -p sabnzbd --target wasm32-wasip2 --release
-    for plugin in saga kino discovery babel qbittorrent sabnzbd; do
+    RUSTFLAGS="--remap-path-prefix=$HOME=/build/runner" cargo build --manifest-path "$plugins_dir/Cargo.toml" -p saga -p kino -p discovery -p babel --target wasm32-wasip2 --release
+    for plugin in saga kino discovery babel; do
         wasm="${plugin//-/_}.wasm"
         mkdir -p "plugins/$plugin"
         cp "$plugins_dir/plugins/$plugin/plugin.toml" "plugins/$plugin/plugin.toml"

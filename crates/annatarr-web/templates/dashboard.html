@@ -5,10 +5,14 @@
   {% if let Some(tile) = featured %}
   <header class="feature">
     {{ backdrop|safe }}{{ tile.art|safe }}
-    <small>Recently added</small><h1>{{ tile.title }}</h1>
-    <div class="section-head">
-      <a class="add-link" href="{{ tile.href }}">View details</a>
-      {% call discover() %}
+    <div class="feature-body">
+      <small>Recently added{% if !tile.year.is_empty() %} · {{ tile.year }}{% endif %}</small>
+      <h1>{{ tile.title }}</h1>
+      {% if !tile.overview.is_empty() %}<p class="feature-overview">{{ tile.overview }}</p>{% endif %}
+      <div class="section-head">
+        <a class="add-link" href="{{ tile.href }}">View details</a>
+        {% call discover() %}
+      </div>
     </div>
   </header>
   {% else %}
@@ -18,7 +22,7 @@
     {% for metric in metrics %}
     <a class="metric" href="{{ metric.href }}">
       <strong>{{ metric.icon|safe }}{{ metric.label }}</strong>
-      <b>{{ metric.value }}</b><small>{{ metric.note }}</small>
+      <b>{{ metric.value }}</b>{% if !metric.note.is_empty() %}<small>{{ metric.note }}</small>{% endif %}
     </a>
     {% endfor %}
   </div>
@@ -27,7 +31,7 @@
     <div class="section-head"><h2>Recently added · {{ shelf.label }}</h2><a href="{{ shelf.href }}">View all {{ arrow|safe }}</a></div>
     <div class="shelf">
       {% for tile in shelf.tiles %}
-      <a href="{{ tile.href }}" class="poster">{{ tile.art|safe }}<strong>{{ tile.title }}</strong></a>
+      <a href="{{ tile.href }}" class="poster">{{ tile.art|safe }}<strong>{{ tile.title }}</strong>{% if !tile.year.is_empty() %}<small>{{ tile.year }}</small>{% endif %}</a>
       {% endfor %}
     </div>
   </section>

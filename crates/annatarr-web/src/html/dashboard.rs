@@ -62,7 +62,6 @@ struct NavGroup<'a> {
 #[template(path = "nav.html")]
 struct NavTemplate<'a> {
     top_links: Vec<NavLink<'a>>,
-    folder_icon: String,
     libraries: Vec<NavLink<'a>>,
     requests_link: Option<NavLink<'a>>,
     groups: Vec<NavGroup<'a>>,
@@ -207,7 +206,6 @@ pub(super) fn shell(
     .collect();
     let nav = NavTemplate {
         top_links,
-        folder_icon: icon("folder"),
         libraries,
         requests_link,
         groups,
@@ -259,6 +257,8 @@ struct Tile {
     title: String,
     href: String,
     art: String,
+    year: String,
+    overview: String,
 }
 
 struct Shelf {
@@ -291,10 +291,33 @@ pub(super) async fn page(State(state): State<WebState>, headers: HeaderMap) -> R
     let mut metrics = Vec::new();
     let rows = items.as_deref().unwrap_or_default();
     let paths = detail_paths(rows);
-    let tile = |item: &MediaItemRow| Tile {
-        title: item.title.clone(),
-        href: paths[&item.id].clone(),
-        art: artwork(item),
+    let tile = |item: &MediaItemRow| {
+        let props: serde_json::Value =
+            serde_json::from_str(&item.properties_json).unwrap_or_default();
+        let year = props["year"]
+            .as_i64()
+            .map(|y| y.to_string())
+            .or_else(|| props["year"].as_str().map(str::to_owned))
+            .or_else(|| {
+                props["release_date"]
+                    .as_str()
+                    .or_else(|| props["first_air_date"].as_str())
+                    .and_then(|d| d.get(..4))
+                    .map(str::to_owned)
+            })
+            .unwrap_or_default();
+        let overview = props["overview"]
+            .as_str()
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_owned();
+        Tile {
+            title: item.title.clone(),
+            href: paths[&item.id].clone(),
+            art: artwork(item),
+            year,
+            overview,
+        }
     };
     let mut shelves = Vec::new();
     for p in &catalog::project(&plugins, summary.as_ref()) {
@@ -309,7 +332,7 @@ pub(super) async fn page(State(state): State<WebState>, headers: HeaderMap) -> R
             icon: icon(&p.schema.ui.icon),
             label: label.clone(),
             value,
-            note: "Tracked titles",
+            note: "",
         });
         let tiles: Vec<_> = rows
             .iter()
@@ -466,7 +489,7 @@ fn topbar_search_targets_media_find() {
     let sess = SessionEntry {
         username: "admin".into(),
         csrf_token: "tok&1".into(),
-        expires_at: Instant::now(),
+        expires_at: Utc::now(),
         #[cfg(feature = "search")]
         searches: search::History::default(),
         pending: Vec::new(),

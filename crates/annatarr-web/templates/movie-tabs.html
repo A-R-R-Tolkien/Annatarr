@@ -6,14 +6,13 @@
         <a id="reviews" href="#reviews">Reviews</a>
     </nav>
     <section class="overview">{{ metadata|safe }}{{ trailer|safe }}{{ overview_credits|safe }}</section>
-    <section class="files">{% if !paths.is_empty() %}{{ paths|safe }}{% else if files_failed %}<p>File details
+    <section class="files"><div class="metadata-card file-summary-card"><div class="file-lead"><strong class="{% if file_facts.downloaded %}file-status-downloaded{% else %}file-status-missing{% endif %}">{% if file_facts.downloaded %}Downloaded{% else %}Missing{% endif %}</strong>{% if let Some(path) = file_facts.path %}<p class="file-lead-path">{{ path }}</p>{% endif %}</div><dl class="metadata"><dt>Quality Profile</dt><dd>{{ file_facts.quality_profile }}</dd>{% if let Some(size) = file_facts.size %}<dt>Size</dt><dd>{{ size }}</dd>{% endif %}{% if file_facts.babel_enabled %}<dt>Subtitles</dt><dd><a href="/settings#plugin-updates">Babel active</a></dd>{% endif %}</dl></div>{% if !paths.is_empty() %}{{ paths|safe }}{% else if files_failed %}<p>File details
             unavailable.</p>{% else %}<p>No files linked to this title.</p>{% endif %}</section>
     <section class="credits">{% if credits.is_empty() %}<p>Cast and crew unavailable. Refresh metadata with TMDB to
             check for updates.</p>
         {% else %}{{ credits|safe }}
         <script type="module" nonce="{{ nonce }}" src="/static/loader.js"></script>{% endif %}
     </section>
-    <section class="reviews">{% if reviews.is_empty() %}<p>No reviews available.</p>{% else %}{{ reviews|safe }}{% endif
-        %}</section>
+    <section class="reviews">{% if reviews.is_empty() %}<div class="empty-state"><p>No reviews available.</p><p><small>User reviews are populated when using TMDB as your metadata provider.</small></p></div>{% else %}{{ reviews|safe }}{% endif %}</section>
     {% if let Some(id) = tvmaze_id %}<small>Data from <a href="https://www.tvmaze.com/shows/{{ id }}">TVMaze</a> · <a href="https://creativecommons.org/licenses/by-sa/4.0/">CC BY-SA</a></small> {% endif %}
 </div>{{ hierarchy|safe }}
