@@ -2,6 +2,7 @@
 !Cargo.toml
 !Cargo.lock
 !config.example.toml
+!config/indexer-source.toml
 !config/plugin-source.toml
 !container/config.toml
 !scripts/build-ffmpeg.sh
