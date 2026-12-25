@@ -19,6 +19,7 @@ use wasmtime::{Config as WasmConfig, Engine, Store, StoreLimits, StoreLimitsBuil
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
 use super::discovery::{self, wire};
+use super::lifecycle::{Change, Event, Generation};
 use super::sidecar;
 use crate::config::PluginConfig;
 use crate::plugin::{
@@ -114,6 +115,25 @@ struct RegisteredPlugin {
     last_error: Option<String>,
 }
 
+/// Resolve against the same registry snapshot as the provider declaration.
+/// Preserve declaration order even if several plugins own the same media type.
+fn effective_media_types(
+    cap: &sidecar::SidecarCapability,
+    plugins: &BTreeMap<String, RegisteredPlugin>,
+) -> Vec<String> {
+    cap.media_types
+        .iter()
+        .filter(|ty| {
+            plugins.values().any(|entry| {
+                entry.is_media_plugin()
+                    && !entry.disabled_due_to_errors
+                    && entry.loaded.schema.media_type == **ty
+            })
+        })
+        .cloned()
+        .collect()
+}
+
 impl RegisteredPlugin {
     fn is_media_plugin(&self) -> bool {
         !self.discovery_role && self.sidecar.is_none()
@@ -126,6 +146,7 @@ pub struct WasmtimeRuntime {
     slots: Arc<tokio::sync::Semaphore>,
     concurrency: usize,
     limits: SandboxLimits,
+    events: tokio::sync::broadcast::Sender<Event>,
     plugins: RwLock<BTreeMap<String, RegisteredPlugin>>,
     order: RwLock<Vec<String>>,
     epoch_running: Arc<AtomicBool>,
@@ -187,6 +208,7 @@ impl WasmtimeRuntime {
             slots: Arc::new(tokio::sync::Semaphore::new(concurrency)),
             concurrency,
             limits,
+            events: tokio::sync::broadcast::channel(128).0,
             plugins: RwLock::new(BTreeMap::new()),
             order: RwLock::new(Vec::new()),
             epoch_running,
@@ -228,18 +250,30 @@ impl WasmtimeRuntime {
         Ok(linker)
     }
 
-    fn record_success(&self, plugin_name: &str) {
+    fn notify(&self, plugin: &LoadedPlugin, change: Change) {
+        let _ = self.events.send(Event {
+            plugin: plugin.name.clone(),
+            generation: plugin.generation.id,
+            change,
+        });
+    }
+
+    fn record_success(&self, plugin_name: &str, generation: u64) {
         if let Ok(mut map) = self.plugins.write()
             && let Some(entry) = map.get_mut(plugin_name)
+            && entry.loaded.generation.id == generation
+            && !entry.disabled_due_to_errors
         {
             entry.consecutive_failures = 0;
             entry.last_error = None;
         }
     }
 
-    fn record_failure(&self, plugin_name: &str, err_msg: &str) {
+    fn record_failure(&self, plugin_name: &str, generation: u64, err_msg: &str) {
         if let Ok(mut map) = self.plugins.write()
             && let Some(entry) = map.get_mut(plugin_name)
+            && entry.loaded.generation.id == generation
+            && !entry.disabled_due_to_errors
         {
             entry.consecutive_failures += 1;
             entry.last_error = Some(err_msg.to_owned());
@@ -247,6 +281,8 @@ impl WasmtimeRuntime {
                 && !entry.disabled_due_to_errors
             {
                 entry.disabled_due_to_errors = true;
+                entry.loaded.generation.retire();
+                self.notify(&entry.loaded, Change::Faulted);
                 tracing::error!(
                     plugin = %plugin_name,
                     failures = entry.consecutive_failures,
@@ -324,8 +360,12 @@ impl WasmtimeRuntime {
     {
         // Wait outside the guest deadline. The worker owns the permit so timeout
         // or cancellation cannot free capacity while Wasm is still running.
-        let permit = self.slots.clone().acquire_owned().await?;
         let (pre, loaded) = self.snapshot_for_call(plugin_name)?;
+        let generation = &loaded.generation;
+        let permit = generation
+            .run(async { Ok(self.slots.clone().acquire_owned().await?) })
+            .await?;
+        let worker_generation = generation.clone();
         let values = loaded.schema.values.clone();
         let mut store = self.build_store(plugin_name)?;
         let timeout = self.limits.call_timeout;
@@ -334,6 +374,7 @@ impl WasmtimeRuntime {
 
         let join_handle = tokio::task::spawn_blocking(move || -> Result<T> {
             let _permit = permit;
+            worker_generation.check()?;
             let raw = pre
                 .instantiate(&mut store)
                 .map_err(|e| wt("instantiate component", e))?;
@@ -348,7 +389,13 @@ impl WasmtimeRuntime {
             f(&mut store, &raw)
         });
 
-        let result = match tokio::time::timeout(timeout, join_handle).await {
+        let outcome = tokio::select! {
+            biased;
+            _ = generation.cancelled() => bail!("plugin '{plugin_name}' retired during {op_name}"),
+            outcome = tokio::time::timeout(timeout, join_handle) => outcome,
+        };
+        generation.check()?;
+        let result = match outcome {
             Ok(Ok(inner)) => inner,
             Ok(Err(join_err)) => Err(anyhow::anyhow!(
                 "plugin '{plugin_name}' {op_name} panicked: {join_err}"
@@ -373,7 +420,8 @@ impl WasmtimeRuntime {
                     elapsed_ms,
                     "WASM plugin call succeeded"
                 );
-                self.record_success(plugin_name);
+                self.record_success(plugin_name, generation.id);
+                generation.check()?;
             }
             Err(err) => {
                 tracing::warn!(
@@ -383,7 +431,7 @@ impl WasmtimeRuntime {
                     error = %err,
                     "WASM plugin call failed"
                 );
-                self.record_failure(plugin_name, &err.to_string());
+                self.record_failure(plugin_name, generation.id, &err.to_string());
             }
         }
 
@@ -393,6 +441,10 @@ impl WasmtimeRuntime {
 
 #[async_trait]
 impl PluginRuntime for WasmtimeRuntime {
+    fn lifecycle_events(&self) -> tokio::sync::broadcast::Receiver<Event> {
+        self.events.subscribe()
+    }
+
     fn concurrency(&self) -> usize {
         self.concurrency
     }
@@ -483,6 +535,8 @@ impl PluginRuntime for WasmtimeRuntime {
             .filter(|p| !p.disabled_due_to_errors)
             .filter_map(|p| {
                 p.sidecar.as_ref().map(|cap| sidecar::Provider {
+                    generation: p.loaded.generation.clone(),
+                    effective_media_types: effective_media_types(cap, &map),
                     plugin: p.loaded.name.clone(),
                     capability: cap.clone(),
                 })
@@ -733,6 +787,7 @@ impl PluginRuntime for WasmtimeRuntime {
         schema.values = schema.preferences(&cfg.settings)?;
 
         let loaded = LoadedPlugin {
+            generation: Generation::new(),
             name: cfg.name.clone(),
             version: manifest.plugin.version,
             author: manifest.plugin.author,
@@ -749,7 +804,11 @@ impl PluginRuntime for WasmtimeRuntime {
                 .plugins
                 .write()
                 .map_err(|_| anyhow::anyhow!("plugin registry lock poisoned"))?;
-            map.insert(
+            let mut order = self
+                .order
+                .write()
+                .map_err(|_| anyhow::anyhow!("plugin order lock poisoned"))?;
+            let previous = map.insert(
                 cfg.name.clone(),
                 RegisteredPlugin {
                     discovery_role,
@@ -765,15 +824,18 @@ impl PluginRuntime for WasmtimeRuntime {
                     last_error: None,
                 },
             );
-        }
-        {
-            let mut order = self
-                .order
-                .write()
-                .map_err(|_| anyhow::anyhow!("plugin order lock poisoned"))?;
             if !order.contains(&cfg.name) {
                 order.push(cfg.name.clone());
             }
+            let change = if let Some(old) = previous {
+                old.loaded.generation.retire();
+                Change::Reloaded {
+                    previous: old.loaded.generation.id,
+                }
+            } else {
+                Change::Loaded
+            };
+            self.notify(&loaded, change);
         }
 
         tracing::info!(
@@ -954,6 +1016,11 @@ impl PluginRuntime for WasmtimeRuntime {
             .iter()
             .filter_map(|name| map.get(name))
             .map(|entry| PluginStatus {
+                effective_media_types: entry
+                    .sidecar
+                    .as_ref()
+                    .filter(|_| !entry.disabled_due_to_errors)
+                    .map(|cap| effective_media_types(cap, &map)),
                 plugin_type: if entry.sidecar.is_some() {
                     super::PluginType::Sidecar
                 } else if entry.is_media_plugin() {
@@ -1005,15 +1072,19 @@ impl PluginRuntime for WasmtimeRuntime {
     }
 
     fn unload_plugin(&self, name: &str) -> bool {
-        let removed = self
-            .plugins
-            .write()
-            .map(|mut map| map.remove(name).is_some())
-            .unwrap_or(false);
-        if let Ok(mut order) = self.order.write() {
-            order.retain(|n| n != name);
-        }
-        removed
+        let Ok(mut map) = self.plugins.write() else {
+            return false;
+        };
+        let Ok(mut order) = self.order.write() else {
+            return false;
+        };
+        let Some(old) = map.remove(name) else {
+            return false;
+        };
+        old.loaded.generation.retire();
+        order.retain(|n| n != name);
+        self.notify(&old.loaded, Change::Unloaded);
+        true
     }
 }
 
@@ -1197,17 +1268,102 @@ fn from_wit_step(raw: wit_enrich::Step) -> EnrichStep {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn cancelled_call_holds_slot_until_worker_exits() -> Result<()> {
-        let runtime = WasmtimeRuntime::with_concurrency(Default::default(), 1)?;
-        let cfg = PluginConfig {
+    fn sandbox_config() -> PluginConfig {
+        PluginConfig {
             name: "sandbox-test-plugin".into(),
             path: std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../plugins/sandbox-test-plugin/sandbox_test_plugin.wasm"),
             enabled: true,
             settings: Default::default(),
             grants: Default::default(),
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn lifecycle_retires_only_committed_generations() -> Result<()> {
+        let runtime = WasmtimeRuntime::new()?;
+        let mut events = runtime.lifecycle_events();
+        let cfg = sandbox_config();
+        let first = runtime.load_plugin(&cfg, &BTreeMap::new()).await?;
+        assert_eq!(events.try_recv()?.change, Change::Loaded);
+        let mut invalid = cfg.clone();
+        invalid.path = "missing-plugin.wasm".into();
+        assert!(
+            runtime
+                .load_plugin(&invalid, &BTreeMap::new())
+                .await
+                .is_err()
+        );
+        assert!(first.generation.active());
+        assert!(events.try_recv().is_err());
+
+        let next = runtime.load_plugin(&cfg, &BTreeMap::new()).await?;
+        assert_eq!(
+            events.try_recv()?.change,
+            Change::Reloaded {
+                previous: first.generation.id
+            }
+        );
+        assert!(!first.generation.active());
+        assert_ne!(first.generation.id, next.generation.id);
+        runtime.record_failure(&cfg.name, first.generation.id, "late failure");
+        assert_eq!(runtime.plugin_statuses()[0].consecutive_failures, 0);
+        for _ in 0..runtime.limits.max_consecutive_failures {
+            runtime.record_failure(&cfg.name, next.generation.id, "test");
+            runtime.record_success(&cfg.name, first.generation.id);
+        }
+        assert_eq!(events.try_recv()?.change, Change::Faulted);
+        assert!(!next.generation.active());
+        assert!(runtime.unload_plugin(&cfg.name));
+        assert_eq!(events.try_recv()?.change, Change::Unloaded);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unload_cancels_running_and_queued_calls() -> Result<()> {
+        let runtime = WasmtimeRuntime::with_concurrency(Default::default(), 1)?;
+        let cfg = sandbox_config();
+        runtime.load_plugin(&cfg, &BTreeMap::new()).await?;
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (finish, wait) = std::sync::mpsc::channel();
+        let running = runtime.run_component(
+            &cfg.name,
+            "test",
+            move |_, _| {
+                let _ = started.send(());
+                wait.recv_timeout(Duration::from_secs(10))?;
+                Ok(())
+            },
+            |_, _| Ok(()),
+        );
+        tokio::pin!(running);
+        tokio::select! {
+            result = &mut running => panic!("early result: {result:?}"),
+            result = ready => result?,
+        }
+        let queued = runtime.parse_release(&cfg.name, "Queued.Release");
+        tokio::pin!(queued);
+        assert!(futures_util::poll!(&mut queued).is_pending());
+        assert!(runtime.unload_plugin(&cfg.name));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), queued)
+                .await?
+                .is_err()
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), running)
+                .await?
+                .is_err()
+        );
+        assert_eq!(runtime.slots.available_permits(), 0);
+        finish.send(())?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelled_call_holds_slot_until_worker_exits() -> Result<()> {
+        let runtime = WasmtimeRuntime::with_concurrency(Default::default(), 1)?;
+        let cfg = sandbox_config();
         runtime.load_plugin(&cfg, &BTreeMap::new()).await?;
         let (started, ready) = tokio::sync::oneshot::channel();
         let (finish, wait) = std::sync::mpsc::channel();

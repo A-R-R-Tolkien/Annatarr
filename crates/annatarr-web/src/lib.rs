@@ -1040,6 +1040,13 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let mut cfg = Config::default();
         cfg.app.data_dir = temp.path().into();
+        cfg.definitions.dir = temp.path().join("indexers");
+        std::fs::create_dir(&cfg.definitions.dir)?;
+        std::fs::write(
+            cfg.definitions.dir.join("extra.indexers.json"),
+            r#"{"schema":1,"indexers":[{"id":"sample","kind":"torznab","name":"Sample",
+                "endpoint":"https://example.org/api","version":"1","poll_interval_secs":1357}]}"#,
+        )?;
         let ctx = AppContext::with_database(cfg, Database::open_in_memory().await?).await?;
         let app = router_for_context(&ctx);
         let unauth = app
@@ -1068,6 +1075,10 @@ mod tests {
                 .await?
                 .contains("https://api.nzbgeek.info/api")
         );
+        let sample = get("/indexers?add=sample").await?;
+        assert!(sample.contains("+ Sample"));
+        assert!(sample.contains("https://example.org/api"));
+        assert!(sample.contains(r#"value="1357""#));
         assert!(get("/indexers?add=torznab").await?.contains("Add torznab"));
         assert!(get("/download-clients").await?.contains("Add SABnzbd"));
         for (token, expected) in [
@@ -1130,6 +1141,46 @@ mod tests {
                 .body(axum::body::Body::from(format!("_csrf={key}&save=q%3Dtest")))?;
             assert_eq!(app.clone().oneshot(req).await?.status(), expected);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sidecar_activity_follows_loaded_media_in_settings() -> Result<()> {
+        let ctx =
+            AppContext::with_database(Config::default(), Database::open_in_memory().await?).await?;
+        let app = router_for_context(&ctx);
+        let (cookie, _) = login_and_get_cookie_and_csrf(&app, "/settings").await;
+        let panel = async || -> Result<String> {
+            let request = Request::builder()
+                .uri("/settings")
+                .header(COOKIE, &cookie)
+                .header("X-Plugin-Panel", "1")
+                .body(axum::body::Body::empty())?;
+            let response = app.clone().oneshot(request).await?;
+            Ok(String::from_utf8(
+                response.into_body().collect().await?.to_bytes().to_vec(),
+            )?)
+        };
+        for (name, expected) in [
+            ("babel", "Idle — no compatible media plugins"),
+            ("kino", "Active — movie"),
+            ("saga", "Active — movie, show"),
+        ] {
+            let plugin = PluginConfig {
+                name: name.into(),
+                path: PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join(format!("../../plugins/{name}/{name}.wasm")),
+                enabled: true,
+                settings: Default::default(),
+                grants: Default::default(),
+            };
+            ctx.runtime
+                .load_plugin(&plugin, &Default::default())
+                .await?;
+            assert!(panel().await?.contains(expected));
+        }
+        assert!(ctx.runtime.unload_plugin("kino"));
+        assert!(panel().await?.contains("Active — show"));
         Ok(())
     }
 

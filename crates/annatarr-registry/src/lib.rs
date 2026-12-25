@@ -1,4 +1,5 @@
-//! Signed static plugin repository. The verification key is always local.
+//! Signed static plugin and indexer catalogs. The verification key is always local.
+pub mod indexers;
 use anyhow::{Context, Result, bail, ensure};
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -58,16 +59,49 @@ fn decode_key(value: &str) -> Result<[u8; 32]> {
     hex::decode_to_slice(value.trim(), &mut key).context("Expected a 32-byte hex key")?;
     Ok(key)
 }
-fn verify(bytes: &[u8], key: &VerifyingKey) -> Result<Vec<Package>> {
+fn compress<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>> {
+    let mut raw = Vec::new();
+    ciborium::into_writer(value, &mut raw)?;
+    ensure!(raw.len() <= MAX_CATALOG, "Oversized catalog");
+    Ok(zstd::bulk::compress(&raw, 1)?)
+}
+fn decompress<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+    let raw = zstd::bulk::decompress(bytes, MAX_CATALOG)?;
+    let mut input = raw.as_slice();
+    let value = ciborium::from_reader(&mut input)?;
+    ensure!(input.is_empty(), "Trailing catalog data");
+    Ok(value)
+}
+fn sign<T: Serialize + ?Sized>(
+    context: &[u8],
+    value: &T,
+    key: &ed25519_dalek::SigningKey,
+) -> Result<Vec<u8>> {
+    use ed25519_dalek::Signer;
+    let mut signed = context.to_vec();
+    signed.extend(compress(value)?);
+    signed.extend(key.sign(&signed).to_bytes());
+    ensure!(signed.len() <= MAX_CATALOG, "Oversized signed catalog");
+    Ok(signed)
+}
+fn verify_signed<T: serde::de::DeserializeOwned>(
+    context: &[u8],
+    bytes: &[u8],
+    key: &VerifyingKey,
+) -> Result<T> {
     ensure!(
-        bytes.len() > CONTEXT.len() + 64 && bytes.starts_with(CONTEXT),
+        bytes.len() <= MAX_CATALOG
+            && bytes.len() > context.len() + 64
+            && bytes.starts_with(context),
         "Invalid catalog format"
     );
     let (signed, sig) = bytes.split_at(bytes.len() - 64);
     key.verify_strict(signed, &Signature::from_slice(sig)?)
-        .context("Untrusted plugin catalog")?;
-    let raw = zstd::bulk::decompress(&signed[CONTEXT.len()..], MAX_CATALOG)?;
-    let packages: Vec<Package> = ciborium::from_reader(raw.as_slice())?;
+        .context("Untrusted catalog signature")?;
+    decompress(&signed[context.len()..])
+}
+fn verify(bytes: &[u8], key: &VerifyingKey) -> Result<Vec<Package>> {
+    let packages: Vec<Package> = verify_signed(CONTEXT, bytes, key)?;
     for p in &packages {
         let meta = validate(&p.name, &p.manifest)?;
         ensure!(
@@ -119,6 +153,40 @@ fn official_verifying_key() -> Option<VerifyingKey> {
     VerifyingKey::from_bytes(&bytes).ok()
 }
 
+fn repository_client() -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .user_agent("annatarr-registry")
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(30))
+        .build()?)
+}
+
+async fn read_response(request: reqwest::RequestBuilder, limit: usize) -> Result<Vec<u8>> {
+    let mut response = request.send().await?.error_for_status()?;
+    ensure!(
+        response.status().is_success(),
+        "Unexpected repository HTTP status {}",
+        response.status()
+    );
+    let mut data = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(
+            data.len() + chunk.len() <= limit,
+            "Oversized repository object"
+        );
+        data.extend_from_slice(&chunk);
+    }
+    Ok(data)
+}
+fn read_file(path: &Path, limit: usize) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+    fs::File::open(path)?
+        .take(limit as u64 + 1)
+        .read_to_end(&mut data)?;
+    ensure!(data.len() <= limit, "Oversized repository object");
+    Ok(data)
+}
 pub struct Registry {
     directory: Option<PathBuf>,
     repository: String,
@@ -155,12 +223,7 @@ impl Registry {
             "Pin ANNATARR_PLUGIN_PUBLIC_KEY or set public_key in the trusted source file before checking {base}"
         );
         let key = VerifyingKey::from_bytes(&decode_key(&value)?)?;
-        let client = reqwest::Client::builder()
-            .user_agent("annatarr-registry")
-            .https_only(true)
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(30))
-            .build()?;
+        let client = repository_client()?;
         Ok(Self {
             directory: source.directory,
             repository: repo,
@@ -189,23 +252,11 @@ impl Registry {
         }
     }
     async fn read(&self, path: &str, limit: usize) -> Result<Vec<u8>> {
-        let mut data = Vec::new();
         if let Some(dir) = &self.directory {
-            fs::File::open(dir.join(path))?
-                .take(limit as u64 + 1)
-                .read_to_end(&mut data)?;
-            ensure!(data.len() <= limit, "Oversized repository object");
+            read_file(&dir.join(path), limit)
         } else {
-            let mut response = self.request(path).send().await?.error_for_status()?;
-            while let Some(chunk) = response.chunk().await? {
-                ensure!(
-                    data.len() + chunk.len() <= limit,
-                    "Oversized repository object"
-                );
-                data.extend_from_slice(&chunk);
-            }
+            read_response(self.request(path), limit).await
         }
-        Ok(data)
     }
     /// Returns `true` if this registry verifies catalogs against the built-in official key.
     pub fn is_official(&self) -> bool {
@@ -222,7 +273,12 @@ impl Registry {
     }
 
     /// Same as [`install`], optionally allowing same-version/downgrade reinstalls in dev builds only.
-    pub async fn install_with_force(&self, name: &str, root: &Path, force: bool) -> Result<PathBuf> {
+    pub async fn install_with_force(
+        &self,
+        name: &str,
+        root: &Path,
+        force: bool,
+    ) -> Result<PathBuf> {
         if force && !cfg!(debug_assertions) {
             bail!("Force plugin install is only allowed in dev builds");
         }
@@ -362,7 +418,7 @@ pub fn write_signed_test_catalog(
     out_dir: &Path,
     packages: &[(&str, &str, &[u8])],
 ) -> Result<String> {
-    use ed25519_dalek::{Signer, SigningKey};
+    use ed25519_dalek::SigningKey;
 
     let seed: [u8; 32] = *blake3::hash(b"annatarr-test-signing-key").as_bytes();
     let key = SigningKey::from_bytes(&seed);
@@ -391,11 +447,7 @@ pub fn write_signed_test_catalog(
             chunks,
         });
     }
-    let mut cbor = Vec::new();
-    ciborium::into_writer(&entries, &mut cbor)?;
-    let mut signed = CONTEXT.to_vec();
-    signed.extend(zstd::bulk::compress(&cbor, 1)?);
-    signed.extend(key.sign(&signed).to_bytes());
+    let signed = sign(CONTEXT, &entries, &key)?;
     fs::write(out_dir.join("catalog.signed"), signed)?;
     Ok(hex::encode(key.verifying_key().as_bytes()))
 }
@@ -513,7 +565,9 @@ mod tests {
         assert!(err.to_string().contains("differs at the same version"));
 
         if cfg!(debug_assertions) {
-            let forced_path = registry.install_with_force("test", &installed, true).await?;
+            let forced_path = registry
+                .install_with_force("test", &installed, true)
+                .await?;
             assert_eq!(fs::read(&forced_path)?, wasm_b);
         } else {
             assert!(

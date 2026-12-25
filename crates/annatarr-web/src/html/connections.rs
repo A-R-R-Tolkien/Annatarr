@@ -57,6 +57,7 @@ struct ConnectionsPageTemplate<'a> {
     clients_page: bool,
     dry_run: bool,
     add_links: Vec<(&'a str, &'a str)>,
+    presets: &'a [annatarr_core::indexers::Preset],
     external: Vec<(String, String)>,
     preset_editor: Option<(String, String)>,
     managed: Vec<ManagedConnectionView<'a>>,
@@ -243,18 +244,35 @@ pub(super) async fn page(
             None
         }
     });
-    let preset_editor = if let Some(
-        p @ ("nzbgeek" | "newznab" | "torznab" | "rss" | "sabnzbd" | "qbittorrent"),
-    ) = preset
-        && (clients_page == is_client(p))
-        && !(p == "sabnzbd" && has_sab)
-        && !(p == "qbittorrent" && has_qbit)
-    {
-        let (name, url, kind, username) = match p {
-            "sabnzbd" => ("SABnzbd", "http://localhost:8080", "sabnzbd", ""),
-            "qbittorrent" => ("qBittorrent", "http://localhost:8080", "qbittorrent", "admin"),
-            "nzbgeek" => ("NZBGeek", "https://api.nzbgeek.info/api", "newznab", ""),
-            _ => ("", "", p, ""),
+    let preset_editor = preset.and_then(|p| {
+        let (name, url, kind, username, interval) = match p {
+            "sabnzbd" if clients_page && !has_sab => {
+                ("SABnzbd", "http://localhost:8080", "sabnzbd", "", 30)
+            }
+            "qbittorrent" if clients_page && !has_qbit => (
+                "qBittorrent",
+                "http://localhost:8080",
+                "qbittorrent",
+                "admin",
+                30,
+            ),
+            "rss" if !clients_page => ("", "", p, "", 900),
+            _ if !clients_page => {
+                let def = list.presets.iter().find(|def| def.id == p)?;
+                let name = if def.endpoint.is_some() {
+                    def.name.as_str()
+                } else {
+                    ""
+                };
+                (
+                    name,
+                    def.endpoint.as_deref().unwrap_or_default(),
+                    def.kind.as_str(),
+                    "",
+                    def.poll_interval_secs,
+                )
+            }
+            _ => return None,
         };
         let s = Spec {
             name: name.into(),
@@ -262,16 +280,14 @@ pub(super) async fn page(
             username: username.into(),
             kind: kind.into(),
             import_options: Default::default(),
-            interval: if clients_page { 30 } else { 900 },
+            interval,
             priority: 10,
             category: String::new(),
             enabled: true,
         };
         let heading = if name.is_empty() { kind } else { name };
         Some((heading.to_owned(), editor(&s, false, &sess.csrf_token)))
-    } else {
-        None
-    };
+    });
     let managed = list
         .managed
         .iter()
@@ -294,6 +310,7 @@ pub(super) async fn page(
         clients_page,
         dry_run,
         add_links,
+        presets: &list.presets,
         external,
         preset_editor,
         managed,

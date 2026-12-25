@@ -3,6 +3,7 @@
 
 pub mod discovery;
 pub mod file_hashes;
+pub mod lifecycle;
 pub mod mkv_subtitles;
 pub mod presentation;
 pub mod sidecar;
@@ -463,6 +464,8 @@ impl Default for EffectivePolicy {
 /// Runtime metadata for a loaded plugin.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LoadedPlugin {
+    #[serde(skip)]
+    pub(crate) generation: lifecycle::Generation,
     /// Plugin name.
     pub name: String,
     /// Plugin version from manifest.
@@ -502,6 +505,9 @@ pub enum PluginType {
 /// Live health status of a registered plugin.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PluginStatus {
+    /// Active media types accepted by a healthy sidecar. Empty means idle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_media_types: Option<Vec<String>>,
     /// Role of the loaded plugin.
     #[serde(default)]
     pub plugin_type: PluginType,
@@ -534,6 +540,9 @@ pub struct PluginStatus {
 /// third-party plugins can implement this trait later without changing callers.
 #[async_trait]
 pub trait PluginRuntime: Send + Sync {
+    /// Subscribe to successful registry changes and automatic fault isolation.
+    fn lifecycle_events(&self) -> tokio::sync::broadcast::Receiver<lifecycle::Event>;
+
     /// Maximum useful parallelism for independent operations in one batch.
     fn concurrency(&self) -> usize {
         1

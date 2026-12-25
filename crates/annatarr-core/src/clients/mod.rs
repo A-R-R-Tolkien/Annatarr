@@ -12,6 +12,8 @@
 //!   trait objects, guaranteeing that all grabs pass through policy checks and
 //!   the single `dry_run` gate.
 
+#[cfg(any(feature = "qbittorrent", feature = "sabnzbd"))]
+mod component;
 #[cfg(feature = "qbittorrent")]
 pub mod qbittorrent;
 #[cfg(feature = "sabnzbd")]

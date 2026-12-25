@@ -10,7 +10,6 @@ use annatarr_core::config::Config;
 use annatarr_core::daemon::{AppContext, run_daemon};
 use annatarr_core::db::Database;
 use annatarr_core::feeds::release_row_to_entry;
-use annatarr_core::indexers::reload_definitions;
 use annatarr_core::plugin::wasmtime_runtime::WasmtimeRuntime;
 use annatarr_core::plugin::{
     MediaItem, PluginRuntime, json_value_to_properties, parse_cli_properties,
@@ -187,8 +186,15 @@ enum IndexersCmd {
     List,
     /// Reload indexer definitions from definitions.dir.
     Reload,
-    /// Check and apply remote definition updates (post-v1).
-    Update,
+    /// Verify and install a signed indexer catalog.
+    Update {
+        /// Read a signed file instead of fetching definitions.source.
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Override the embedded config/indexer-source.toml repository config.
+        #[arg(long)]
+        source: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -433,17 +439,6 @@ async fn main() -> Result<()> {
             init_tracing("warn");
             cmd_plugins_test(&config, name, title).await
         }
-        Commands::Indexers {
-            cmd: IndexersCmd::Update,
-        } => {
-            println!(
-                "Remote indexer definition updates (`annatarr indexers update`) are scheduled for post-v1."
-            );
-            println!(
-                "Place Torznab/Newznab entries in the configuration or drop definition files into definitions.dir and run `annatarr indexers reload`."
-            );
-            Ok(())
-        }
         other => {
             let cfg = Config::from_file(&config)?;
             init_tracing(&cfg.app.log_level);
@@ -629,14 +624,12 @@ async fn dispatch_cli(
                     println!("{}", serde_json::to_string_pretty(&reports)?);
                 } else {
                     let ctx = AppContext::initialize(cfg).await?;
-                    let reports = annatarr_core::plugin::sidecar::fetch_for_media_item(
-                        &ctx.db,
-                        ctx.runtime.as_ref(),
-                        &ctx.fetcher,
-                        *id,
-                        plugin.as_deref(),
-                        lang,
-                    )
+                    use annatarr_core::intent::{FetchSubtitles, Target};
+                    let reports = ctx.api.intents().dispatch(FetchSubtitles {
+                        target: Target::Media(*id),
+                        plugin: plugin.as_deref(),
+                        languages: lang,
+                    })
                     .await?;
                     println!("{}", serde_json::to_string_pretty(&reports)?);
                 }
@@ -712,7 +705,7 @@ async fn dispatch_cli(
                     client.list_indexers().await?
                 } else {
                     let ctx = AppContext::initialize(cfg).await?;
-                    reload_definitions(&ctx.db, &ctx.config).await?
+                    ctx.api.list_definitions().await?
                 };
                 println!("{}", serde_json::to_string_pretty(&rows)?);
             }
@@ -721,11 +714,25 @@ async fn dispatch_cli(
                     client.reload_indexers().await?
                 } else {
                     let ctx = AppContext::initialize(cfg).await?;
-                    reload_definitions(&ctx.db, &ctx.config).await?
+                    ctx.api.list_definitions().await?
                 };
                 println!("{}", serde_json::to_string_pretty(&rows)?);
             }
-            IndexersCmd::Update => unreachable!(),
+            IndexersCmd::Update { file, source } => {
+                let revision = annatarr_core::indexers::update(
+                    &cfg.definitions,
+                    file.as_deref(),
+                    source.as_deref(),
+                )
+                .await?;
+                if use_daemon {
+                    client
+                        .reload_indexers()
+                        .await
+                        .context("catalog installed but daemon reload failed")?;
+                }
+                println!("Installed indexer catalog revision {revision}");
+            }
         },
         Commands::Plugins {
             cmd: PluginsCmd::List,

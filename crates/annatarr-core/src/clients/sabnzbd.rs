@@ -1,12 +1,14 @@
 //! SABnzbd API client implementing [`ClientReader`] and [`Downloader`].
 
+use super::component::{Operation, SAB};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
-use serde::Deserialize;
 
-use crate::clients::{ClientItem, ClientItemState, ClientReader, ClientRef, Downloader};
+use crate::clients::{ClientItem, ClientReader, ClientRef, Downloader};
 use crate::http::{GrabPayload, LocalClientHttp};
 use crate::secrets::SecretString;
+
+use std::path::PathBuf;
 
 /// SABnzbd JSON API client.
 #[derive(Clone)]
@@ -15,57 +17,7 @@ pub struct SabnzbdClient {
     api_key: SecretString,
     http: LocalClientHttp,
     category: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct SabQueueWrapper {
-    queue: SabQueueBody,
-}
-
-#[derive(Debug, Deserialize)]
-struct SabQueueBody {
-    #[serde(default)]
-    slots: Vec<SabQueueSlot>,
-}
-
-#[derive(Debug, Deserialize)]
-struct SabQueueSlot {
-    nzo_id: String,
-    filename: String,
-    #[serde(default)]
-    status: String,
-    #[serde(default)]
-    percentage: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct SabHistoryWrapper {
-    history: SabHistoryBody,
-}
-
-#[derive(Debug, Deserialize)]
-struct SabHistoryBody {
-    #[serde(default)]
-    slots: Vec<SabHistorySlot>,
-}
-
-#[derive(Debug, Deserialize)]
-struct SabHistorySlot {
-    storage: Option<std::path::PathBuf>,
-    nzo_id: String,
-    name: String,
-    #[serde(default)]
-    status: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct SabAddResponse {
-    #[serde(default)]
-    status: bool,
-    #[serde(default)]
-    nzo_ids: Vec<String>,
-    #[serde(default)]
-    error: Option<String>,
+    plugins_dir: Option<PathBuf>,
 }
 
 impl SabnzbdClient {
@@ -76,7 +28,14 @@ impl SabnzbdClient {
             api_key,
             http: LocalClientHttp::new()?,
             category: None,
+            plugins_dir: None,
         })
+    }
+
+    /// Configures the directory searched first for the downloader WASM component.
+    pub fn with_plugins_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.plugins_dir = Some(dir.into());
+        self
     }
 
     /// Route uploads to an existing SABnzbd category.
@@ -85,11 +44,32 @@ impl SabnzbdClient {
         self
     }
 
-    fn api_url(&self) -> String {
+    fn api_url(&self, path: &str) -> String {
         format!(
-            "{}/api",
+            "{}{path}",
             self.base_url.strip_suffix("/api").unwrap_or(&self.base_url)
         )
+    }
+
+    async fn read(&self, action: Operation) -> Result<Vec<ClientItem>> {
+        let plan = SAB.plan(self.plugins_dir.as_deref(), action).await?;
+        let mode = plan.mode.context("missing SABnzbd mode")?;
+        let (status, text) = self
+            .http
+            .get_text(
+                &self.api_url(&plan.path),
+                &[
+                    ("mode", &mode),
+                    ("output", "json"),
+                    ("apikey", self.api_key.expose()),
+                ],
+            )
+            .await
+            .with_context(|| format!("SABnzbd {mode} request failed"))?;
+        if !(200..300).contains(&status) {
+            bail!("SABnzbd {mode} returned HTTP {status}");
+        }
+        SAB.items(self.plugins_dir.as_deref(), action, text).await
     }
 }
 
@@ -100,86 +80,11 @@ impl ClientReader for SabnzbdClient {
     }
 
     async fn queue(&self) -> Result<Vec<ClientItem>> {
-        let (status, text) = self
-            .http
-            .get_text(
-                &self.api_url(),
-                &[
-                    ("mode", "queue"),
-                    ("output", "json"),
-                    ("apikey", self.api_key.expose()),
-                ],
-            )
-            .await
-            .context("SABnzbd queue request failed")?;
-        if !(200..300).contains(&status) {
-            bail!("SABnzbd queue returned HTTP {status}");
-        }
-        let parsed: SabQueueWrapper =
-            serde_json::from_str(&text).context("invalid SABnzbd queue JSON")?;
-        tracing::debug!(slots = parsed.queue.slots.len(), "fetched SABnzbd queue");
-        Ok(parsed
-            .queue
-            .slots
-            .into_iter()
-            .map(|s| {
-                let pct = s.percentage.parse::<f32>().unwrap_or(0.0) / 100.0;
-                let state = match s.status.to_ascii_lowercase().as_str() {
-                    "paused" => ClientItemState::Paused,
-                    "queued" => ClientItemState::Queued,
-                    _ => ClientItemState::Downloading,
-                };
-                ClientItem {
-                    content_path: None,
-                    client_type: "sabnzbd".to_owned(),
-                    client_ref: s.nzo_id,
-                    title: s.filename,
-                    state,
-                    progress: pct.clamp(0.0, 1.0),
-                }
-            })
-            .collect())
+        self.read(Operation::Queue).await
     }
 
     async fn history(&self) -> Result<Vec<ClientItem>> {
-        let (status, text) = self
-            .http
-            .get_text(
-                &self.api_url(),
-                &[
-                    ("mode", "history"),
-                    ("output", "json"),
-                    ("apikey", self.api_key.expose()),
-                ],
-            )
-            .await
-            .context("SABnzbd history request failed")?;
-        if !(200..300).contains(&status) {
-            bail!("SABnzbd history returned HTTP {status}");
-        }
-        let parsed: SabHistoryWrapper =
-            serde_json::from_str(&text).context("invalid SABnzbd history JSON")?;
-        tracing::debug!(slots = parsed.history.slots.len(), "fetched SABnzbd history");
-        Ok(parsed
-            .history
-            .slots
-            .into_iter()
-            .map(|s| {
-                let state = match s.status.to_ascii_lowercase().as_str() {
-                    "failed" | "aborted" => ClientItemState::Failed,
-                    "completed" => ClientItemState::Completed,
-                    _ => ClientItemState::Downloading,
-                };
-                ClientItem {
-                    content_path: s.storage,
-                    client_type: "sabnzbd".to_owned(),
-                    client_ref: s.nzo_id,
-                    title: s.name,
-                    state,
-                    progress: 1.0,
-                }
-            })
-            .collect())
+        self.read(Operation::History).await
     }
 }
 
@@ -198,21 +103,23 @@ impl Downloader for SabnzbdClient {
             bail!("SABnzbd only accepts NZB payloads");
         };
 
+        let plan = SAB.plan(self.plugins_dir.as_deref(), Operation::Nzb).await?;
+        let category_field = plan.category_field.context("missing category field")?;
         let (status, text) = self
             .http
             .post_multipart_file(
-                &self.api_url(),
+                &self.api_url(&plan.path),
                 &[
-                    ("mode", "addfile"),
+                    ("mode", &plan.mode.context("missing SABnzbd mode")?),
                     ("output", "json"),
                     ("apikey", self.api_key.expose()),
                 ],
-                "nzbfile",
+                &plan.payload_field.context("missing payload field")?,
                 filename,
                 bytes,
                 self.category
                     .iter()
-                    .map(|cat| ("cat".to_owned(), cat.clone()))
+                    .map(|cat| (category_field.clone(), cat.clone()))
                     .collect(),
             )
             .await
@@ -222,22 +129,11 @@ impl Downloader for SabnzbdClient {
             bail!("SABnzbd addfile returned HTTP {status}");
         }
 
-        let parsed: SabAddResponse =
-            serde_json::from_str(&text).context("invalid SABnzbd addfile response JSON")?;
-        if !parsed.status {
-            bail!(
-                "SABnzbd rejected NZB: {}",
-                parsed.error.as_deref().unwrap_or("unknown error")
-            );
-        }
-
-        let reference = parsed
-            .nzo_ids
-            .into_iter()
-            .next()
-            .filter(|id| !id.trim().is_empty())
+        let reference = SAB
+            .receipt(self.plugins_dir.as_deref(), text)
+            .await?
+            .filter(|s| !s.trim().is_empty())
             .context("SABnzbd returned no job ID. Check its queue before retrying")?;
-
         tracing::debug!(
             nzo_id = %reference,
             category = ?self.category,

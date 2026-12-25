@@ -1,0 +1,22 @@
+package annatarr:downloader@0.1.0;
+
+world downloader {
+    enum operation { queue, history, magnet, torrent, nzb }
+    enum state { queued, downloading, paused, completed, failed }
+    record item {
+        id: string,
+        title: string,
+        status: state,
+        progress: f32,
+        content-path: option<string>,
+    }
+    record request {
+        path: string,
+        mode: option<string>,
+        payload-field: option<string>,
+        category-field: option<string>,
+    }
+    export plan: func(action: operation) -> option<request>;
+    export items: func(action: operation, body: string) -> result<list<item>, string>;
+    export receipt: func(body: string) -> result<option<string>, string>;
+}

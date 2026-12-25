@@ -6,7 +6,7 @@
 {% if !add_links.is_empty() %}<nav class="connection-actions">{% for link in add_links %}<a href="{{ link.0 }}">{{ link.1 }}</a>{% endfor %}</nav>{% endif %}
 {% else %}
 <p>Annatarr tests enabled indexers and RSS feeds when you save. Search is available without a media plugin.</p>
-<nav class="connection-actions"><a href="/indexers?add=nzbgeek">+ NZBGeek</a><a href="/indexers?add=newznab">+ Newznab</a><a href="/indexers?add=torznab">+ Torznab</a><a href="/indexers?add=rss">+ RSS / Atom feed</a></nav>
+<nav class="connection-actions">{% for def in presets %}<a href="/indexers?add={{ def.id }}">+ {{ def.name }}</a>{% endfor %}<a href="/indexers?add=rss">+ RSS / Atom feed</a></nav>
 {% endif %}
 {% for ext in external %}<p><strong>{{ ext.0 }}</strong> · {{ ext.1 }} · Managed in the configuration file</p>{% endfor %}
 {% if let Some(preset) = preset_editor %}<section class="card"><h2>Add {{ preset.0 }}</h2>{{ preset.1|safe }}</section>{% endif %}

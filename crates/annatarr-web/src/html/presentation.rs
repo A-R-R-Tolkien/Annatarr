@@ -47,7 +47,17 @@ enum SnapshotState<'a> {
     Error,
 }
 
+fn sidecar_activity(status: &annatarr_core::plugin::PluginStatus) -> Option<String> {
+    let types = status.effective_media_types.as_ref()?;
+    Some(if types.is_empty() {
+        "Idle — no compatible media plugins".into()
+    } else {
+        format!("Active — {}", types.join(", "))
+    })
+}
+
 struct PluginRow {
+    activity: Option<String>,
     name: String,
     official: bool,
     author: String,
@@ -134,6 +144,7 @@ async fn plugin_panel(
                 let can_reload = loaded.is_some();
                 let has_actions = info.can_install || info.can_update || can_reload || info.can_disable;
                 rows.push(PluginRow {
+                    activity: loaded.and_then(sidecar_activity),
                     name: info.name.clone(),
                     official: info.official,
                     author: if info.author.is_empty() {
@@ -173,6 +184,7 @@ async fn plugin_panel(
             "disabled"
         };
         rows.push(PluginRow {
+            activity: sidecar_activity(status),
             name: status.name.clone(),
             official: false,
             author: if status.author.is_empty() {

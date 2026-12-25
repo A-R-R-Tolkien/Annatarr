@@ -10,6 +10,7 @@
 !crates/**
 !plugins/**
 !wit/**
+!indexers/catalog.cbor.zst
 **/target/**
 **/*.wasm
 **/*.secret

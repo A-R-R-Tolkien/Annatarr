@@ -17,7 +17,7 @@ use crate::db::{
     CandidateRow, Database, DefinitionRow, FileEventRow, GrabRow, LibraryView, MediaItemRow,
     ReleaseRow,
 };
-use crate::enrich::run_enrichment;
+use crate::intent::{BrowseFeed, Dispatcher, FetchSubtitles, RefreshMetadata, Target};
 use crate::feeds::{poll_feed, release_row_to_entry};
 use crate::grab::Grabber;
 use crate::http::SafeHttpFetcher;
@@ -318,6 +318,15 @@ pub struct ApiService {
 }
 
 impl ApiService {
+    pub fn intents(&self) -> Dispatcher<'_> {
+        Dispatcher::new(
+            &self.db,
+            self.runtime.as_ref(),
+            &self.fetcher,
+            &self.config.subtitle_priority,
+        )
+    }
+
     /// Constructs a new [`ApiService`].
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -704,12 +713,11 @@ impl ApiService {
                 else {
                     return ApiResponse::err(400, "Invalid page");
                 };
-                match crate::plugin::discovery::fetch(
-                    self.runtime.as_ref(),
-                    &self.fetcher,
-                    &source,
+                match self.intents().dispatch(BrowseFeed {
+                    plugin: &source.plugin,
+                    feed: &source.feed.id,
                     page,
-                )
+                })
                 .await
                 {
                     Ok(page) => ApiResponse::json(200, &page),
@@ -894,7 +902,7 @@ impl ApiService {
                 let Ok(id) = trimmed.parse::<i64>() else {
                     return ApiResponse::err(400, "invalid media id");
                 };
-                match run_enrichment(&self.db, self.runtime.as_ref(), &self.fetcher, id).await {
+                match self.intents().dispatch(RefreshMetadata(id)).await {
                     Ok(item) => ApiResponse::json(200, &item),
                     Err(e) => ApiResponse::err(400, e.to_string()),
                 }
@@ -920,14 +928,11 @@ impl ApiService {
                         Err(err) => return ApiResponse::err(400, format!("invalid JSON: {err}")),
                     }
                 };
-                match crate::plugin::sidecar::fetch_for_media_item(
-                    &self.db,
-                    self.runtime.as_ref(),
-                    &self.fetcher,
-                    id,
-                    req.plugin.as_deref(),
-                    &req.languages,
-                )
+                match self.intents().dispatch(FetchSubtitles {
+                    target: Target::Media(id),
+                    plugin: req.plugin.as_deref(),
+                    languages: &req.languages,
+                })
                 .await
                 {
                     Ok(reports) => ApiResponse::json(200, &reports),
@@ -1143,7 +1148,7 @@ impl ApiService {
         );
 
         if req.enrich && catalog.metadata_enabled {
-            match run_enrichment(&self.db, self.runtime.as_ref(), &self.fetcher, row.id).await {
+            match self.intents().dispatch(RefreshMetadata(row.id)).await {
                 Ok(enriched) => return Ok(enriched),
                 Err(err) => {
                     tracing::warn!(item_id = row.id, error = %err, "enrichment after create failed");

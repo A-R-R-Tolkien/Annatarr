@@ -197,7 +197,12 @@ fn verify(a: &Path, b: &Path) -> Result<()> {
     Ok(())
 }
 
-fn publish(e: &mut Entry, method: Method, fallback: bool) -> Result<()> {
+fn publish(
+    e: &mut Entry,
+    method: Method,
+    fallback: bool,
+    generation: &crate::plugin::lifecycle::Generation,
+) -> Result<()> {
     e.published = None;
     let parent = e.dst.parent().context("missing destination folder")?;
     fs::create_dir_all(parent)?;
@@ -210,7 +215,10 @@ fn publish(e: &mut Entry, method: Method, fallback: bool) -> Result<()> {
         let copy = if method == Method::Copy {
             true
         } else {
-            match fs::hard_link(&e.src, &e.dst) {
+            match crate::plugin::lifecycle::Generation::publish(
+                std::slice::from_ref(generation),
+                || Ok(fs::hard_link(&e.src, &e.dst)),
+            )? {
                 Ok(()) => {
                     tracing::debug!(
                         src = %e.src.display(),
@@ -246,7 +254,13 @@ fn publish(e: &mut Entry, method: Method, fallback: bool) -> Result<()> {
             tmp.as_file_mut().sync_all()?;
             let copied = identity(tmp.path())?;
             verify(&e.src, tmp.path())?;
-            tmp.persist_noclobber(&e.dst)?;
+            crate::plugin::lifecycle::Generation::publish(
+                std::slice::from_ref(generation),
+                || {
+                    tmp.persist_noclobber(&e.dst)?;
+                    Ok(())
+                },
+            )?;
             e.published = Some(copied);
             tracing::debug!(
                 src = %e.src.display(),
@@ -344,7 +358,8 @@ pub(crate) async fn run(ctx: &AppContext, g: &GrabRow, item: &ClientItem) -> Res
     let source = job.clone();
     let files = tokio::task::spawn_blocking(move || discover(&root, &source)).await??;
     tracing::debug!(discovered_files = files.len(), "discovered files in download job");
-    let schema = ctx.runtime.describe(&media.plugin_name).await?;
+    let (owner, _) = ctx.runtime.get_loaded(&media.plugin_name).context("inactive import owner")?;
+    let schema = owner.schema;
     let show = media.media_type == "show";
     let props: Value = serde_json::from_str(&media.properties_json)?;
     let (first,last):(Option<String>,Option<String>)=sqlx::query_as(
@@ -415,6 +430,7 @@ pub(crate) async fn run(ctx: &AppContext, g: &GrabRow, item: &ClientItem) -> Res
     }
     let fallback = cfg.fallback_to_copy;
     tracing::debug!(planned_files = plan.len(), video_files = count, "publishing planned import files");
+    let generation = owner.generation.clone();
     let plan = tokio::task::spawn_blocking(move || -> Result<_> {
         for e in &plan {
             for ancestor in e
@@ -436,7 +452,8 @@ pub(crate) async fn run(ctx: &AppContext, g: &GrabRow, item: &ClientItem) -> Res
             }
         }
         for e in &mut plan {
-            publish(e, method, fallback)?;
+            generation.check()?;
+            publish(e, method, fallback, &generation)?;
         }
         Ok(plan)
     })
@@ -444,6 +461,7 @@ pub(crate) async fn run(ctx: &AppContext, g: &GrabRow, item: &ClientItem) -> Res
     let video_count = plan.iter().filter(|e| video(&e.src)).count();
     let mut imported_file_ids = Vec::with_capacity(video_count);
     for e in plan.iter().filter(|e| video(&e.src)) {
+        owner.generation.check()?;
         let path = e.dst.to_str().context("invalid filename")?;
         db.upsert_library_file(
             &library.path,
@@ -460,6 +478,7 @@ pub(crate) async fn run(ctx: &AppContext, g: &GrabRow, item: &ClientItem) -> Res
         db.link_entity_file(media.id, id, &e.entities).await?;
         imported_file_ids.push(id);
     }
+    owner.generation.check()?;
     let reconciled = db.reconcile_grab(g, "completed").await?;
     tracing::info!(
         grab_id = g.id,
@@ -471,25 +490,27 @@ pub(crate) async fn run(ctx: &AppContext, g: &GrabRow, item: &ClientItem) -> Res
         cleanup,
         "imported completed download"
     );
-    if !ctx.runtime.sidecar_providers().is_empty() {
-        for file_id in imported_file_ids {
-            if let Err(error) = crate::plugin::sidecar::fetch_for_library_file(
-                db,
-                ctx.runtime.as_ref(),
-                &ctx.fetcher,
-                file_id,
-                None,
-                &[],
-            )
+    use crate::intent::{FetchSubtitles, Target};
+    for file_id in imported_file_ids {
+        if !owner.generation.active() {
+            break;
+        }
+        if let Err(error) = ctx
+            .api
+            .intents()
+            .dispatch(FetchSubtitles {
+                target: Target::Imported(file_id),
+                plugin: None,
+                languages: &[],
+            })
             .await
-            {
-                tracing::warn!(
-                    grab = g.id,
-                    file_id,
-                    ?error,
-                    "Imported successfully but sidecar fetch failed"
-                );
-            }
+        {
+            tracing::warn!(
+                grab = g.id,
+                file_id,
+                ?error,
+                "Imported successfully but sidecar fetch failed"
+            );
         }
     }
     if reconciled
@@ -574,8 +595,18 @@ mod tests {
             entities: vec![],
             quality: None,
         };
-        publish(&mut entry, Method::Copy, false)?;
-        publish(&mut entry, Method::Copy, false)?;
+        publish(
+            &mut entry,
+            Method::Copy,
+            false,
+            &crate::plugin::lifecycle::Generation::new(),
+        )?;
+        publish(
+            &mut entry,
+            Method::Copy,
+            false,
+            &crate::plugin::lifecycle::Generation::new(),
+        )?;
         assert_ne!(identity(&entry.dst)?.1, entry.identity.1);
         clean(std::slice::from_ref(&entry), &job)?;
         assert!(other.exists());

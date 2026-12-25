@@ -203,8 +203,9 @@ pub(crate) async fn execute(
     let mut state = None;
     let mut responses = Vec::new();
     for _ in 0..policy.max_rounds {
-        match runtime
-            .enrich_step(&plugin, &item, state.as_deref(), &responses)
+        match loaded
+            .generation
+            .run(runtime.enrich_step(&plugin, &item, state.as_deref(), &responses))
             .await?
         {
             EnrichStep::Need(need) => {
@@ -212,7 +213,10 @@ pub(crate) async fn execute(
                     need.requests.len() <= policy.max_requests_per_step,
                     "Too many provider requests"
                 );
-                responses = fetcher.execute_all(&policy, need.requests).await;
+                responses = loaded
+                    .generation
+                    .run(async { Ok(fetcher.execute_all(&policy, need.requests).await) })
+                    .await?;
                 state = Some(need.state);
             }
             EnrichStep::Done(fields) => {

@@ -160,6 +160,72 @@ records, candidates, grab history and saved preferences. It leaves media files,
 configuration, shared releases and logs intact. It does not cancel downloads.
 Configured folders will be registered again if you re-enable the plugin.
 
+### Sidecar activity
+
+The plugin panel shows which media types a sidecar such as Babel can currently
+handle. Disabling Kino stops new subtitle requests for Kino’s files, even if
+another movie plugin is active. Saga’s shows remain eligible. With no compatible
+media plugin loaded, Babel stays **Idle** and keeps its settings. Re-enabling
+the owner makes retained files eligible for future requests.
+
+`GET /api/v1/sidecars/providers` returns each provider’s declared
+`capability.media_types` and the subset currently available in
+`effective_media_types`. Healthy sidecars also include this subset in
+`GET /api/v1/plugins`. An empty list means idle. Activity reflects loaded
+plugins, regardless of whether their libraries contain files.
+
+### Intent dispatch and subtitle priority
+
+The daemon and standalone CLI use typed requests in `annatarr_core::intent`.
+The host resolves each request against the current runtime and uses the
+selected plugin’s grants. Plugins cannot dispatch requests to one another.
+
+| Intent | How the host selects a provider |
+| --- | --- |
+| `sidecar.fetch` | Match the file owner, media type and subtitle capability, then apply provider priority. |
+| `metadata.enrich` | Use the active owner of the media record and its schema. An owner without enrichment grants leaves the record unchanged. |
+| `discovery.browse` | Use the requested feed and provider while its media type is active. |
+
+To prefer Babel, add this line **before the first section** in `config.toml`
+and restart the daemon.
+
+```toml
+subtitle_priority = ["babel"]
+```
+
+List plugin names in the order you want them tried. Unavailable providers
+are skipped. Other compatible providers follow in registration order.
+This setting does not change the order of services inside Babel.
+
+For example, `annatarr media subtitles --id 42 --lang en --lang fr` checks
+existing and embedded subtitles first. If the first provider supplies English,
+the next provider receives only the request for French. A missing result or
+provider error allows fallback. Without explicit languages the first successful
+external provider ends the search using its own defaults. A local file error
+stops the operation.
+
+Use `--plugin babel` to run only Babel or `--plugin embedded` for extraction
+alone. The API accepts the same choices through `plugin` and `languages` on
+`POST /api/v1/media/42/sidecars`. Reports list attempts in order, so a
+`missing` or `failed` entry can precede a `downloaded` result. An empty list
+means no attempt was needed or eligible. Debug logs include intent names and
+elapsed time.
+
+### Reloading plugins during active work
+
+Each successful load creates a new generation of the plugin. If validation
+fails, the existing generation stays active. Unloading, replacing or
+automatically disabling a plugin retires its generation. Queued Wasm calls
+stop waiting, and late results cannot affect the replacement’s health.
+A blocking worker keeps its concurrency slot until it exits.
+
+Sidecar requests depend on both the media owner and the provider. For example,
+disabling Kino during a Babel request cancels the movie lookup without
+interrupting Babel’s work for Saga. Annatarr checks both generations before
+publishing a subtitle file. Re-enabling Kino does not revive cancelled requests.
+Cancellation cannot undo files already published, database commits already
+submitted or requests already accepted by a remote service.
+
 ## Try the web UI
 
 Run `just demo` from the repository root with Python 3, Rust, and the WASI target
@@ -430,6 +496,39 @@ to `annatarr` and `annatarr-web`, rename the web environment variables to
 `ANNATARR_WEB_USER` and `ANNATARR_WEB_PASSWORD`, and align `api.unix_socket` with the
 web client's `--socket` option. Both default to `./data/annatarr.sock`.
 
+## Downloader components
+
+The qBittorrent and SABnzbd downloader WASM components live in the
+`annatar-plugins` repository (`plugins/qbittorrent` and
+`plugins/sabnzbd`). Existing download client settings work
+unchanged. Run `just build-plugins` (with `rustup target add wasm32-wasip2`)
+to build and stage them into `plugins/`. At runtime the daemon searches
+`app.plugins_dir`, `data/plugins/`, and `plugins/` for
+`<client>/<client>.wasm`.
+
+The [downloader interface](wit/downloader/world.wit) is separate from media
+plugins. Each component describes requests, normalizes queue and history items,
+and interprets submission responses. The host checks the operation and endpoint,
+handles credentials, cookies, HTTP and payloads, and retains the grab policy
+and dry-run gate. A component receives response bodies but has no direct
+network or filesystem access.
+
+To test a trusted replacement, build the components in `annatar-plugins` and
+point the daemon to the desired file before starting it.
+
+```sh
+cargo build --manifest-path ../annatar-plugins/Cargo.toml --locked --release \
+  --target wasm32-wasip2 -p qbittorrent -p sabnzbd
+export ANNATARR_QBITTORRENT_WASM="$PWD/../annatar-plugins/target/wasm32-wasip2/release/qbittorrent.wasm"
+export ANNATARR_SABNZBD_WASM="$PWD/../annatar-plugins/target/wasm32-wasip2/release/sabnzbd.wasm"
+```
+
+Each override applies to one client type. The daemon caches the loaded
+component for a given path. Restart after changing a file or unset the variable
+and restart to restore the staged version. Only use trusted components
+because their reported job states and paths affect imports. A new client
+protocol also needs a host request policy and connection settings.
+
 ## Connect SABnzbd and indexers
 
 Open **Settings → Download Clients** and enter the SABnzbd base URL reachable
@@ -456,6 +555,42 @@ Web-managed credentials are stored in plaintext in `connections.secret`
 inside the daemon data directory, with file permissions 0600. Keep this file
 private and exclude it from shared backups. Dry run remains in effect until
 you explicitly set `app.dry_run` to false and restart the daemon.
+
+### Indexer definitions
+
+The web UI and TOML use the same presets. To configure a read-only connection
+in TOML, reference a definition and provide the API key through an environment
+variable or file.
+
+```toml
+[[indexers]]
+definition = "nzbgeek"
+api_key_env = "NZBGEEK_API_KEY"
+
+[[indexers]]
+definition = "torznab"
+name = "My tracker"
+url = "https://example.org/api"
+api_key_file = "/run/secrets/tracker"
+```
+
+`nzbgeek` includes its API endpoint. Generic `newznab` and `torznab` require
+a URL. An explicit name, URL or polling interval overrides the preset default.
+Existing manual entries with no definition still work.
+
+The daemon embeds a Zstd-compressed CBOR catalog built from
+[A-R-R-Tolkien/annatarr-indexers](https://github.com/A-R-R-Tolkien/annatarr-indexers).
+To receive signed updates, pin the publisher's Ed25519 public key in
+[config/indexer-source.toml](config/indexer-source.toml) or set
+`ANNATARR_INDEXER_PUBLIC_KEY` (or configure `definitions.source` with
+`definitions.pinned_key_file` / `definitions.pinned_key_env`). Run
+`annatarr indexers update`, pass `--source config/indexer-source.local.toml`
+for a runtime override, or use `annatarr indexers update --file PATH` for an
+offline copy. The daemon verifies installed signatures again on reload. Saved
+web connections retain their settings. Restart to resolve file-managed
+connections again. See
+[A-R-R-Tolkien/annatarr-indexers](https://github.com/A-R-R-Tolkien/annatarr-indexers)
+for authoring, signing, and publishing details.
 
 ### Automatic imports
 

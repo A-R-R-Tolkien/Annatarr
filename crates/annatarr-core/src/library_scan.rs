@@ -66,7 +66,13 @@ pub async fn scan_library_dir(
     lib_root: &Path,
     plugin_name: &str,
 ) -> Result<usize> {
-    scan_files(db, runtime, lib_root, plugin_name, None).await
+    let owner = runtime
+        .loaded_info(plugin_name)
+        .context("unavailable library plugin")?;
+    owner
+        .generation
+        .run(scan_files(db, runtime, lib_root, plugin_name, None))
+        .await
 }
 
 type ParsedFile = (String, serde_json::Value, Vec<(String, String)>);
@@ -169,6 +175,9 @@ pub async fn observe_library_file(
     file_path: &Path,
     event_type: Option<&str>,
 ) -> Result<()> {
+    let owner = runtime
+        .loaded_info(plugin_name)
+        .context("unavailable library plugin")?;
     let size_bytes = std::fs::metadata(file_path)
         .map(|m| m.len() as i64)
         .unwrap_or(0);
@@ -190,6 +199,7 @@ pub async fn observe_library_file(
         None
     };
 
+    owner.generation.check()?;
     db.upsert_library_file(
         &lib_str,
         plugin_name,
@@ -353,6 +363,7 @@ pub async fn add_discovered_file_to_media(
         db.list_media_items(Some(&catalog.slug)).await?,
         &loaded.schema,
     );
+    loaded.generation.check()?;
     let title = resolve_title(&loaded.schema, &title, &props_val, |t| existing.exact(t));
     if let Some(found) = existing.find(&loaded.schema, &title, &props_val) {
         db.link_entity_file(found.id, file_id, &path).await?;
@@ -401,7 +412,10 @@ pub async fn import_discovered_for_library(
 
     let mut cache = ImportCache::new();
     let import = (loaded.schema.media_type != "movie").then_some((&loaded.schema, &mut cache));
-    let files_observed = scan_files(db, runtime, lib_path, &lib.plugin_name, import).await?;
+    let files_observed = loaded
+        .generation
+        .run(scan_files(db, runtime, lib_path, &lib.plugin_name, import))
+        .await?;
     // Movie matches require individual confirmation, even when the guess is unique.
     if loaded.schema.media_type == "movie" {
         return Ok((files_observed, 0));
@@ -434,6 +448,7 @@ pub async fn import_discovered_for_library(
         if title.trim().is_empty() {
             continue;
         }
+        loaded.generation.check()?;
         if let Some(item) = existing.find(&loaded.schema, &title, &props_val) {
             db.link_entity_file(item.id, row.id, &path).await?;
             continue;

@@ -41,6 +41,7 @@ struct PluginLibrary {
 }
 
 struct PluginEval {
+    generation: crate::plugin::lifecycle::Generation,
     plugin_name: String,
     media_id: Option<i64>,
     verdict: Verdict,
@@ -158,16 +159,23 @@ impl Pipeline {
             });
         }
 
-        // buffered yields in feed order, including when a later match finishes
-        // first. Only this consumer writes candidates and dispatches grabs.
-        let mut pending = stream::iter(0..releases.len())
-            .map(|i| self.evaluate_release(&releases[i], &libraries))
-            .buffered(self.runtime.concurrency());
+        // Finish a bounded batch before writing in feed order. A suspended
+        // evaluation could otherwise hold the only SQLite connection while
+        // this consumer waits for it to record the previous verdict.
+        let mut pending = stream::iter(releases.chunks(self.runtime.concurrency()))
+            .then(|batch| {
+                futures_util::future::join_all(
+                    batch.iter().map(|row| self.evaluate_release(row, &libraries)),
+                )
+            })
+            .flat_map(stream::iter);
         let mut grabs_this_cycle = 0usize;
         while let Some(result) = pending.next().await {
             let release_row = &releases[summary.releases_processed];
             summary.releases_processed += 1;
-            let evals = result?;
+            let mut evals = result?;
+            // Buffered results may have waited behind an earlier release.
+            evals.retain(|eval| eval.generation.active());
             if evals.is_empty() {
                 continue;
             }
@@ -284,6 +292,10 @@ impl Pipeline {
                 continue;
             }
 
+            if !winner.generation.active() {
+                summary.skipped += 1;
+                continue;
+            }
             match self
                 .grabber
                 .dispatch_grab(release_row, media_id, winner.verdict.action)
@@ -341,6 +353,9 @@ impl Pipeline {
         for PluginLibrary { plugin, catalogs } in libraries {
             let start = evals.len();
             for (&catalog_id, library) in catalogs {
+                if !plugin.generation.active() {
+                    break;
+                }
                 let match_res = match self
                     .runtime
                     .match_release(&plugin.name, &entry, library)
@@ -377,6 +392,7 @@ impl Pipeline {
                             "skipping matched release: entity or ancestor is unmonitored"
                         );
                         evals.push(PluginEval {
+                            generation: plugin.generation.clone(),
                             plugin_name: plugin.name.clone(),
                             media_id: Some(item_id as i64),
                             verdict: Verdict {
@@ -408,6 +424,9 @@ impl Pipeline {
                         })
                         .collect();
 
+                    if !plugin.generation.active() {
+                        break;
+                    }
                     let verdict = match self
                         .runtime
                         .evaluate(&plugin.name, &entry, &match_res.parsed, item, &existing)
@@ -435,6 +454,7 @@ impl Pipeline {
                         "plugin evaluated release"
                     );
                     evals.push(PluginEval {
+                        generation: plugin.generation.clone(),
                         plugin_name: plugin.name.clone(),
                         media_id: Some(item_id as i64),
                         verdict,
@@ -449,6 +469,7 @@ impl Pipeline {
                         "release did not match library item"
                     );
                     evals.push(PluginEval {
+                        generation: plugin.generation.clone(),
                         plugin_name: plugin.name.clone(),
                         media_id: None,
                         verdict: Verdict {

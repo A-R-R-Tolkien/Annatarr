@@ -193,11 +193,14 @@ impl AppContext {
             )?
             .context("qBittorrent enabled without resolved password")?;
             fetcher.register_secret(&password);
-            let client = Arc::new(crate::clients::qbittorrent::QbittorrentClient::new(
-                qbit_cfg.url.clone(),
-                qbit_cfg.username.clone(),
-                password,
-            )?);
+            let client = Arc::new(
+                crate::clients::qbittorrent::QbittorrentClient::new(
+                    qbit_cfg.url.clone(),
+                    qbit_cfg.username.clone(),
+                    password,
+                )?
+                .with_plugins_dir(config.app.plugins_dir()),
+            );
             client_readers.push(client.clone());
             downloaders.push(client);
             tracing::info!(
@@ -220,7 +223,8 @@ impl AppContext {
             fetcher.register_secret(&api_key);
             let client = Arc::new(
                 crate::clients::sabnzbd::SabnzbdClient::new(sab_cfg.url.clone(), api_key)?
-                    .with_category(sab_cfg.category.clone()),
+                    .with_category(sab_cfg.category.clone())
+                    .with_plugins_dir(config.app.plugins_dir()),
             );
             client_readers.push(client.clone());
             downloaders.push(client);
@@ -287,6 +291,7 @@ impl AppContext {
         api.seerr = crate::api::service::seerr::Plugin::from_env()?;
         let api = Arc::new(api);
         api.load_connections()?;
+        reload_definitions(&db, &config).await?;
         Ok(Self {
             config,
             db,
@@ -337,8 +342,12 @@ pub async fn run_daemon(
     config: Config,
     external_shutdown: Option<watch::Receiver<bool>>,
 ) -> Result<()> {
+    if config.definitions.auto_update
+        && let Err(err) = crate::indexers::update(&config.definitions, None, None).await
+    {
+        tracing::warn!(error = %err, "indexer update failed, keeping installed presets");
+    }
     let ctx = Arc::new(AppContext::initialize(config.clone()).await?);
-    let _ = reload_definitions(&ctx.db, &ctx.config).await?;
 
     let (internal_tx, internal_rx) = watch::channel(false);
     let shutdown_rx = external_shutdown.unwrap_or(internal_rx);

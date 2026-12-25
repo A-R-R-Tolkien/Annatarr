@@ -97,14 +97,18 @@ pub async fn fetch(
     number: u32,
 ) -> Result<Page> {
     let name = &source.plugin;
+    let generation = runtime
+        .loaded_info(name)
+        .context("provider unavailable")?
+        .generation;
     let policy = runtime
         .discovery_policy(name)
         .context("provider unavailable")?;
     let mut state = vec![];
     let mut responses = vec![];
     for round in 0..policy.max_rounds.max(1) {
-        match runtime
-            .discover(name, &source.feed.id, number, responses, state)
+        match generation
+            .run(runtime.discover(name, &source.feed.id, number, responses, state))
             .await?
         {
             DiscoveryStep::Done(page) => return validate_page(page, number),
@@ -135,7 +139,9 @@ pub async fn fetch(
                         .collect(),
                 };
                 validate_requests(name, &n)?;
-                responses = fetcher.execute_all(&policy, n.requests).await;
+                responses = generation
+                    .run(async { Ok(fetcher.execute_all(&policy, n.requests).await) })
+                    .await?;
                 state = n.state;
             }
         }

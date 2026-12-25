@@ -1,0 +1,5 @@
+# The publisher lives in a separate repository from the application.
+detect_repository = false
+repository = "A-R-R-Tolkien/annatarr-indexers"
+branch = "indexer-updates"
+public_key = "4948c052fd636ae4baab68b18ed946dae43f2227cd0d8c8948ac2ebf6a3429cd"

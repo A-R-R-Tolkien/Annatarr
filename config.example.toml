@@ -6,6 +6,10 @@
 # Secrets must ALWAYS be supplied via environment variables (*_env) or files (*_file),
 # never as literal strings in this file.
 
+# Optional subtitle plugin preference, before any TOML section.
+# Other eligible plugins follow in registration order.
+# subtitle_priority = ["babel"]
+
 # Optional override. Defaults to available CPUs, capped at four.
 # [wasm]
 # max_concurrent_calls = 4
@@ -110,3 +114,16 @@ credentials = { tmdb = { secret_env = "TMDB_API_KEY" } }
 #     # jimaku = { secret_env = "JIMAKU_API_KEY" },
 #     # assrt = { secret_env = "ASSRT_API_KEY" },
 # }
+
+# Optional signed indexer catalog. Pin a trusted 32-byte hex public key locally.
+# [definitions]
+# dir = "./data/indexers"
+# source = "https://example.org/catalog.indexers.signed"
+# pinned_key_file = "/etc/annatarr/indexers.pub"
+# auto_update = false
+
+# Optional read-only indexer managed here instead of the Web UI.
+# [[indexers]]
+# definition = "nzbgeek"
+# api_key_env = "NZBGEEK_API_KEY"
+# poll_interval_secs = 900

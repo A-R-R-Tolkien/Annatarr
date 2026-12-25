@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
+use super::lifecycle::Generation;
 use super::*;
 use crate::db::Database;
 use crate::http::SafeHttpFetcher;
@@ -45,8 +46,20 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// Active sidecar provider registered on the runtime.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Provider {
+    #[serde(skip)]
+    pub(crate) generation: super::lifecycle::Generation,
+    /// Declared types with at least one healthy media plugin in the registry.
+    #[serde(default)]
+    pub effective_media_types: Vec<String>,
     pub plugin: String,
     pub capability: SidecarCapability,
+}
+
+impl Provider {
+    pub(crate) fn supports_subtitles(&self, media_type: &str) -> bool {
+        self.effective_media_types.iter().any(|ty| ty == media_type)
+            && self.capability.kinds.contains(&AssetKind::Subtitle)
+    }
 }
 
 /// Outcome report for one library file sidecar fetch.
@@ -366,6 +379,15 @@ pub fn write_sidecar_files(
     video_path: &Path,
     files: &[SidecarFile],
 ) -> Result<Vec<PathBuf>> {
+    publish_files(library_root, video_path, files, &[])
+}
+
+fn publish_files(
+    library_root: &Path,
+    video_path: &Path,
+    files: &[SidecarFile],
+    generations: &[Generation],
+) -> Result<Vec<PathBuf>> {
     validate_files(files)?;
     if files.is_empty() {
         return Ok(Vec::new());
@@ -432,13 +454,15 @@ pub fn write_sidecar_files(
             tmp.write_all(&file.content)?;
             tmp.sync_all()?;
             drop(tmp);
-            fs::rename(&tmp_path, &dst).with_context(|| {
-                format!(
-                    "failed to move sidecar '{}' into place at '{}'",
-                    tmp_path.display(),
-                    dst.display()
-                )
-            })?;
+            Generation::publish(generations, || Ok(fs::rename(&tmp_path, &dst)?)).with_context(
+                || {
+                    format!(
+                        "failed to move sidecar '{}' into place at '{}'",
+                        tmp_path.display(),
+                        dst.display()
+                    )
+                },
+            )?;
             Ok(())
         })();
 
@@ -549,6 +573,31 @@ pub async fn fetch(
     bail!("sidecar plugin '{plugin}' exceeded maximum rounds")
 }
 
+pub(crate) struct Plan {
+    pub ctx: crate::db::LibraryFileMediaContext,
+    pub owner: Generation,
+    pub providers: Vec<Provider>,
+    pub embedded: bool,
+}
+
+fn remaining_languages(requested: &[String], existing: &[ExistingSidecar]) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    requested
+        .iter()
+        .map(|lang| lang.trim().to_ascii_lowercase())
+        .filter(|lang| !lang.is_empty() && seen.insert(lang.clone()))
+        .filter(|lang| {
+            !existing.iter().any(|asset| {
+                asset.kind == AssetKind::Subtitle
+                    && asset
+                        .language
+                        .as_ref()
+                        .is_some_and(|found| found.eq_ignore_ascii_case(lang))
+            })
+        })
+        .collect()
+}
+
 /// Runs matching sidecar plugin(s) for one tracked `library_files.id`.
 pub async fn fetch_for_library_file(
     db: &Database,
@@ -558,43 +607,35 @@ pub async fn fetch_for_library_file(
     plugin_filter: Option<&str>,
     requested_languages: &[String],
 ) -> Result<Vec<SidecarFetchReport>> {
-    let ctx = db
-        .get_library_file_media_context(file_id)
-        .await?
-        .with_context(|| format!("library file {file_id} not found or not linked to media"))?;
+    use crate::intent::{Dispatcher, FetchSubtitles, Target};
+    Dispatcher::new(db, runtime, fetcher, &[])
+        .dispatch(FetchSubtitles {
+            target: Target::File(file_id),
+            plugin: plugin_filter,
+            languages: requested_languages,
+        })
+        .await
+}
 
-    let want_embedded = plugin_filter.is_none() || plugin_filter == Some("embedded");
-    let providers: Vec<Provider> = if plugin_filter == Some("embedded") {
-        Vec::new()
-    } else {
-        runtime
-            .sidecar_providers()
-            .into_iter()
-            .filter(|p| {
-                plugin_filter.is_none_or(|f| p.plugin == f)
-                    && p.capability.media_types.contains(&ctx.media.media_type)
-                    && p.capability.kinds.contains(&AssetKind::Subtitle)
-            })
-            .collect()
-    };
-    if let Some(filter) = plugin_filter
-        && filter != "embedded"
-        && providers.is_empty()
-    {
-        bail!(
-            "no active sidecar plugin '{filter}' supports media type '{}'",
-            ctx.media.media_type
-        );
-    }
-    if providers.is_empty() && !want_embedded {
-        return Ok(Vec::new());
-    }
-
+pub(crate) async fn execute(
+    db: &Database,
+    runtime: &dyn PluginRuntime,
+    fetcher: &SafeHttpFetcher,
+    plan: Plan,
+    requested_languages: &[String],
+) -> Result<Vec<SidecarFetchReport>> {
+    let Plan {
+        ctx,
+        owner,
+        providers,
+        embedded: want_embedded,
+    } = plan;
+    let file_id = ctx.file.id;
     let video_path = PathBuf::from(&ctx.file.file_path);
     let library_root = PathBuf::from(&ctx.file.library_path);
     let scan_path = video_path.clone();
     let req_langs_for_mkv = requested_languages.to_vec();
-    let (hashes, mut existing, embedded_files) = tokio::task::spawn_blocking(move || -> Result<_> {
+    let inspection = tokio::task::spawn_blocking(move || -> Result<_> {
         let hashes = super::file_hashes::compute_file_hashes(&scan_path)?;
         let existing = scan_existing_sidecars(&scan_path)?;
         let embedded = if want_embedded {
@@ -607,25 +648,33 @@ pub async fn fetch_for_library_file(
             Vec::new()
         };
         Ok((hashes, existing, embedded))
-    })
-    .await
-    .context("sidecar local file inspection panicked")??;
+    });
+    let (hashes, mut existing, embedded_files) = owner
+        .run(async {
+            inspection
+                .await
+                .context("sidecar local file inspection panicked")?
+        })
+        .await?;
 
     let mut reports = Vec::with_capacity(providers.len() + usize::from(!embedded_files.is_empty()));
     if !embedded_files.is_empty() {
         let root = library_root.clone();
         let vpath = video_path.clone();
         let files_for_write = embedded_files.clone();
+        let generations = [owner.clone()];
         let written = tokio::task::spawn_blocking(move || {
-            write_sidecar_files(&root, &vpath, &files_for_write)
+            publish_files(&root, &vpath, &files_for_write, &generations)
         })
         .await
         .context("embedded sidecar write task panicked")??;
         let mut written_paths = Vec::with_capacity(written.len());
         for (sf, path) in embedded_files.iter().zip(written.iter()) {
             let path_str = path.to_string_lossy().into_owned();
+            owner.check()?;
             let _ = db
-                .upsert_sidecar_fetch(
+                .record_sidecar_fetch(
+                    std::slice::from_ref(&owner),
                     file_id,
                     "embedded",
                     asset_kind_str(sf.kind),
@@ -664,7 +713,7 @@ pub async fn fetch_for_library_file(
     let props_val: serde_json::Value =
         serde_json::from_str(&ctx.media.properties_json).unwrap_or_else(|_| serde_json::json!({}));
 
-    let base_target = SidecarTarget {
+    let mut base_target = SidecarTarget {
         media_type: ctx.media.media_type.clone(),
         item: WitMediaItem {
             id: ctx.media.id as u64,
@@ -687,19 +736,52 @@ pub async fn fetch_for_library_file(
     };
 
     for provider in providers {
+        if !requested_languages.is_empty() {
+            base_target.requested_languages =
+                remaining_languages(requested_languages, &base_target.existing);
+            if base_target.requested_languages.is_empty() {
+                break;
+            }
+        }
         let mut target = base_target.clone();
         if let Some(policy) = runtime.sidecar_policy(&provider.plugin) {
             target.allowed_hosts = policy.allow_hosts.into_iter().collect();
             target.available_credentials = policy.credentials.into_keys().collect();
         }
-        match fetch(runtime, fetcher, &provider.plugin, &target).await {
+        // A retired provider skips only its own work. Losing the owner ends
+        // this file's operation, including any pending network round.
+        let generation = &provider.generation;
+        let result = owner
+            .run(generation.run(fetch(runtime, fetcher, &provider.plugin, &target)))
+            .await
+            .map(|mut files| {
+                // A fallback cannot replace a language already fulfilled by a
+                // higher priority provider, even if it returns extra assets.
+                if !requested_languages.is_empty() {
+                    files.retain(|file| {
+                        file.language
+                            .as_ref()
+                            .is_some_and(|lang| target.requested_languages.contains(lang))
+                    });
+                }
+                files
+            });
+        owner.check()?;
+        if !generation.active() {
+            continue;
+        }
+        match result {
             Ok(files) if files.is_empty() => {
-                let lang_key = requested_languages
+                let lang_key = target
+                    .requested_languages
                     .first()
                     .map(String::as_str)
                     .unwrap_or("");
+                owner.check()?;
+                generation.check()?;
                 let _ = db
-                    .upsert_sidecar_fetch(
+                    .record_sidecar_fetch(
+                        &[owner.clone(), generation.clone()],
                         file_id,
                         &provider.plugin,
                         "subtitle",
@@ -722,16 +804,20 @@ pub async fn fetch_for_library_file(
                 let root = library_root.clone();
                 let vpath = video_path.clone();
                 let files_for_write = files.clone();
+                let generations = [owner.clone(), generation.clone()];
                 let written = tokio::task::spawn_blocking(move || {
-                    write_sidecar_files(&root, &vpath, &files_for_write)
+                    publish_files(&root, &vpath, &files_for_write, &generations)
                 })
                 .await
                 .context("sidecar write task panicked")??;
                 let mut written_paths = Vec::with_capacity(written.len());
                 for (sf, path) in files.iter().zip(written.iter()) {
                     let path_str = path.to_string_lossy().into_owned();
+                    owner.check()?;
+                    generation.check()?;
                     let _ = db
-                        .upsert_sidecar_fetch(
+                        .record_sidecar_fetch(
+                            &[owner.clone(), generation.clone()],
                             file_id,
                             &provider.plugin,
                             asset_kind_str(sf.kind),
@@ -741,6 +827,12 @@ pub async fn fetch_for_library_file(
                             None,
                         )
                         .await;
+                    base_target.existing.push(ExistingSidecar {
+                        kind: sf.kind,
+                        language: sf.language.clone(),
+                        extension: sf.extension.clone(),
+                        qualifiers: sf.qualifiers.clone(),
+                    });
                     written_paths.push(path_str);
                 }
                 reports.push(SidecarFetchReport {
@@ -751,15 +843,23 @@ pub async fn fetch_for_library_file(
                     written_paths,
                     error: None,
                 });
+                // With plugin-defined defaults there is no language list to narrow.
+                if requested_languages.is_empty() {
+                    break;
+                }
             }
             Err(err) => {
                 let msg = err.to_string();
-                let lang_key = requested_languages
+                let lang_key = target
+                    .requested_languages
                     .first()
                     .map(String::as_str)
                     .unwrap_or("");
+                owner.check()?;
+                generation.check()?;
                 let _ = db
-                    .upsert_sidecar_fetch(
+                    .record_sidecar_fetch(
+                        &[owner.clone(), generation.clone()],
                         file_id,
                         &provider.plugin,
                         "subtitle",
@@ -792,21 +892,14 @@ pub async fn fetch_for_media_item(
     plugin_filter: Option<&str>,
     requested_languages: &[String],
 ) -> Result<Vec<SidecarFetchReport>> {
-    let file_ids = db.list_library_file_ids_for_media(media_id).await?;
-    let mut reports = Vec::new();
-    for file_id in file_ids {
-        let mut r = fetch_for_library_file(
-            db,
-            runtime,
-            fetcher,
-            file_id,
-            plugin_filter,
-            requested_languages,
-        )
-        .await?;
-        reports.append(&mut r);
-    }
-    Ok(reports)
+    use crate::intent::{Dispatcher, FetchSubtitles, Target};
+    Dispatcher::new(db, runtime, fetcher, &[])
+        .dispatch(FetchSubtitles {
+            target: Target::Media(media_id),
+            plugin: plugin_filter,
+            languages: requested_languages,
+        })
+        .await
 }
 
 #[cfg(test)]
@@ -821,6 +914,18 @@ mod tests {
             qualifiers: flags.iter().map(|s| (*s).to_owned()).collect(),
             content: bytes.to_vec(),
         }
+    }
+
+    #[test]
+    fn fallback_only_requests_outstanding_languages() {
+        let english = ExistingSidecar {
+            kind: AssetKind::Subtitle,
+            language: Some("en".into()),
+            extension: "srt".into(),
+            qualifiers: vec![],
+        };
+        let requested = ["EN", " fr ", "fr", "de"].map(String::from);
+        assert_eq!(remaining_languages(&requested, &[english]), ["fr", "de"]);
     }
 
     #[test]
@@ -922,6 +1027,24 @@ mod tests {
         assert_eq!(
             written[0].file_name().and_then(|n| n.to_str()),
             Some("Dune.2021.1080p.en.hi.srt")
+        );
+
+        let retired = Generation::new();
+        retired.retire();
+        assert!(
+            publish_files(
+                &root,
+                &video,
+                &[sample_sub(Some("en"), "srt", &["hi"], b"stale")],
+                &[Generation::new(), retired]
+            )
+            .is_err()
+        );
+        assert!(fs::read_to_string(&written[0])?.contains("Hello"));
+        assert!(
+            fs::read_dir(&movie_dir)?
+                .flatten()
+                .all(|e| !e.file_name().to_string_lossy().contains("annatarr-tmp"))
         );
 
         // Reject overwriting a symlink at the destination path.

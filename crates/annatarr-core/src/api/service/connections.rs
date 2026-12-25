@@ -38,6 +38,8 @@ pub enum Request {
 
 #[derive(Serialize, Deserialize, Default)]
 pub struct Reply {
+    #[serde(default)]
+    pub presets: Vec<crate::indexers::Preset>,
     pub managed: Vec<Spec>,
     pub external: Vec<(String, String)>,
     pub message: String,
@@ -129,23 +131,25 @@ impl Saved {
         (!self.key.is_empty()).then(|| SecretString::new(&self.key))
     }
     #[cfg(feature = "sabnzbd")]
-    fn client(&self) -> Result<Arc<crate::clients::sabnzbd::SabnzbdClient>> {
+    fn client(&self, plugins_dir: &std::path::Path) -> Result<Arc<crate::clients::sabnzbd::SabnzbdClient>> {
         Ok(Arc::new(
             crate::clients::sabnzbd::SabnzbdClient::new(
                 self.spec.url.clone(),
                 self.secret().context("Missing API key")?,
             )?
-            .with_category(Some(self.spec.category.clone())),
+            .with_category(Some(self.spec.category.clone()))
+            .with_plugins_dir(plugins_dir),
         ))
     }
     #[cfg(feature = "qbittorrent")]
-    fn qbit_client(&self) -> Result<Arc<crate::clients::qbittorrent::QbittorrentClient>> {
+    fn qbit_client(&self, plugins_dir: &std::path::Path) -> Result<Arc<crate::clients::qbittorrent::QbittorrentClient>> {
         Ok(Arc::new(
             crate::clients::qbittorrent::QbittorrentClient::new(
                 self.spec.url.clone(),
                 self.spec.username.clone(),
                 self.secret().context("Missing password")?,
-            )?,
+            )?
+            .with_plugins_dir(plugins_dir),
         ))
     }
 }
@@ -194,17 +198,18 @@ impl ApiService {
             || (name == "qBittorrent" && self.external_qbit())
     }
     fn activate(&self, entries: Vec<Saved>, persist: bool) -> Result<()> {
+        let plugins_dir = self.config.app.plugins_dir();
         #[cfg(feature = "sabnzbd")]
         let client = entries
             .iter()
             .find(|e| e.spec.is_sab() && e.spec.enabled && !self.external_sab())
-            .map(Saved::client)
+            .map(|e| e.client(&plugins_dir))
             .transpose()?;
         #[cfg(feature = "qbittorrent")]
         let qbit = entries
             .iter()
             .find(|e| e.spec.is_qbit() && e.spec.enabled && !self.external_qbit())
-            .map(Saved::qbit_client)
+            .map(|e| e.qbit_client(&plugins_dir))
             .transpose()?;
         if persist {
             let dir = &self.config.app.data_dir;
@@ -312,6 +317,10 @@ impl ApiService {
         let save = matches!(request, Request::Save { .. });
         match request {
             Request::List => {
+                reply.presets = match self.db.indexer_presets().await {
+                    Ok(presets) => presets,
+                    Err(err) => return fail(&err.to_string()),
+                };
                 reply.managed = entries.into_iter().map(|e| e.spec).collect();
                 reply.external = self
                     .config
@@ -403,7 +412,9 @@ impl ApiService {
         if entry.spec.is_sab() {
             #[cfg(feature = "sabnzbd")]
             {
-                let client = entry.client().map_err(|_| "Cannot initialize SABnzbd.")?;
+                let client = entry
+                    .client(&self.config.app.plugins_dir())
+                    .map_err(|_| "Cannot initialize SABnzbd.")?;
                 client.queue().await.map_err(
                     |_| "Cannot read the SABnzbd queue. Check the base URL and full API key.",
                 )?;
@@ -416,7 +427,7 @@ impl ApiService {
             #[cfg(feature = "qbittorrent")]
             {
                 let client = entry
-                    .qbit_client()
+                    .qbit_client(&self.config.app.plugins_dir())
                     .map_err(|_| "Cannot initialize qBittorrent.")?;
                 client.queue().await.map_err(
                     |_| "Cannot read the qBittorrent queue. Check the base URL, username, and password.",

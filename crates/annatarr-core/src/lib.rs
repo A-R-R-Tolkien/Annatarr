@@ -16,6 +16,7 @@ pub mod grab;
 pub mod http;
 pub mod importer;
 pub mod indexers;
+pub mod intent;
 pub mod library_scan;
 pub mod metadata;
 pub mod movies;

@@ -2,6 +2,7 @@ tmdb.secret
 
 # Local trust configuration and credentials
 /config/plugin-source.local.toml
+/config/indexer-source.local.toml
 *.ed25519-seed
 /data/
 connections.secret

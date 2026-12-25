@@ -1072,10 +1072,68 @@ impl Database {
         sha256: &str,
         source: Option<&str>,
     ) -> Result<()> {
+        anyhow::ensure!(
+            !name.starts_with("preset:"),
+            "definition names beginning with preset: are reserved"
+        );
+        Self::write_definition(
+            &mut *self.pool.acquire().await?,
+            name,
+            kind,
+            version,
+            sha256,
+            source,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn sync_presets(&self, presets: &[crate::indexers::Preset]) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        for preset in presets {
+            let json = serde_json::to_string(preset)?;
+            Self::write_definition(
+                &mut tx,
+                &format!("preset:{}", preset.id),
+                &preset.kind,
+                &preset.version,
+                &crate::indexers::sha256_hex(json.as_bytes()),
+                preset.endpoint.as_deref(),
+                Some(&json),
+            )
+            .await?;
+        }
+        let ids: Vec<_> = presets.iter().map(|p| format!("preset:{}", p.id)).collect();
+        sqlx::query("DELETE FROM definitions WHERE preset_json IS NOT NULL AND name NOT IN (SELECT value FROM json_each(?1))")
+            .bind(serde_json::to_string(&ids)?).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(crate) async fn indexer_presets(&self) -> Result<Vec<crate::indexers::Preset>> {
+        let rows = sqlx::query_scalar::<_, String>(
+            "SELECT preset_json FROM definitions WHERE preset_json IS NOT NULL ORDER BY name",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|row| serde_json::from_str(&row).context("invalid stored indexer preset"))
+            .collect()
+    }
+
+    async fn write_definition(
+        conn: &mut sqlx::SqliteConnection,
+        name: &str,
+        kind: &str,
+        version: &str,
+        sha256: &str,
+        source: Option<&str>,
+        preset_json: Option<&str>,
+    ) -> Result<()> {
         let now = now_iso8601();
         sqlx::query(
-            "INSERT INTO definitions (name, kind, version, previous_version, sha256, source, installed_at)
-             VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6)
+            "INSERT INTO definitions (name, kind, version, previous_version, sha256, source, installed_at, preset_json)
+             VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7)
              ON CONFLICT(name) DO UPDATE SET
                previous_version = CASE
                  WHEN definitions.version != excluded.version THEN definitions.version
@@ -1085,7 +1143,9 @@ impl Database {
                version = excluded.version,
                sha256 = excluded.sha256,
                source = excluded.source,
-               installed_at = excluded.installed_at",
+               installed_at = excluded.installed_at,
+               preset_json = excluded.preset_json
+             WHERE definitions.sha256 != excluded.sha256 OR definitions.preset_json IS NOT excluded.preset_json",
         )
         .bind(name)
         .bind(kind)
@@ -1093,7 +1153,8 @@ impl Database {
         .bind(sha256)
         .bind(source)
         .bind(&now)
-        .execute(&self.pool)
+        .bind(preset_json)
+        .execute(conn)
         .await
         .context("failed to upsert definition")?;
         Ok(())
@@ -1581,6 +1642,32 @@ impl Database {
         status: &str,
         last_error: Option<&str>,
     ) -> Result<()> {
+        self.record_sidecar_fetch(
+            &[],
+            file_id,
+            plugin_name,
+            kind,
+            language,
+            file_path,
+            status,
+            last_error,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn record_sidecar_fetch(
+        &self,
+        generations: &[crate::plugin::lifecycle::Generation],
+        file_id: i64,
+        plugin_name: &str,
+        kind: &str,
+        language: &str,
+        file_path: Option<&str>,
+        status: &str,
+        last_error: Option<&str>,
+    ) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
         let now = now_iso8601();
         sqlx::query(
             "INSERT INTO sidecar_fetches (file_id, plugin_name, kind, language, file_path, status, last_error, attempted_at)
@@ -1599,9 +1686,14 @@ impl Database {
         .bind(status)
         .bind(last_error)
         .bind(&now)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .context("failed to upsert sidecar fetch record")?;
+        // The pool or a competing writer may have blocked since dispatch.
+        for generation in generations {
+            generation.check()?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 

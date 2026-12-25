@@ -3,6 +3,10 @@
 //! Indexer definitions are pure data stored on disk (`definitions.dir`) and
 //! loaded/reloaded at runtime without rebuilding `annatarr`.
 
+mod catalog;
+pub(crate) use catalog::resolve;
+pub use catalog::{Preset, update};
+
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -24,6 +28,7 @@ struct DefinitionFileHeader {
 /// the `definitions` table in SQLite.
 pub async fn reload_definitions(db: &Database, cfg: &Config) -> Result<Vec<DefinitionRow>> {
     let dir: &Path = &cfg.definitions.dir;
+    let presets = catalog::load(&cfg.definitions)?;
     tracing::debug!(
         dir = %dir.display(),
         configured_indexers = cfg.indexers.len(),
@@ -43,7 +48,7 @@ pub async fn reload_definitions(db: &Database, cfg: &Config) -> Result<Vec<Defin
         {
             let entry = entry?;
             let path = entry.path();
-            if !path.is_file() {
+            if !path.is_file() || catalog::is_bundle(&path) {
                 continue;
             }
             let ext = path
@@ -97,6 +102,7 @@ pub async fn reload_definitions(db: &Database, cfg: &Config) -> Result<Vec<Defin
         }
     }
 
+    db.sync_presets(&presets).await?;
     let defs = db.list_definitions().await?;
     tracing::info!(total = defs.len(), "loaded indexer definitions");
     Ok(defs)
@@ -121,7 +127,7 @@ impl DefinitionFileHeader {
     }
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     hex::encode(hasher.finalize())

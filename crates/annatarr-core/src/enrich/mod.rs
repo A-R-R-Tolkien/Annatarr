@@ -21,24 +21,19 @@ pub async fn run_enrichment(
     fetcher: &SafeHttpFetcher,
     item_id: i64,
 ) -> Result<MediaItemRow> {
-    let row = db
-        .get_media_item(item_id)
-        .await?
-        .with_context(|| format!("media item {item_id} not found"))?;
+    crate::intent::Dispatcher::new(db, runtime, fetcher, &[])
+        .dispatch(crate::intent::RefreshMetadata(item_id)).await
+}
 
-    let (loaded, policy) = runtime
-        .get_loaded(&row.plugin_name)
-        .with_context(|| format!("plugin '{}' is not loaded or is disabled", row.plugin_name))?;
-
-    if !loaded.enrich_enabled || policy.max_rounds == 0 {
-        tracing::debug!(
-            plugin = %row.plugin_name,
-            item_id,
-            "plugin has no effective enrichment grants; skipping enrichment"
-        );
-        return Ok(row);
-    }
-
+pub(crate) async fn execute(
+    db: &Database,
+    runtime: &dyn PluginRuntime,
+    fetcher: &SafeHttpFetcher,
+    row: MediaItemRow,
+    loaded: crate::plugin::LoadedPlugin,
+    policy: crate::plugin::EffectivePolicy,
+) -> Result<MediaItemRow> {
+    let item_id = row.id;
     let props_val: serde_json::Value =
         serde_json::from_str(&row.properties_json).unwrap_or_else(|_| serde_json::json!({}));
     if loaded.schema.media_type == "movie"
@@ -68,12 +63,14 @@ pub async fn run_enrichment(
     let mut responses = Vec::new();
 
     for round in 0..policy.max_rounds {
-        let step = match runtime
-            .enrich_step(&row.plugin_name, &media_item, state.as_deref(), &responses)
+        let step = match loaded
+            .generation
+            .run(runtime.enrich_step(&row.plugin_name, &media_item, state.as_deref(), &responses))
             .await
         {
             Ok(s) => s,
             Err(err) => {
+                loaded.generation.check()?;
                 let _ = db
                     .update_media_enrichment(item_id, &row.properties_json, "failed")
                     .await;
@@ -96,8 +93,17 @@ pub async fn run_enrichment(
                     false,
                 )?;
                 let json_str = serde_json::to_string(&merged_val)?;
+                loaded.generation.check()?;
                 if let Some(metadata) = metadata {
-                    store_entities(db, &row, &loaded.schema.hierarchy, &json_str, metadata).await?;
+                    store_entities(
+                        db,
+                        &loaded.generation,
+                        &row,
+                        &loaded.schema.hierarchy,
+                        &json_str,
+                        metadata,
+                    )
+                    .await?;
                 } else {
                     db.update_media_enrichment(item_id, &json_str, "ok").await?;
                 }
@@ -152,7 +158,10 @@ pub async fn run_enrichment(
                     requests = need.requests.len(),
                     "executing enrichment HTTP requests"
                 );
-                responses = fetcher.execute_all(&policy, need.requests).await;
+                responses = loaded
+                    .generation
+                    .run(async { Ok(fetcher.execute_all(&policy, need.requests).await) })
+                    .await?;
                 state = Some(need.state);
             }
         }
@@ -178,6 +187,7 @@ pub async fn run_enrichment(
 // Keep provider data separate from user monitoring flags and local associations.
 async fn store_entities(
     db: &Database,
+    generation: &crate::plugin::lifecycle::Generation,
     row: &MediaItemRow,
     hierarchy: &[String],
     properties: &str,
@@ -226,6 +236,7 @@ async fn store_entities(
                 .await?;
         }
     }
+    generation.check()?;
     tx.commit().await?;
     tracing::debug!(
         media_id = row.id,

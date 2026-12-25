@@ -98,7 +98,8 @@ async fn sab_upload_queue_processing_completion_and_missing_id() -> anyhow::Resu
         format!("http://{}/sab/api/", listener.local_addr()?),
         SecretString::new("test key"),
     )?
-    .with_category(Some("movies".into()));
+    .with_category(Some("movies".into()))
+    .with_plugins_dir(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../plugins"));
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let payload = || GrabPayload::Nzb {
         filename: "demo.nzb".into(),
@@ -159,7 +160,8 @@ async fn torrent_upload_matches_client_history() -> anyhow::Result<()> {
         format!("http://{}", listener.local_addr()?),
         "test".to_owned(),
         SecretString::new("example"),
-    )?;
+    )?
+    .with_plugins_dir(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../plugins"));
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let job = client
         .add(GrabPayload::Torrent {

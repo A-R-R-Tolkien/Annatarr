@@ -19,8 +19,8 @@ build-plugins:
         echo "Missing annatar-plugins checkout at '$plugins_dir' (set ANNATARR_PLUGINS_DIR to override)." >&2
         exit 1
     fi
-    RUSTFLAGS="--remap-path-prefix=$HOME=/build/runner" cargo build --manifest-path "$plugins_dir/Cargo.toml" -p saga -p kino -p discovery -p babel --target wasm32-wasip2 --release
-    for plugin in saga kino discovery babel; do
+    RUSTFLAGS="--remap-path-prefix=$HOME=/build/runner" cargo build --manifest-path "$plugins_dir/Cargo.toml" -p saga -p kino -p discovery -p babel -p qbittorrent -p sabnzbd --target wasm32-wasip2 --release
+    for plugin in saga kino discovery babel qbittorrent sabnzbd; do
         wasm="${plugin//-/_}.wasm"
         mkdir -p "plugins/$plugin"
         cp "$plugins_dir/plugins/$plugin/plugin.toml" "plugins/$plugin/plugin.toml"
@@ -150,3 +150,43 @@ push-container tag="latest" image="ghcr.io/a-r-r-tolkien/annatarr":
 # Rebuild embedded browser assets after editing the Svelte islands
 build-islands:
     cd crates/annatarr-web/frontend && bun install --frozen-lockfile && bun run build
+
+# Regenerate the bundled indexer presets from annatarr-indexers. Only definition authors need Pkl.
+build-indexers:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    indexers_dir="${ANNATARR_INDEXERS_DIR:-../annatarr-indexers}"
+    if [ ! -f "$indexers_dir/catalog.pkl" ]; then
+        echo "Missing annatarr-indexers checkout at '$indexers_dir' (set ANNATARR_INDEXERS_DIR to override)." >&2
+        exit 1
+    fi
+    pkl eval -f json "$indexers_dir/catalog.pkl" | cargo run --quiet --locked -p annatarr-registry --bin indexer-catalog -- embed indexers/catalog.cbor.zst
+
+# Verify the committed bundle matches the Pkl sources in annatarr-indexers.
+check-indexers:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    indexers_dir="${ANNATARR_INDEXERS_DIR:-../annatarr-indexers}"
+    if [ ! -f "$indexers_dir/catalog.pkl" ]; then
+        echo "Missing annatarr-indexers checkout at '$indexers_dir' (set ANNATARR_INDEXERS_DIR to override)." >&2
+        exit 1
+    fi
+    tmp=$(mktemp)
+    trap 'rm -f "$tmp"' EXIT
+    pkl eval -f json "$indexers_dir/catalog.pkl" | cargo run --quiet --locked -p annatarr-registry --bin indexer-catalog -- embed "$tmp"
+    cmp indexers/catalog.cbor.zst "$tmp"
+
+# Write the signed release from annatarr-indexers and print only its public verification key.
+sign-indexers seed output="catalog.indexers.signed" catalog="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    indexers_dir="${ANNATARR_INDEXERS_DIR:-../annatarr-indexers}"
+    catalog_path={{quote(catalog)}}
+    if [ -z "$catalog_path" ]; then
+        catalog_path="$indexers_dir/catalog.pkl"
+    fi
+    if [ ! -f "$catalog_path" ]; then
+        echo "Missing indexer catalog at '$catalog_path' (set ANNATARR_INDEXERS_DIR to override)." >&2
+        exit 1
+    fi
+    pkl eval -f json "$catalog_path" | cargo run --quiet --locked -p annatarr-registry --bin indexer-catalog -- sign {{quote(output)}} {{quote(seed)}}

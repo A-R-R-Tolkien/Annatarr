@@ -1,14 +1,16 @@
 //! qBittorrent WebUI v2 client implementing [`ClientReader`] and [`Downloader`].
 
+use super::component::{Operation, QBIT};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
-use serde::Deserialize;
 mod identity;
 use identity::{magnet_hash, torrent_hash};
 
-use crate::clients::{ClientItem, ClientItemState, ClientReader, ClientRef, Downloader};
+use crate::clients::{ClientItem, ClientReader, ClientRef, Downloader};
 use crate::http::{GrabPayload, LocalClientHttp};
 use crate::secrets::SecretString;
+
+use std::path::PathBuf;
 
 /// qBittorrent API client using cookie-authenticated WebUI v2 endpoints.
 #[derive(Clone)]
@@ -17,16 +19,7 @@ pub struct QbittorrentClient {
     username: String,
     password: SecretString,
     http: LocalClientHttp,
-}
-
-#[derive(Debug, Deserialize)]
-struct QbitTorrentInfo {
-    content_path: Option<std::path::PathBuf>,
-    hash: String,
-    name: String,
-    state: String,
-    #[serde(default)]
-    progress: f32,
+    plugins_dir: Option<PathBuf>,
 }
 
 impl QbittorrentClient {
@@ -37,7 +30,14 @@ impl QbittorrentClient {
             username,
             password,
             http: LocalClientHttp::new()?,
+            plugins_dir: None,
         })
+    }
+
+    /// Configures the directory searched first for the downloader WASM component.
+    pub fn with_plugins_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.plugins_dir = Some(dir.into());
+        self
     }
 
     async fn ensure_login(&self) -> Result<()> {
@@ -61,9 +61,10 @@ impl QbittorrentClient {
         Ok(())
     }
 
-    async fn fetch_all_torrents(&self) -> Result<Vec<QbitTorrentInfo>> {
+    async fn read(&self, action: Operation) -> Result<Vec<ClientItem>> {
+        let plan = QBIT.plan(self.plugins_dir.as_deref(), action).await?;
         self.ensure_login().await?;
-        let url = format!("{}/api/v2/torrents/info", self.base_url);
+        let url = format!("{}{}", self.base_url, plan.path);
         let (status, text) = self
             .http
             .get_text(&url, &[])
@@ -72,22 +73,7 @@ impl QbittorrentClient {
         if !(200..300).contains(&status) {
             bail!("qBittorrent torrents/info returned HTTP {status}");
         }
-        let items: Vec<QbitTorrentInfo> =
-            serde_json::from_str(&text).context("invalid qBittorrent torrents/info JSON")?;
-        tracing::debug!(torrents = items.len(), "fetched qBittorrent torrents");
-        Ok(items)
-    }
-}
-
-fn map_qbit_state(raw: &str, progress: f32) -> ClientItemState {
-    match raw {
-        "uploading" | "stalledUP" | "queuedUP" | "forcedUP" | "checkingUP" | "pausedUP"
-        | "stoppedUP" => ClientItemState::Completed,
-        "error" | "missingFiles" => ClientItemState::Failed,
-        "pausedDL" | "stoppedDL" => ClientItemState::Paused,
-        "queuedDL" => ClientItemState::Queued,
-        _ if progress >= 1.0 => ClientItemState::Completed,
-        _ => ClientItemState::Downloading,
+        QBIT.items(self.plugins_dir.as_deref(), action, text).await
     }
 }
 
@@ -98,47 +84,11 @@ impl ClientReader for QbittorrentClient {
     }
 
     async fn queue(&self) -> Result<Vec<ClientItem>> {
-        let all = self.fetch_all_torrents().await?;
-        Ok(all
-            .into_iter()
-            .filter_map(|t| {
-                let state = map_qbit_state(&t.state, t.progress);
-                if state != ClientItemState::Completed {
-                    Some(ClientItem {
-                        content_path: t.content_path,
-                        client_type: "qbittorrent".to_owned(),
-                        client_ref: t.hash.to_ascii_lowercase(),
-                        title: t.name,
-                        state,
-                        progress: t.progress,
-                    })
-                } else {
-                    None
-                }
-            })
-            .collect())
+        self.read(Operation::Queue).await
     }
 
     async fn history(&self) -> Result<Vec<ClientItem>> {
-        let all = self.fetch_all_torrents().await?;
-        Ok(all
-            .into_iter()
-            .filter_map(|t| {
-                let state = map_qbit_state(&t.state, t.progress);
-                if matches!(state, ClientItemState::Completed | ClientItemState::Failed) {
-                    Some(ClientItem {
-                        content_path: t.content_path,
-                        client_type: "qbittorrent".to_owned(),
-                        client_ref: t.hash.to_ascii_lowercase(),
-                        title: t.name,
-                        state,
-                        progress: t.progress,
-                    })
-                } else {
-                    None
-                }
-            })
-            .collect())
+        self.read(Operation::History).await
     }
 }
 
@@ -156,39 +106,30 @@ impl Downloader for QbittorrentClient {
     }
 
     async fn add(&self, payload: GrabPayload) -> Result<ClientRef> {
-        self.ensure_login().await?;
-        let url = format!("{}/api/v2/torrents/add", self.base_url);
-        let (kind, reference) = match payload {
-            GrabPayload::Magnet(magnet) => {
-                let hash = magnet_hash(&magnet)?;
-                let (status, body) = self
-                    .http
-                    .post_form(&url, &[("urls", magnet.as_str())])
-                    .await?;
-                if !(200..300).contains(&status) || body.trim() == "Fails." {
-                    bail!("qBittorrent failed to add magnet (HTTP {status})");
-                }
-                ("magnet", hash)
-            }
-            GrabPayload::Torrent { filename, bytes } => {
-                let hash = torrent_hash(&bytes)?;
-                let (status, body) = self
-                    .http
-                    .post_multipart_file(&url, &[], "torrents", filename, bytes, Vec::new())
-                    .await?;
-                if !(200..300).contains(&status) || body.trim() == "Fails." {
-                    bail!("qBittorrent failed to add torrent file (HTTP {status})");
-                }
-                ("torrent", hash)
-            }
-            GrabPayload::Nzb { .. } => {
-                bail!("qBittorrent does not support NZB payloads")
-            }
+        let (action, reference) = match &payload {
+            GrabPayload::Magnet(m) => (Operation::Magnet, magnet_hash(m)?),
+            GrabPayload::Torrent { bytes, .. } => (Operation::Torrent, torrent_hash(bytes)?),
+            GrabPayload::Nzb { .. } => bail!("qBittorrent does not support NZB payloads"),
         };
-
-        tracing::debug!(kind, hash = %reference, "added payload to qBittorrent");
+        let plan = QBIT.plan(self.plugins_dir.as_deref(), action).await?;
+        let field = plan.payload_field.context("missing payload field")?;
+        self.ensure_login().await?;
+        let url = format!("{}{}", self.base_url, plan.path);
+        let (status, body) = match payload {
+            GrabPayload::Magnet(m) => self.http.post_form(&url, &[(&field, &m)]).await?,
+            GrabPayload::Torrent { filename, bytes } => {
+                self.http
+                    .post_multipart_file(&url, &[], &field, filename, bytes, Vec::new())
+                    .await?
+            }
+            GrabPayload::Nzb { .. } => unreachable!(),
+        };
+        if !(200..300).contains(&status) {
+            bail!("qBittorrent failed to add payload (HTTP {status})");
+        }
+        QBIT.receipt(self.plugins_dir.as_deref(), body).await?;
         Ok(ClientRef {
-            client_type: "qbittorrent".to_owned(),
+            client_type: "qbittorrent".into(),
             reference,
         })
     }

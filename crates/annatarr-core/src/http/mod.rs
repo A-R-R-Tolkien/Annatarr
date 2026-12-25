@@ -1430,6 +1430,7 @@ mod tests {
     }
 
     struct ScriptedTransport {
+        block_next: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
         responses: Mutex<VecDeque<std::result::Result<RawHttpResponse, FetchError>>>,
         calls: Mutex<Vec<RecordedCall>>,
     }
@@ -1437,6 +1438,7 @@ mod tests {
     impl ScriptedTransport {
         fn new(responses: Vec<std::result::Result<RawHttpResponse, FetchError>>) -> Self {
             Self {
+                block_next: Mutex::new(None),
                 responses: Mutex::new(VecDeque::from(responses)),
                 calls: Mutex::new(Vec::new()),
             }
@@ -1455,6 +1457,11 @@ mod tests {
             max_bytes: usize,
             _timeout: Duration,
         ) -> std::result::Result<RawHttpResponse, FetchError> {
+            let blocked = self.block_next.lock().unwrap().take();
+            if let Some(started) = blocked {
+                let _ = started.send(());
+                return std::future::pending().await;
+            }
             self.calls.lock().expect("calls mutex").push(RecordedCall {
                 method,
                 url: url.to_string(),
@@ -2642,25 +2649,154 @@ mod tests {
             retry_base_delay: Duration::from_millis(1),
         };
 
-        let reports = crate::plugin::sidecar::fetch_for_media_item(
-            &db,
-            &runtime,
-            &fetcher,
-            media.id,
-            None,
-            &[],
-        )
-        .await?;
+        let media_plugin = |name: &str| PluginConfig {
+            name: name.into(),
+            path: std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(format!("../../plugins/{name}/{name}.wasm")),
+            enabled: true,
+            settings: BTreeMap::new(),
+            grants: Default::default(),
+        };
+        let kino = media_plugin("kino");
+        let saga = media_plugin("saga");
+        let check_types = |expected: &[&str]| {
+            let providers = runtime.sidecar_providers();
+            assert_eq!(providers[0].capability.media_types, ["movie", "show"]);
+            assert_eq!(providers[0].effective_media_types, expected);
+            let babel = runtime
+                .plugin_statuses()
+                .into_iter()
+                .find(|p| p.name == "babel")
+                .unwrap();
+            assert_eq!(babel.effective_media_types.unwrap(), expected);
+        };
+        check_types(&[]);
+        runtime.load_plugin(&kino, &BTreeMap::new()).await?;
+        runtime.load_plugin(&saga, &BTreeMap::new()).await?;
+        check_types(&["movie", "show"]);
+        assert!(runtime.unload_plugin("kino"));
+        check_types(&["show"]);
+
+        // A second movie plugin must never reactivate Kino's retained records.
+        let mut other = kino.clone();
+        other.name = "alternate".into();
+        other.path = tmp.join("alternate.wasm");
+        std::fs::copy(&kino.path, &other.path)?;
+        let manifest = std::fs::read_to_string(kino.path.with_file_name("plugin.toml"))?;
+        std::fs::write(
+            tmp.join("plugin.toml"),
+            manifest.replace("kino", "alternate"),
+        )?;
+        runtime.load_plugin(&other, &BTreeMap::new()).await?;
+        check_types(&["movie", "show"]);
+        use crate::plugin::sidecar::{fetch_for_library_file, fetch_for_media_item};
+        let manual =
+            fetch_for_media_item(&db, &runtime, &fetcher, media.id, Some("babel"), &[]).await?;
+        let automatic = fetch_for_library_file(&db, &runtime, &fetcher, file_id, None, &[]).await?;
+        assert!(manual.is_empty() && automatic.is_empty());
+        assert!(transport.calls.lock().unwrap().is_empty());
+        assert!(db.list_sidecar_fetches_for_file(file_id).await?.is_empty());
+
+        runtime.load_plugin(&kino, &BTreeMap::new()).await?;
+        check_types(&["movie", "show"]);
+        // Retire either dependency while the host is waiting on provider HTTP.
+        for name in ["kino", "babel"] {
+            let (started, ready) = tokio::sync::oneshot::channel();
+            *transport.block_next.lock().unwrap() = Some(started);
+            let pending = fetch_for_media_item(&db, &runtime, &fetcher, media.id, None, &[]);
+            tokio::pin!(pending);
+            tokio::select! {
+                result = &mut pending => panic!("unexpected early result: {result:?}"),
+                result = tokio::time::timeout(Duration::from_secs(10), ready) => result??,
+            }
+            if name == "kino" {
+                assert!(runtime.unload_plugin(name));
+                runtime.load_plugin(&kino, &BTreeMap::new()).await?;
+            } else {
+                runtime.load_plugin(&pcfg, &secrets).await?;
+            }
+            let result = tokio::time::timeout(Duration::from_secs(1), pending).await?;
+            if name == "kino" {
+                assert!(result.is_err());
+            } else {
+                assert!(result?.is_empty());
+            }
+            assert!(runtime.get_loaded("saga").is_some());
+            assert!(db.list_sidecar_fetches_for_file(file_id).await?.is_empty());
+            assert!(!movie_folder.join("Dune.2021.1080p.en.srt").exists());
+        }
+        // Exercise both a denied request and a clean miss using the real
+        // component. Neither instance has credentials for OpenSubtitles.
+        use crate::intent::{Dispatcher, FetchSubtitles, Target};
+        let manifest = std::fs::read_to_string(pcfg.path.with_file_name("plugin.toml"))?;
+        for name in ["offline", "unconfigured"] {
+            let dir = tmp.join(name);
+            std::fs::create_dir_all(&dir)?;
+            let mut provider = pcfg.clone();
+            provider.name = name.into();
+            provider.grants = Default::default();
+            if name == "unconfigured" {
+                provider.grants.http_hosts = vec!["api.opensubtitles.com".into()];
+            }
+            provider.path = dir.join("provider.wasm");
+            std::fs::copy(&pcfg.path, &provider.path)?;
+            std::fs::write(dir.join("plugin.toml"), manifest.replace("babel", name))?;
+            runtime.load_plugin(&provider, &BTreeMap::new()).await?;
+        }
+        let priority = ["disabled", "offline", "unconfigured"].map(String::from);
+        let dispatcher = Dispatcher::new(&db, &runtime, &fetcher, &priority);
+        let reports = dispatcher
+            .dispatch(FetchSubtitles {
+                target: Target::Media(media.id),
+                plugin: Some("offline"),
+                languages: &["en".into()],
+            })
+            .await?;
         assert_eq!(reports.len(), 1);
-        assert_eq!(reports[0].status, "downloaded");
+        assert_eq!(reports[0].status, "failed");
+        assert!(transport.calls.lock().unwrap().is_empty());
+        let reports = dispatcher
+            .dispatch(FetchSubtitles {
+                target: Target::Imported(file_id),
+                plugin: None,
+                languages: &["en".into()],
+            })
+            .await?;
+        assert_eq!(reports.len(), 3);
+        assert_eq!(reports[0].plugin, "offline");
+        assert_eq!(reports[0].status, "failed");
+        assert_eq!(reports[1].plugin, "unconfigured");
+        assert_eq!(reports[1].status, "missing");
+        assert_eq!(reports[2].plugin, "babel");
+        assert_eq!(reports[2].status, "downloaded");
+        assert!(
+            dispatcher
+                .dispatch(FetchSubtitles {
+                    target: Target::Media(media.id),
+                    plugin: None,
+                    languages: &["EN".into()],
+                })
+                .await?
+                .is_empty()
+        );
         let sub_path = movie_folder.join("Dune.2021.1080p.en.srt");
         assert_eq!(std::fs::read(&sub_path)?, srt_bytes);
 
         let rows = db.list_sidecar_fetches_for_file(file_id).await?;
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].status, "downloaded");
-        assert_eq!(rows[0].plugin_name, "babel");
-        assert_eq!(rows[0].language, "en");
+        assert_eq!(rows.len(), 3);
+        assert!(
+            rows.iter()
+                .any(|r| r.plugin_name == "offline" && r.status == "failed")
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.plugin_name == "unconfigured" && r.status == "missing")
+        );
+        assert!(
+            rows.iter().any(|r| r.plugin_name == "babel"
+                && r.status == "downloaded"
+                && r.language == "en")
+        );
 
         let calls = transport.calls.lock().unwrap();
         assert_eq!(calls.len(), 3);

@@ -35,6 +35,9 @@ impl std::error::Error for ConfigValidationError {}
 /// Top-level `annatarr` configuration parsed from TOML.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Config {
+    /// Preferred subtitle providers, followed by remaining providers in load order.
+    #[serde(default)]
+    pub subtitle_priority: Vec<String>,
     /// Runtime limits shared across plugins.
     #[serde(default)]
     pub wasm: WasmConfig,
@@ -431,7 +434,7 @@ pub struct DefinitionsConfig {
     /// Directory containing runtime indexer definitions.
     #[serde(default = "default_definitions_dir")]
     pub dir: PathBuf,
-    /// Optional HTTPS update index URL (post-v1 updates).
+    /// HTTPS URL of a signed indexer catalog.
     #[serde(default)]
     pub source: Option<String>,
     /// Environment variable containing the pinned public verification key.
@@ -482,7 +485,10 @@ impl Config {
 
     /// Parses and validates configuration from a TOML string.
     pub fn from_toml_str(raw: &str) -> Result<Self> {
-        let cfg: Self = toml::from_str(raw).context("failed to parse TOML configuration")?;
+        let mut table: toml::Table =
+            toml::from_str(raw).context("failed to parse TOML configuration")?;
+        crate::indexers::resolve(&mut table)?;
+        let cfg: Self = table.try_into().context("failed to parse TOML configuration")?;
         cfg.validate()?;
         Ok(cfg)
     }
@@ -586,6 +592,18 @@ impl Config {
     }
 
     fn validate_plugins(&self, errors: &mut Vec<String>) {
+        let mut preferred = BTreeSet::new();
+        for name in &self.subtitle_priority {
+            if name.trim().is_empty()
+                || name != name.trim()
+                || name == "embedded"
+                || !preferred.insert(name)
+            {
+                errors.push(format!(
+                    "invalid or duplicate subtitle_priority entry '{name}'"
+                ));
+            }
+        }
         let mut names = BTreeSet::new();
         for (idx, plugin) in self.plugins.iter().enumerate() {
             let label = format!("plugins[{idx}]");
@@ -742,6 +760,9 @@ impl Config {
         if self.definitions.dir.as_os_str().is_empty() {
             errors.push("definitions.dir must not be empty".to_owned());
         }
+        if self.definitions.auto_update && self.definitions.source.is_none() {
+            errors.push("definitions.auto_update requires definitions.source".into());
+        }
         if let Some(source) = &self.definitions.source {
             validate_https_url("definitions.source", source, errors);
         }
@@ -750,7 +771,7 @@ impl Config {
             self.definitions.pinned_key.as_deref(),
             self.definitions.pinned_key_env.as_deref(),
             self.definitions.pinned_key_file.as_deref(),
-            false,
+            self.definitions.source.is_some(),
             errors,
         );
     }
@@ -870,6 +891,15 @@ mod tests {
         let cfg = Config::default();
         assert!(cfg.app.dry_run);
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn subtitle_priority_allows_inactive_plugins_but_rejects_ambiguous_names() {
+        let cfg = Config::from_toml_str(r#"subtitle_priority = ["local", "babel"]"#).unwrap();
+        assert_eq!(cfg.subtitle_priority, ["local", "babel"]);
+        for names in [r#""babel", "babel""#, r#""embedded""#, r#"" ""#] {
+            assert!(Config::from_toml_str(&format!("subtitle_priority = [{names}]")).is_err());
+        }
     }
 
     #[test]
