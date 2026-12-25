@@ -93,6 +93,8 @@ trait HttpTransport: Send + Sync {
     ) -> std::result::Result<RawHttpResponse, FetchError>;
 }
 
+const DEFAULT_USER_AGENT: &str = concat!("Annatarr/", env!("CARGO_PKG_VERSION"));
+
 struct ReqwestTransport;
 
 #[async_trait]
@@ -109,6 +111,7 @@ impl HttpTransport for ReqwestTransport {
     ) -> std::result::Result<RawHttpResponse, FetchError> {
         let host = url.host_str().ok_or(FetchError::Blocked)?;
         let client = reqwest::Client::builder()
+            .user_agent(DEFAULT_USER_AGENT)
             .redirect(Policy::none())
             .timeout(timeout)
             .resolve_to_addrs(host, pinned_addrs)
@@ -263,6 +266,14 @@ impl SafeHttpFetcher {
             .lock()
             .map(|r| r.redact_url(url))
             .unwrap_or_else(|_| url.to_owned())
+    }
+
+    /// Redacts registered secrets from an arbitrary string.
+    pub fn redact_str(&self, input: &str) -> String {
+        self.redactor
+            .lock()
+            .map(|r| r.redact_str(input))
+            .unwrap_or_else(|_| input.to_owned())
     }
 
     /// Executes a batch of plugin enrichment requests under `policy`.
@@ -1299,6 +1310,7 @@ impl LocalClientHttp {
     /// Creates a cookie-enabled local HTTP client for download client APIs.
     pub fn new() -> Result<Self> {
         let client = reqwest::Client::builder()
+            .user_agent(DEFAULT_USER_AGENT)
             .cookie_store(true)
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(15))

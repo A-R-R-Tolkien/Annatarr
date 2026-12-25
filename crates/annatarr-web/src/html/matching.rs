@@ -145,21 +145,155 @@ struct MovieMatchTemplate<'a> {
     cancel_href: String,
 }
 
+struct ConfirmOptions {
+    library: Option<String>,
+    monitored: Option<bool>,
+    quality_cutoff: Option<String>,
+    search_missing: bool,
+}
+
+struct ModalLibraryOption {
+    slug: String,
+    folder: String,
+    option_label: String,
+    selected: bool,
+}
+
+struct ModalQualityOption {
+    label: String,
+    selected: bool,
+}
+
+struct AddMovieOptions {
+    libraries: Vec<ModalLibraryOption>,
+    selected_folder: Option<String>,
+    subfolder_name: String,
+    monitored: bool,
+    any_quality_selected: bool,
+    qualities: Vec<ModalQualityOption>,
+}
+
+#[derive(Template)]
+#[template(path = "movie-add-modal.html")]
+struct MovieAddModalTemplate<'a> {
+    title: String,
+    year: Option<i64>,
+    poster_html: Option<String>,
+    overview: Option<String>,
+    runtime_minutes: Option<i64>,
+    release_date: Option<String>,
+    tmdb_id: Option<u64>,
+    existing_title: Option<String>,
+    add_options: Option<AddMovieOptions>,
+    action_label: &'a str,
+    submit_label: &'a str,
+    csrf: &'a str,
+    token: String,
+}
+
+fn modal_error(message: &str) -> String {
+    format!(
+        r#"<div class="movie-add-modal-content"><div class="dialog-bar"><h2 id="movie-add-title">Could not load movie</h2><button type="button" class="dialog-close" aria-label="Close">×</button></div><div class="dialog-body"><p>{}</p></div><div class="dialog-buttons movie-add-footer"><button type="button" class="secondary dialog-close">Close</button></div></div>"#,
+        escape_html(message)
+    )
+}
+
+async fn build_add_options(
+    state: &WebState,
+    plugin: &str,
+    hit: Option<&Candidate>,
+) -> Result<AddMovieOptions> {
+    let (schemas_res, summary_res, libs_res) = tokio::join!(
+        state.api.schemas(),
+        state.api.summary(),
+        state.api.list_libraries()
+    );
+    let raw_schemas = schemas_res?;
+    let summary = summary_res?;
+    let libs = libs_res.unwrap_or_default();
+    let catalogs = catalog::project(&raw_schemas, Some(&summary));
+
+    let libraries: Vec<ModalLibraryOption> = catalogs
+        .iter()
+        .filter(|c| c.schema.media_type == "movie")
+        .map(|c| {
+            let folder = libs
+                .iter()
+                .find(|l| l.library_slug == c.name)
+                .map(|l| l.path.clone())
+                .unwrap_or_default();
+            let option_label = if folder.is_empty() {
+                c.schema.display_name.clone()
+            } else {
+                format!("{} — {}", c.schema.display_name, folder)
+            };
+            ModalLibraryOption {
+                slug: c.name.clone(),
+                folder,
+                option_label,
+                selected: c.name == plugin,
+            }
+        })
+        .collect();
+    let selected_folder = libraries
+        .iter()
+        .find(|l| l.selected)
+        .filter(|l| !l.folder.is_empty())
+        .map(|l| l.folder.clone());
+
+    let catalog_entry = summary.catalogs.iter().find(|c| c.slug == plugin);
+    let monitored = catalog_entry.map(|c| c.monitored).unwrap_or(true);
+    let default_quality = catalog_entry
+        .map(|c| c.quality.as_str())
+        .unwrap_or_default();
+
+    let mut ranked_qualities: Vec<QualityDef> = catalogs
+        .iter()
+        .find(|c| c.name == plugin)
+        .map(|c| c.schema.qualities.clone())
+        .unwrap_or_default();
+    ranked_qualities.sort_by_key(|q| q.rank);
+    let qualities = ranked_qualities
+        .into_iter()
+        .map(|q| ModalQualityOption {
+            selected: q.label == default_quality,
+            label: q.label,
+        })
+        .collect();
+
+    let subfolder_name = hit
+        .map(|h| format!("{} ({})", h.title, h.year))
+        .unwrap_or_default();
+
+    Ok(AddMovieOptions {
+        libraries,
+        selected_folder,
+        subfolder_name,
+        monitored,
+        any_quality_selected: default_quality.is_empty(),
+        qualities,
+    })
+}
+
 pub(super) async fn action(
     State(state): State<WebState>,
     headers: HeaderMap,
     Form(fields): Form<Vec<(String, String)>>,
 ) -> Response {
+    let is_modal = headers.get("x-movie-modal").and_then(|v| v.to_str().ok()) == Some("1");
     let Some((sid, sess)) = state.validate_session(&headers) else {
         return Redirect::to("/login").into_response();
     };
     if !verify_csrf(&fields, &sess.csrf_token) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    match review(&state, &sid, &sess, &fields).await {
+    match review(&state, &sid, &sess, &fields, is_modal).await {
         Ok(response) => response,
         Err(err) => {
             let msg = err.to_string();
+            if is_modal {
+                return security_headers_html(StatusCode::BAD_REQUEST, modal_error(&msg));
+            }
             let html = card_error(
                 "section",
                 "Could not match movie",
@@ -180,6 +314,7 @@ async fn review(
     sid: &str,
     sess: &SessionEntry,
     fields: &[(String, String)],
+    is_modal: bool,
 ) -> Result<Response> {
     let get = |key| form_value(fields, key);
     if let Some(token) = get("confirm") {
@@ -193,7 +328,17 @@ async fn review(
                 Some(session.pending.remove(index))
             })
             .context("Preview expired. Search again.")?;
-        return apply(state, pending).await;
+        let opts = ConfirmOptions {
+            library: get("library").filter(|s| !s.is_empty()),
+            monitored: get("monitored").and_then(|v| match v.as_str() {
+                "true" => Some(true),
+                "false" => Some(false),
+                _ => None,
+            }),
+            quality_cutoff: get("quality_cutoff"),
+            search_missing: get("search_missing").as_deref() == Some("true"),
+        };
+        return apply(state, pending, opts).await;
     }
     let plugin = get("plugin").context("Missing plugin")?;
     let file = get("file").map(|v| v.parse::<i64>()).transpose()?;
@@ -328,6 +473,34 @@ async fn review(
             _ => "Add movie to library",
         };
         let token = pending.token.clone();
+        let is_new_movie = pending.target.is_none();
+        let modal_data = if is_modal {
+            let (title, year, tmdb_id) = if let Some(ref h) = pending.hit {
+                (h.title.clone(), Some(h.year), Some(h.id))
+            } else if let Some(ref t) = pending.target {
+                let y = pending.properties["year"].as_i64();
+                let tid = pending.properties["tmdb_id"]
+                    .as_str()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .or_else(|| pending.properties["tmdb_id"].as_u64());
+                (t.title.clone(), y, tid)
+            } else {
+                (label.clone(), None, None)
+            };
+            let release_date = pending.properties["release_date"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let runtime_minutes = runtime.filter(|r| *r > 0);
+            let add_options = if is_new_movie {
+                Some(build_add_options(state, &plugin, pending.hit.as_ref()).await?)
+            } else {
+                None
+            };
+            Some((title, year, tmdb_id, release_date, runtime_minutes, add_options))
+        } else {
+            None
+        };
         let mut sessions = state
             .sessions
             .write()
@@ -337,6 +510,33 @@ async fn review(
             session.pending.remove(0);
         }
         session.pending.push(pending);
+        if let Some((title, year, tmdb_id, release_date, runtime_minutes, add_options)) =
+            modal_data
+        {
+            let submit_label = if is_new_movie {
+                "Add Movie"
+            } else {
+                "Confirm match"
+            };
+            let html = MovieAddModalTemplate {
+                title,
+                year,
+                poster_html,
+                overview,
+                runtime_minutes,
+                release_date,
+                tmdb_id,
+                existing_title,
+                add_options,
+                action_label,
+                submit_label,
+                csrf,
+                token,
+            }
+            .render()
+            .expect("render movie add modal");
+            return Ok(security_headers_html(StatusCode::OK, html));
+        }
         MatchMode::Preview(MatchPreview {
             label,
             poster_html,
@@ -415,7 +615,7 @@ async fn review(
     ))
 }
 
-async fn apply(state: &WebState, p: Pending) -> Result<Response> {
+async fn apply(state: &WebState, p: Pending, opts: ConfirmOptions) -> Result<Response> {
     if let Some(file) = p.file {
         ensure!(
             state
@@ -457,25 +657,64 @@ async fn apply(state: &WebState, p: Pending) -> Result<Response> {
                 )
                 .await?
         } else {
-            let monitored = state
-                .api
-                .summary()
-                .await?
-                .catalogs
-                .into_iter()
-                .find(|c| c.slug == p.plugin)
-                .context("Library unavailable")?
-                .monitored;
-            state
+            let target_plugin = if let Some(ref lib) = opts.library {
+                ensure!(
+                    catalog::schemas(state)
+                        .await?
+                        .iter()
+                        .any(|c| c.name == *lib && c.schema.media_type == "movie"),
+                    "Unknown movie library"
+                );
+                lib.clone()
+            } else {
+                p.plugin.clone()
+            };
+            let monitored = match opts.monitored {
+                Some(m) => m,
+                None => state
+                    .api
+                    .summary()
+                    .await?
+                    .catalogs
+                    .into_iter()
+                    .find(|c| c.slug == target_plugin)
+                    .context("Library unavailable")?
+                    .monitored,
+            };
+            if let Some(q) = opts.quality_cutoff {
+                if q.is_empty() {
+                    properties["quality_cutoff"] = Value::String(String::new());
+                } else {
+                    let valid = catalog::schemas(state)
+                        .await?
+                        .into_iter()
+                        .find(|c| c.name == target_plugin && c.schema.media_type == "movie")
+                        .context("Library unavailable")?
+                        .schema
+                        .qualities
+                        .iter()
+                        .any(|qd| qd.label == q);
+                    ensure!(valid, "Invalid quality cutoff");
+                    properties["quality_cutoff"] = Value::String(q);
+                }
+            }
+            let created = state
                 .api
                 .create_media(&CreateMediaRequest {
-                    plugin_name: p.plugin,
+                    plugin_name: target_plugin,
                     title: hit.title,
                     monitored,
                     properties,
                     enrich: false,
                 })
-                .await?
+                .await?;
+            if opts.search_missing {
+                let api = state.api.clone();
+                tokio::spawn(async move {
+                    let _ = api.poll_feeds().await;
+                });
+            }
+            created
         }
     } else {
         p.target.context("Missing movie")?

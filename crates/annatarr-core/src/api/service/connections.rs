@@ -385,7 +385,7 @@ impl ApiService {
                 let entry = Saved { spec, key };
                 if !save || entry.spec.enabled {
                     if let Err(message) = self.test_connection(&entry, &mut reply).await {
-                        return fail(message);
+                        return fail(&message);
                     }
                 }
                 if !save {
@@ -408,34 +408,35 @@ impl ApiService {
         &self,
         entry: &Saved,
         _reply: &mut Reply,
-    ) -> std::result::Result<(), &'static str> {
+    ) -> std::result::Result<(), String> {
         if entry.spec.is_sab() {
             #[cfg(feature = "sabnzbd")]
             {
                 let client = entry
                     .client(&self.config.app.plugins_dir())
-                    .map_err(|_| "Cannot initialize SABnzbd.")?;
-                client.queue().await.map_err(
-                    |_| "Cannot read the SABnzbd queue. Check the base URL and full API key.",
-                )?;
+                    .map_err(|_| "Cannot initialize SABnzbd.".to_owned())?;
+                client.queue().await.map_err(|_| {
+                    "Cannot read the SABnzbd queue. Check the base URL and full API key.".to_owned()
+                })?;
                 return Ok(());
             }
             #[cfg(not(feature = "sabnzbd"))]
-            return Err("SABnzbd support is disabled in this daemon.");
+            return Err("SABnzbd support is disabled in this daemon.".into());
         }
         if entry.spec.is_qbit() {
             #[cfg(feature = "qbittorrent")]
             {
                 let client = entry
                     .qbit_client(&self.config.app.plugins_dir())
-                    .map_err(|_| "Cannot initialize qBittorrent.")?;
-                client.queue().await.map_err(
-                    |_| "Cannot read the qBittorrent queue. Check the base URL, username, and password.",
-                )?;
+                    .map_err(|_| "Cannot initialize qBittorrent.".to_owned())?;
+                client.queue().await.map_err(|_| {
+                    "Cannot read the qBittorrent queue. Check the base URL, username, and password."
+                        .to_owned()
+                })?;
                 return Ok(());
             }
             #[cfg(not(feature = "qbittorrent"))]
-            return Err("qBittorrent support is disabled in this daemon.");
+            return Err("qBittorrent support is disabled in this daemon.".into());
         }
         if entry.spec.is_rss() {
             let s = &entry.spec;
@@ -444,8 +445,8 @@ impl ApiService {
                 .fetcher
                 .fetch_feed(&s.name, &s.url)
                 .await
-                .map_err(|_| error)?;
-            crate::feeds::parse_feed_bytes(&s.name, &xml).map_err(|_| error)?;
+                .map_err(|_| error.to_owned())?;
+            crate::feeds::parse_feed_bytes(&s.name, &xml).map_err(|_| error.to_owned())?;
             return Ok(());
         }
         #[cfg(feature = "torznab")]
@@ -458,15 +459,35 @@ impl ApiService {
             let s = &entry.spec;
             let error =
                 "Could not verify indexer capabilities. Check the HTTPS API endpoint and key.";
-            let url = build_torznab_url(&s.url, "caps", key.as_ref()).map_err(|_| error)?;
-            let xml = self
-                .fetcher
-                .fetch_feed(&s.name, &url)
-                .await
-                .map_err(|_| error)?;
-            let caps = parse_torznab_caps(&xml).map_err(|_| error)?;
+            let url =
+                build_torznab_url(&s.url, "caps", key.as_ref()).map_err(|_| error.to_owned())?;
+            let xml = match self.fetcher.fetch_feed(&s.name, &url).await {
+                Ok(xml) => xml,
+                Err(err) => {
+                    tracing::warn!(
+                        indexer = %s.name,
+                        error = %self.fetcher.redact_str(&err.to_string()),
+                        "indexer caps fetch failed"
+                    );
+                    return Err(error.into());
+                }
+            };
+            if let Some((code, desc)) = parse_torznab_error(&xml) {
+                tracing::warn!(
+                    indexer = %s.name,
+                    code = %code,
+                    description = %self.fetcher.redact_str(&desc),
+                    "indexer returned API error for caps"
+                );
+                return Err(self.format_torznab_error(
+                    "Indexer rejected the capabilities request",
+                    &code,
+                    &desc,
+                ));
+            }
+            let caps = parse_torznab_caps(&xml).map_err(|_| error.to_owned())?;
             if !caps.search_available {
-                return Err(error);
+                return Err(error.into());
             }
             _reply.categories = caps
                 .categories
@@ -474,21 +495,85 @@ impl ApiService {
                 .take(150)
                 .map(|c| (c.id, c.name))
                 .collect();
-            let url = build_torznab_url(&s.url, "search", key.as_ref()).map_err(|_| error)?;
-            let xml = self
+            let url =
+                build_torznab_url(&s.url, "search", key.as_ref()).map_err(|_| error.to_owned())?;
+            let xml = match self
                 .fetcher
                 .fetch_feed(&s.name, &format!("{url}&limit=1"))
                 .await
-                .map_err(|_| error)?;
-            if !xml.windows(4).any(|v| v == b"<rss")
-                || crate::feeds::parse_feed_bytes(&s.name, &xml).is_err()
             {
-                return Err("Indexer rejected the search. Check the API key and account limits.");
+                Ok(xml) => xml,
+                Err(err) => {
+                    tracing::warn!(
+                        indexer = %s.name,
+                        error = %self.fetcher.redact_str(&err.to_string()),
+                        "indexer search test fetch failed"
+                    );
+                    return Err(error.into());
+                }
+            };
+            if let Some((code, desc)) = parse_torznab_error(&xml) {
+                tracing::warn!(
+                    indexer = %s.name,
+                    code = %code,
+                    description = %self.fetcher.redact_str(&desc),
+                    "indexer returned API error during connection test"
+                );
+                return Err(self.format_torznab_error("Indexer rejected the search", &code, &desc));
+            }
+            if !xml.windows(4).any(|v| v == b"<rss") {
+                let preview = self.sanitize_text(&String::from_utf8_lossy(&xml), 200);
+                tracing::warn!(
+                    indexer = %s.name,
+                    bytes = xml.len(),
+                    preview = %preview,
+                    "indexer search test returned non-RSS response"
+                );
+                return Err(
+                    "Indexer returned a non-RSS response. Check the API key, endpoint URL, and account limits."
+                        .into(),
+                );
+            }
+            if let Err(parse_err) = crate::feeds::parse_feed_bytes(&s.name, &xml) {
+                let preview = self.sanitize_text(&String::from_utf8_lossy(&xml), 200);
+                let redacted_err = self.sanitize_text(&parse_err.to_string(), 200);
+                tracing::warn!(
+                    indexer = %s.name,
+                    error = %redacted_err,
+                    preview = %preview,
+                    "indexer search test returned unparseable RSS"
+                );
+                return Err(format!("Indexer returned invalid RSS XML: {redacted_err}"));
             }
             Ok(())
         }
         #[cfg(not(feature = "torznab"))]
-        Err("Indexer support is disabled in this daemon.")
+        Err("Indexer support is disabled in this daemon.".into())
+    }
+
+    #[cfg(feature = "torznab")]
+    fn sanitize_text(&self, raw: &str, max_chars: usize) -> String {
+        let redacted = self.fetcher.redact_str(raw);
+        let normalized: String = redacted
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        normalized.chars().take(max_chars).collect()
+    }
+
+    #[cfg(feature = "torznab")]
+    fn format_torznab_error(&self, prefix: &str, code: &str, desc: &str) -> String {
+        let code = self.sanitize_text(code, 32);
+        let desc = self.sanitize_text(desc, 200);
+        match (code.is_empty(), desc.is_empty()) {
+            (false, false) => format!("{prefix} (error {code}: {desc})."),
+            (true, false) => format!("{prefix} ({desc})."),
+            (false, true) => format!("{prefix} (error {code})."),
+            (true, true) => format!("{prefix}. Check the API key and account limits."),
+        }
     }
 }
 

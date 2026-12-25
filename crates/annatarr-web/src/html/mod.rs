@@ -43,6 +43,10 @@ pub(crate) fn routes() -> Router<WebState> {
     let router = router.merge(search::routes());
     router
         .route("/static/plugin-updates.js", get(async || javascript(include_str!("plugin-updates.js"))))
+        .route(
+            "/static/movie-add-modal.js",
+            get(async || javascript(include_str!("movie-add-modal.js"))),
+        )
         .route("/static/history.js", get(async || javascript(include_str!("history.js"))))
         .route(
             "/static/loader.js",

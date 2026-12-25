@@ -41,6 +41,15 @@ fn slug(name: &str) -> String {
         .to_ascii_lowercase()
 }
 
+fn catalog_slug(name: &str, plugin: &str) -> String {
+    let key = slug(name);
+    if key.is_empty() || key.eq_ignore_ascii_case(plugin) {
+        format!("library-{}", hex::encode(plugin))
+    } else {
+        key
+    }
+}
+
 impl Database {
     pub async fn file_catalog(&self, file: &crate::db::LibraryFileRow) -> Result<Catalog> {
         if let Some(row)=sqlx::query_as("SELECT c.* FROM catalogs c JOIN libraries l ON l.catalog_id=c.id WHERE l.path=? AND l.plugin_name=?").bind(&file.library_path).bind(&file.plugin_name).fetch_optional(self.pool()).await?{return Ok(row)}
@@ -57,30 +66,49 @@ impl Database {
         {
             return Ok(c);
         }
-        let name = match plugin {
+        let base_name = match plugin {
             "kino" | "movie-plugin" => "Movies",
             "saga" | "show-plugin" => "TV Shows",
             _ => display,
-        };
-        let key = slug(name);
-        let key = if key.is_empty() || key == plugin {
-            format!("library-{}", hex::encode(plugin))
+        }
+        .trim();
+        let base_name = if base_name.is_empty() {
+            plugin
         } else {
-            key
+            base_name
         };
-        sqlx::query(
-            "INSERT OR IGNORE INTO catalogs(plugin_name,name,slug,is_default) VALUES(?,?,?,1)",
-        )
-        .bind(plugin)
-        .bind(name)
-        .bind(key)
-        .execute(self.pool())
-        .await?;
-        sqlx::query_as("SELECT * FROM catalogs WHERE plugin_name=? AND is_default=1")
+        let base_slug = catalog_slug(base_name, plugin);
+
+        let mut candidates = vec![(base_name.to_owned(), base_slug.clone())];
+        if !base_name.eq_ignore_ascii_case(plugin) {
+            let qualified = format!("{base_name} ({plugin})");
+            candidates.push((qualified.clone(), catalog_slug(&qualified, plugin)));
+        }
+        for n in 2..=100 {
+            candidates.push((format!("{base_name} {n}"), format!("{base_slug}-{n}")));
+        }
+        let encoded = hex::encode(plugin);
+        candidates.push((format!("Library {encoded}"), format!("library-{encoded}")));
+
+        for (name, key) in candidates {
+            sqlx::query(
+                "INSERT OR IGNORE INTO catalogs(plugin_name,name,slug,is_default) VALUES(?,?,?,1)",
+            )
             .bind(plugin)
-            .fetch_one(self.pool())
-            .await
-            .context("Default library name is already taken")
+            .bind(name)
+            .bind(key)
+            .execute(self.pool())
+            .await?;
+            if let Some(c) =
+                sqlx::query_as("SELECT * FROM catalogs WHERE plugin_name=? AND is_default=1")
+                    .bind(plugin)
+                    .fetch_optional(self.pool())
+                    .await?
+            {
+                return Ok(c);
+            }
+        }
+        anyhow::bail!("Default library name is already taken")
     }
 
     pub async fn catalogs(&self, plugins: &[LoadedPlugin]) -> Result<Vec<Catalog>> {
@@ -206,6 +234,55 @@ mod tests {
                 .await?
                 .is_empty()
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn default_catalog_disambiguates_taken_name_and_slug() -> Result<()> {
+        let db = Database::open_in_memory().await?;
+
+        // Legacy movie-plugin already owns "Movies" / "movies".
+        let legacy_movies = db.default_catalog("movie-plugin", "Movies").await?;
+        assert_eq!(legacy_movies.name, "Movies");
+        assert_eq!(legacy_movies.slug, "movies");
+
+        let kino = db.default_catalog("kino", "Movies").await?;
+        assert!(kino.is_default);
+        assert_eq!(kino.plugin_name, "kino");
+        assert_eq!(kino.name, "Movies (kino)");
+        assert_eq!(kino.slug, "movies-kino");
+
+        // Idempotent on repeat calls.
+        let kino_again = db.default_catalog("kino", "Movies").await?;
+        assert_eq!(kino_again.id, kino.id);
+        assert_eq!(kino_again.name, kino.name);
+        assert_eq!(kino_again.slug, kino.slug);
+
+        // Both "TV Shows" / "tv-shows" and "TV Shows (saga)" / "tv-shows-saga" are taken.
+        db.default_catalog("show-plugin", "TV Shows").await?;
+        sqlx::query(
+            "INSERT INTO catalogs(plugin_name,name,slug) VALUES('other','TV Shows (saga)','tv-shows-saga')",
+        )
+        .execute(db.pool())
+        .await?;
+        let saga = db.default_catalog("saga", "TV Shows").await?;
+        assert!(saga.is_default);
+        assert_eq!(saga.plugin_name, "saga");
+        assert_eq!(saga.name, "TV Shows 2");
+        assert_eq!(saga.slug, "tv-shows-2");
+
+        // Different name, same slug collision.
+        sqlx::query(
+            "INSERT INTO catalogs(plugin_name,name,slug) VALUES('other','Books!','books')",
+        )
+        .execute(db.pool())
+        .await?;
+        let books = db.default_catalog("books-plugin", "Books").await?;
+        assert!(books.is_default);
+        assert_eq!(books.plugin_name, "books-plugin");
+        assert_eq!(books.name, "Books (books-plugin)");
+        assert_eq!(books.slug, "books-books-plugin");
+
         Ok(())
     }
 }

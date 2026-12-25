@@ -44,8 +44,8 @@ use axum::routing::get;
 use constant_time_eq::constant_time_eq;
 use rand::RngCore;
 
-/// Only the integrity-pinned history controls script is allowed by default.
-pub const STRICT_CSP: &str = "default-src 'self'; script-src 'sha256-aIlWCOf8wYkCye96F/TdxoMRIGcdxH5ca0YHZ9I7ODU=' 'sha256-pcjwUKMLtMDq7JoH8FpqNxjRoIg4WhNfSmtccVum+3E='; style-src 'self'; img-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
+/// Only integrity-pinned UI scripts are allowed by default.
+pub const STRICT_CSP: &str = "default-src 'self'; script-src 'sha256-aIlWCOf8wYkCye96F/TdxoMRIGcdxH5ca0YHZ9I7ODU=' 'sha256-pcjwUKMLtMDq7JoH8FpqNxjRoIg4WhNfSmtccVum+3E=' 'sha256-YmzZ2i8eG3WHyMJ+4ASXgHkN4W4fHznmoGcG8DgS9sk='; style-src 'self'; img-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
 
 const SESSION_COOKIE_NAME: &str = "annatarr_session";
 const SESSION_TTL: Duration = Duration::from_secs(12 * 3600);
@@ -2998,6 +2998,164 @@ mod tests {
         assert!(html.contains("438631"));
         assert!(html.contains("841"));
         assert!(html.contains("Preview &amp; add"));
+        assert!(html.contains("/static/movie-add-modal.js"));
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn movie_match_modal_preview_and_confirm_with_options() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut cfg = Config::default();
+        cfg.plugins = vec![PluginConfig {
+            name: "kino".to_owned(),
+            path: root.join("plugins/kino/kino.wasm"),
+            enabled: true,
+            settings: Default::default(),
+            grants: PluginGrantsConfig {
+                proxy_url: None,
+                http_hosts: vec!["api.themoviedb.org".to_owned()],
+                credentials: BTreeMap::new(),
+            },
+        }];
+        let db = Database::open_in_memory().await.expect("in-memory db");
+        let ctx = AppContext::with_database(cfg, db)
+            .await
+            .expect("app context with kino plugin");
+        let app = router_for_context(&ctx);
+        let (cookie, csrf) = login_and_get_cookie_and_csrf(&app, "/libraries").await;
+
+        let choice = percent_encoding::utf8_percent_encode(
+            r#"{"id":438631,"title":"Dune","year":2021}"#,
+            percent_encoding::NON_ALPHANUMERIC,
+        );
+        let preview_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/movies/match")
+                    .header(COOKIE, &cookie)
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header("X-Movie-Modal", "1")
+                    .body(axum::body::Body::from(format!(
+                        "_csrf={csrf}&plugin=movies&choice={choice}"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(preview_resp.status(), StatusCode::OK);
+        let preview = String::from_utf8(
+            preview_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(!preview.contains("<!doctype html>"));
+        assert!(preview.contains(r#"class="movie-add-modal-content""#));
+        assert!(preview.contains("Dune"));
+        assert!(preview.contains("(2021)"));
+        assert!(preview.contains("&#60;Arrakis&#62;"));
+        assert!(preview.contains(r#"name="library""#));
+        assert!(preview.contains(r#"name="monitored""#));
+        assert!(preview.contains(r#"name="quality_cutoff""#));
+        assert!(preview.contains(r#"name="search_missing""#));
+        assert!(preview.contains("Add Movie"));
+        assert!(preview.contains("1080p-bluray"));
+
+        let token = preview
+            .split_once(r#"name="confirm" value=""#)
+            .unwrap()
+            .1
+            .split('"')
+            .next()
+            .unwrap();
+        let confirm_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/movies/match")
+                    .header(COOKIE, &cookie)
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(axum::body::Body::from(format!(
+                        "_csrf={csrf}&confirm={token}&monitored=false&quality_cutoff=1080p-bluray"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(confirm_resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            confirm_resp
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok()),
+            Some("/library/movies/title/dune")
+        );
+
+        let items = ctx.db.list_media_items(None).await.unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "Dune");
+        assert_eq!(items[0].monitored, 0);
+        let props: serde_json::Value = serde_json::from_str(&items[0].properties_json).unwrap();
+        assert_eq!(props["quality_cutoff"], "1080p-bluray");
+    }
+
+    #[tokio::test]
+    async fn movie_add_modal_script_matches_csp_and_sri() {
+        let app = setup_web_app().await;
+        let script_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/static/movie-add-modal.js")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(script_resp.status(), StatusCode::OK);
+        let script_bytes = script_resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(!script_bytes.is_empty());
+
+        let (cookie, _) = login_and_get_cookie_and_csrf(&app, "/libraries").await;
+        let find_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/find?q=Dune")
+                    .header(COOKIE, &cookie)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(find_resp.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            find_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        let integrity = html
+            .split_once(r#"<script defer src="/static/movie-add-modal.js" integrity=""#)
+            .expect("find page must include movie-add-modal.js with integrity")
+            .1
+            .split('"')
+            .next()
+            .unwrap();
+        assert!(integrity.starts_with("sha256-"));
+        assert!(
+            STRICT_CSP.contains(&format!("'{integrity}'")),
+            "STRICT_CSP must pin {integrity}"
+        );
     }
 }

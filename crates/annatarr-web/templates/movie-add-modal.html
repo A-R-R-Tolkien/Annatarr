@@ -1,0 +1,66 @@
+<div class="movie-add-modal-content">
+  <div class="dialog-bar">
+    <h2 id="movie-add-title">{{ title }}{% if let Some(y) = year %} <span class="movie-add-year">({{ y }})</span>{% endif %}</h2>
+    <button type="button" class="dialog-close" aria-label="Close">×</button>
+  </div>
+  <form class="movie-add-form" method="post" action="/movies/match">
+    <input type="hidden" name="_csrf" value="{{ csrf }}">
+    <div class="movie-add-body">
+      <div class="movie-add-poster">
+        {% if let Some(img) = poster_html %}{{ img|safe }}{% else %}<span class="art preview-poster empty"></span>{% endif %}
+      </div>
+      <div class="movie-add-details">
+        {% if let Some(text) = overview %}<p class="movie-add-overview">{{ text }}</p>{% endif %}
+        {% if runtime_minutes.is_some() || release_date.is_some() || tmdb_id.is_some() %}
+        <p class="movie-add-meta">
+          {% if let Some(mins) = runtime_minutes %}{{ mins }} min{% endif %}{% if runtime_minutes.is_some() && (release_date.is_some() || tmdb_id.is_some()) %} · {% endif %}{% if let Some(date) = release_date %}{{ date }}{% endif %}{% if release_date.is_some() && tmdb_id.is_some() %} · {% endif %}{% if let Some(id) = tmdb_id %}TMDB #{{ id }}{% endif %}
+        </p>
+        {% endif %}
+        {% if let Some(existing) = existing_title %}
+        <p class="provider-message">Existing library entry · {{ existing }}. {{ action_label }}.</p>
+        {% endif %}
+        {% if let Some(opts) = add_options %}
+        <div class="movie-add-fields">
+          <div class="field-row">
+            <label for="add-movie-library">Root Folder</label>
+            <div>
+              <select id="add-movie-library" name="library" data-subfolder="{{ opts.subfolder_name }}">
+                {% for lib in opts.libraries %}
+                <option value="{{ lib.slug }}" data-folder="{{ lib.folder }}"{% if lib.selected %} selected{% endif %}>{{ lib.option_label }}</option>
+                {% endfor %}
+              </select>
+              <p class="field-hint" id="add-movie-folder-hint">{% if let Some(folder) = opts.selected_folder %}{% if !opts.subfolder_name.is_empty() %}<code>{{ folder }}/{{ opts.subfolder_name }}</code> subfolder will be created automatically{% else %}Root folder: <code>{{ folder }}</code>{% endif %}{% else %}No root folder configured for this library yet{% endif %}</p>
+            </div>
+          </div>
+          <div class="field-row">
+            <label for="add-movie-monitor">Monitor</label>
+            <select id="add-movie-monitor" name="monitored">
+              <option value="true"{% if opts.monitored %} selected{% endif %}>Monitored</option>
+              <option value="false"{% if !opts.monitored %} selected{% endif %}>Unmonitored</option>
+            </select>
+          </div>
+          <div class="field-row">
+            <label for="add-movie-quality">Quality Cutoff</label>
+            <select id="add-movie-quality" name="quality_cutoff">
+              <option value=""{% if opts.any_quality_selected %} selected{% endif %}>Any</option>
+              {% for q in opts.qualities %}
+              <option value="{{ q.label }}"{% if q.selected %} selected{% endif %}>{{ q.label }}</option>
+              {% endfor %}
+            </select>
+          </div>
+        </div>
+        {% endif %}
+      </div>
+    </div>
+    <div class="dialog-buttons movie-add-footer">
+      {% if add_options.is_some() %}
+      <label class="movie-add-search-toggle">
+        <input type="checkbox" name="search_missing" value="true" checked>
+        Start search for missing movie
+      </label>
+      {% endif %}
+      <button type="button" class="secondary dialog-close">Cancel</button>
+      <button type="submit" name="confirm" value="{{ token }}">{{ submit_label }}</button>
+    </div>
+  </form>
+</div>

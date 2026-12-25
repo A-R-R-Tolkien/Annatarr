@@ -295,6 +295,41 @@ pub mod torznab {
         Ok(caps)
     }
 
+    /// Parses a Torznab/Newznab `<error code="..." description="..."/>` XML payload.
+    /// Returns `Some((code, description))` if the root XML element is `<error>`.
+    pub fn parse_torznab_error(xml: &[u8]) -> Option<(String, String)> {
+        let mut reader = Reader::from_reader(xml);
+        reader.config_mut().trim_text(true);
+        let mut buf = Vec::new();
+
+        loop {
+            match reader.read_event_into(&mut buf) {
+                Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
+                    if !e.name().as_ref().eq_ignore_ascii_case(b"error") {
+                        return None;
+                    }
+                    let mut code = String::new();
+                    let mut description = String::new();
+                    for attr in e.attributes().flatten() {
+                        let val = attr
+                            .unescape_value()
+                            .map(|s| s.into_owned())
+                            .unwrap_or_else(|_| String::from_utf8_lossy(&attr.value).into_owned());
+                        match attr.key.as_ref() {
+                            b"code" => code = val,
+                            b"description" => description = val,
+                            _ => {}
+                        }
+                    }
+                    return Some((code, description));
+                }
+                Ok(Event::Eof) | Err(_) => return None,
+                _ => {}
+            }
+            buf.clear();
+        }
+    }
+
     fn attr_yes(e: &quick_xml::events::BytesStart<'_>) -> bool {
         e.attributes().flatten().any(|a| {
             a.key.as_ref() == b"available"
@@ -440,5 +475,28 @@ mod tests {
             items[0].title,
             "Dune.2021.2160p.UHD.BluRay.REMUX.HEVC-FraMeSToR"
         );
+    }
+
+    #[cfg(feature = "torznab")]
+    #[test]
+    fn parses_torznab_error_payloads() {
+        let self_closing = br#"<error code="100" description="Incorrect user credentials"/>"#;
+        assert_eq!(
+            torznab::parse_torznab_error(self_closing),
+            Some(("100".into(), "Incorrect user credentials".into()))
+        );
+
+        let with_decl = br#"<?xml version="1.0" encoding="UTF-8"?>
+<error code="500" description="Request limit reached"></error>"#;
+        assert_eq!(
+            torznab::parse_torznab_error(with_decl),
+            Some(("500".into(), "Request limit reached".into()))
+        );
+
+        let caps_xml = include_bytes!("../../../../tests/fixtures/torznab_caps.xml");
+        assert_eq!(torznab::parse_torznab_error(caps_xml), None);
+
+        let search_xml = include_bytes!("../../../../tests/fixtures/torznab_search.xml");
+        assert_eq!(torznab::parse_torznab_error(search_xml), None);
     }
 }
