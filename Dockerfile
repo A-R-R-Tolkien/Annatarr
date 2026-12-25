@@ -5,7 +5,7 @@ COPY . .
 RUN cargo build --locked --release -p annatarr -p annatarr-web \
     && target/release/annatarr --config container/config.toml config validate \
     && target/release/annatarr-web --help >/dev/null \
-    && mkdir /data /media /config && cp container/config.toml /config/
+    && mkdir -p /data /media /config && cp container/config.toml /config/
 
 FROM scratch AS binaries
 COPY --from=builder /src/target/release/annatarr /src/target/release/annatarr-web /
