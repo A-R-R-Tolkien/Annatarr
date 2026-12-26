@@ -13,6 +13,9 @@ use tokio::sync::mpsc;
 
 use crate::clients::{ClientItem, ClientReader};
 use crate::config::{Config, LibraryConfig};
+pub use crate::db::{
+    AddCollectionItemRequest, CollectionRecord, CreateCollectionRequest, UpdateCollectionRequest,
+};
 use crate::db::{
     CandidateRow, Database, DefinitionRow, FileEventRow, GrabRow, LibraryView, MediaItemRow,
     ReleaseRow,
@@ -1054,6 +1057,98 @@ impl ApiService {
                 match self.import_library(id).await {
                     Ok(res) => ApiResponse::json(200, &res),
                     Err(e) => ApiResponse::err(400, e.to_string()),
+                }
+            }
+            ("GET", p) if p.starts_with("/api/v1/libraries/") && p.ends_with("/collections") => {
+                let slug = p
+                    .trim_start_matches("/api/v1/libraries/")
+                    .trim_end_matches("/collections");
+                if slug.is_empty() || slug.contains('/') {
+                    return ApiResponse::err(400, "invalid library slug");
+                }
+                match self.db.list_collections(slug).await {
+                    Ok(items) => ApiResponse::json(200, &items),
+                    Err(e) => ApiResponse::err(500, e.to_string()),
+                }
+            }
+            ("POST", p) if p.starts_with("/api/v1/libraries/") && p.ends_with("/collections") => {
+                let slug = p
+                    .trim_start_matches("/api/v1/libraries/")
+                    .trim_end_matches("/collections");
+                if slug.is_empty() || slug.contains('/') {
+                    return ApiResponse::err(400, "invalid library slug");
+                }
+                let mut req: CreateCollectionRequest = match serde_json::from_slice(body) {
+                    Ok(v) => v,
+                    Err(e) => return ApiResponse::err(400, format!("invalid JSON: {e}")),
+                };
+                req.library_slug = slug.to_owned();
+                match self.db.create_collection(&req).await {
+                    Ok(rec) => ApiResponse::json(201, &rec),
+                    Err(e) => ApiResponse::err(400, e.to_string()),
+                }
+            }
+            ("POST", p) if p.starts_with("/api/v1/collections/") && p.ends_with("/items") => {
+                let id_str = p
+                    .trim_start_matches("/api/v1/collections/")
+                    .trim_end_matches("/items");
+                let Ok(id) = id_str.parse::<i64>() else {
+                    return ApiResponse::err(400, "invalid collection id");
+                };
+                let req: AddCollectionItemRequest = match serde_json::from_slice(body) {
+                    Ok(v) => v,
+                    Err(e) => return ApiResponse::err(400, format!("invalid JSON: {e}")),
+                };
+                match self.db.get_collection(id).await {
+                    Ok(None) => return ApiResponse::err(404, "collection not found"),
+                    Err(e) => return ApiResponse::err(500, e.to_string()),
+                    Ok(Some(_)) => {}
+                }
+                match self.db.add_collection_item(id, req.media_id).await {
+                    Ok(()) => ApiResponse::json(200, &serde_json::json!({"added": true})),
+                    Err(e) => ApiResponse::err(400, e.to_string()),
+                }
+            }
+            ("DELETE", p)
+                if p.starts_with("/api/v1/collections/") && p.contains("/items/") =>
+            {
+                let rest = p.trim_start_matches("/api/v1/collections/");
+                let Some((id_str, media_str)) = rest.split_once("/items/") else {
+                    return ApiResponse::err(400, "invalid collection item path");
+                };
+                let (Ok(id), Ok(media_id)) = (id_str.parse::<i64>(), media_str.parse::<i64>())
+                else {
+                    return ApiResponse::err(400, "invalid collection or media id");
+                };
+                match self.db.remove_collection_item(id, media_id).await {
+                    Ok(()) => ApiResponse::json(200, &serde_json::json!({"removed": true})),
+                    Err(e) => ApiResponse::err(500, e.to_string()),
+                }
+            }
+            ("PATCH", p) if p.starts_with("/api/v1/collections/") => {
+                let id_str = p.trim_start_matches("/api/v1/collections/");
+                let Ok(id) = id_str.parse::<i64>() else {
+                    return ApiResponse::err(400, "invalid collection id");
+                };
+                let req: UpdateCollectionRequest = match serde_json::from_slice(body) {
+                    Ok(v) => v,
+                    Err(e) => return ApiResponse::err(400, format!("invalid JSON: {e}")),
+                };
+                match self.db.update_collection(id, &req).await {
+                    Ok(Some(rec)) => ApiResponse::json(200, &rec),
+                    Ok(None) => ApiResponse::err(404, "collection not found"),
+                    Err(e) => ApiResponse::err(400, e.to_string()),
+                }
+            }
+            ("DELETE", p) if p.starts_with("/api/v1/collections/") => {
+                let id_str = p.trim_start_matches("/api/v1/collections/");
+                let Ok(id) = id_str.parse::<i64>() else {
+                    return ApiResponse::err(400, "invalid collection id");
+                };
+                match self.db.delete_collection(id).await {
+                    Ok(true) => ApiResponse::json(200, &serde_json::json!({"deleted": true})),
+                    Ok(false) => ApiResponse::err(404, "collection not found"),
+                    Err(e) => ApiResponse::err(500, e.to_string()),
                 }
             }
             ("DELETE", p) if p.starts_with("/api/v1/libraries/") => {

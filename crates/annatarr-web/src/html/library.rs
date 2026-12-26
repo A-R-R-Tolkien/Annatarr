@@ -248,6 +248,26 @@ pub(super) async fn find_page(
 pub(super) struct LibraryQuery {
     view: Option<String>,
     q: Option<String>,
+    #[serde(default)]
+    filter: Option<String>,
+    #[serde(default)]
+    sort: Option<String>,
+    #[serde(default)]
+    dir: Option<String>,
+}
+
+pub(super) struct LibOption {
+    pub(super) label: &'static str,
+    pub(super) href: String,
+    pub(super) active: bool,
+}
+
+pub(super) struct LibraryFooter {
+    pub(super) total_items: usize,
+    pub(super) total_files: usize,
+    pub(super) monitored_count: usize,
+    pub(super) unmonitored_count: usize,
+    pub(super) total_size: String,
 }
 
 struct LibraryTableRow {
@@ -281,6 +301,136 @@ struct LibraryPageTemplate<'a> {
     enrich_enabled: bool,
     csrf: &'a str,
     collection: LibraryCollection<'a>,
+    subtitle_summary: String,
+    add_href: String,
+    active_filter: &'static str,
+    active_sort: &'static str,
+    active_dir: &'static str,
+    active_filter_label: &'static str,
+    filter_is_active: bool,
+    filter_options: Vec<LibOption>,
+    active_sort_label: &'static str,
+    sort_dir_icon: &'static str,
+    sort_options: Vec<LibOption>,
+    az_letters: Vec<String>,
+    footer: LibraryFooter,
+    has_items: bool,
+}
+
+struct EnrichedLibraryItem<'a> {
+    item: &'a MediaItemRow,
+    props: serde_json::Value,
+    has_files: bool,
+    size_bytes: i64,
+    in_queue: bool,
+    monitored: bool,
+    status_kind: &'static str,
+    status_label: &'static str,
+    status_rank: u8,
+    year_num: i64,
+    year: String,
+    tmdb_rating: Option<f64>,
+    imdb_rating: Option<f64>,
+    rt_rating: Option<f64>,
+    ratings: String,
+    quality: String,
+    size_text: String,
+    release_date: String,
+    studio: String,
+    certification: String,
+}
+
+fn normalize_for_queue(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '.' | '_' | '-' => ' ',
+            _ => c.to_ascii_lowercase(),
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn json_f64(val: Option<&serde_json::Value>) -> Option<f64> {
+    let v = val?;
+    v.as_f64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+        .filter(|n| n.is_finite() && *n > 0.0)
+}
+
+fn build_library_href(
+    plugin_name: &str,
+    view: Option<&str>,
+    q: &str,
+    filter: &str,
+    sort: &str,
+    dir: &str,
+) -> String {
+    let mut params: Vec<String> = Vec::new();
+    if let Some(v) = view {
+        params.push(format!("view={v}"));
+    }
+    if !q.trim().is_empty() {
+        let encoded =
+            percent_encoding::utf8_percent_encode(q.trim(), percent_encoding::NON_ALPHANUMERIC);
+        params.push(format!("q={encoded}"));
+    }
+    if filter != "all" {
+        params.push(format!("filter={filter}"));
+    }
+    if sort != "title" || dir != "asc" {
+        params.push(format!("sort={sort}"));
+        params.push(format!("dir={dir}"));
+    }
+    if params.is_empty() {
+        format!("/library/{plugin_name}")
+    } else {
+        format!("/library/{plugin_name}?{}", params.join("&"))
+    }
+}
+
+fn default_sort_dir(sort: &str) -> &'static str {
+    match sort {
+        "title" | "status" | "studio" | "certification" => "asc",
+        _ => "desc",
+    }
+}
+
+fn cmp_opt_f64(a: Option<f64>, b: Option<f64>, desc: bool) -> std::cmp::Ordering {
+    match (a, b) {
+        (Some(x), Some(y)) => {
+            let ord = x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal);
+            if desc { ord.reverse() } else { ord }
+        }
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    }
+}
+
+fn cmp_opt_str(a: &str, b: &str, desc: bool) -> std::cmp::Ordering {
+    match (a.is_empty(), b.is_empty()) {
+        (false, false) => {
+            let ord = a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase());
+            if desc { ord.reverse() } else { ord }
+        }
+        (false, true) => std::cmp::Ordering::Less,
+        (true, false) => std::cmp::Ordering::Greater,
+        (true, true) => std::cmp::Ordering::Equal,
+    }
+}
+
+fn title_letter_bucket(title: &str) -> String {
+    for ch in title.chars() {
+        if ch.is_ascii_alphabetic() {
+            return ch.to_ascii_uppercase().to_string();
+        }
+        if ch.is_ascii_digit() {
+            return "#".to_owned();
+        }
+    }
+    "#".to_owned()
 }
 
 pub(super) async fn library_page(
@@ -310,13 +460,187 @@ pub(super) async fn library_page(
         return security_headers_html(StatusCode::NOT_FOUND, html);
     };
 
-    let mut items = state
-        .api
-        .list_media(Some(&loaded.name))
-        .await
+    let (media_res, files_res, queue_res) = tokio::join!(
+        state.api.list_media(Some(&loaded.name)),
+        state.api.list_discovered_files(Some(&loaded.name)),
+        state.api.queue(),
+    );
+    let all_items = media_res.unwrap_or_default();
+    let files = files_res.unwrap_or_default();
+    let queued_titles: Vec<String> = queue_res
+        .ok()
+        .map(|snap| {
+            snap.queue
+                .into_iter()
+                .map(|q| normalize_for_queue(&q.title))
+                .filter(|t| !t.is_empty())
+                .collect()
+        })
         .unwrap_or_default();
 
-    let paths = detail_paths(&items);
+    let paths = detail_paths(&all_items);
+    let movie_ids: std::collections::HashSet<i64> = all_items
+        .iter()
+        .filter(|m| m.media_type == "movie")
+        .map(|m| m.id)
+        .collect();
+    let item_ids: std::collections::HashSet<i64> = all_items.iter().map(|m| m.id).collect();
+
+    let mut file_stats: std::collections::HashMap<i64, (usize, i64)> =
+        std::collections::HashMap::new();
+    let mut total_files: usize = 0;
+    let mut total_size_bytes: i64 = 0;
+    for f in &files {
+        let mut matched_any = false;
+        let size = f.size_bytes.max(0);
+        for &mid in &f.linked_media_ids {
+            if item_ids.contains(&mid) {
+                let entry = file_stats.entry(mid).or_insert((0, 0));
+                entry.0 += 1;
+                entry.1 += size;
+                matched_any = true;
+            }
+        }
+        if !matched_any
+            && let Some(mid) = f.suggested_media_id
+            && !movie_ids.contains(&mid)
+            && item_ids.contains(&mid)
+        {
+            let entry = file_stats.entry(mid).or_insert((0, 0));
+            entry.0 += 1;
+            entry.1 += size;
+            matched_any = true;
+        }
+        if matched_any {
+            total_files += 1;
+            total_size_bytes += size;
+        }
+    }
+
+    let total_items = all_items.len();
+    let monitored_count = all_items.iter().filter(|i| i.monitored != 0).count();
+    let unmonitored_count = total_items.saturating_sub(monitored_count);
+    let total_size = format_bytes(total_size_bytes);
+    let title_word = if total_items == 1 { "title" } else { "titles" };
+    let subtitle_summary = if total_size_bytes > 0 {
+        format!("{total_items} {title_word} · {total_size}")
+    } else if total_items > 0 {
+        format!("{total_items} {title_word}")
+    } else {
+        String::new()
+    };
+    let footer = LibraryFooter {
+        total_items,
+        total_files,
+        monitored_count,
+        unmonitored_count,
+        total_size,
+    };
+
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let mut enriched: Vec<EnrichedLibraryItem<'_>> = all_items
+        .iter()
+        .map(|item| {
+            let props: serde_json::Value =
+                serde_json::from_str(&item.properties_json).unwrap_or_default();
+            let (file_count, size_bytes) = file_stats.get(&item.id).copied().unwrap_or((0, 0));
+            let has_files = file_count > 0;
+            let monitored = item.monitored != 0;
+            let norm_title = normalize_for_queue(&item.title);
+            let in_queue = norm_title.len() >= 3
+                && queued_titles.iter().any(|qt| qt.contains(&norm_title));
+            let release_date = props["release_date"]
+                .as_str()
+                .or_else(|| props["first_air_date"].as_str())
+                .map(|s| s.get(..10).unwrap_or(s).trim().to_owned())
+                .unwrap_or_default();
+            let (status_kind, status_label, status_rank) = if in_queue {
+                ("queued", "Queued", 0)
+            } else if has_files && monitored {
+                ("downloaded-monitored", "Downloaded", 1)
+            } else if has_files {
+                ("downloaded-unmonitored", "Downloaded", 2)
+            } else if !release_date.is_empty() && release_date.as_str() > today.as_str() {
+                ("unreleased", "Unreleased", 3)
+            } else if monitored {
+                ("missing-monitored", "Missing", 4)
+            } else {
+                ("missing-unmonitored", "Missing", 5)
+            };
+
+            let year = props
+                .get("year")
+                .and_then(|v| {
+                    v.as_i64()
+                        .map(|n| n.to_string())
+                        .or_else(|| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned))
+                })
+                .or_else(|| release_date.get(..4).map(str::to_owned))
+                .unwrap_or_default();
+            let year_num = year.parse::<i64>().unwrap_or(0);
+
+            let tmdb_rating = json_f64(props.get("tmdb_rating"));
+            let imdb_rating = json_f64(props.get("imdb_rating"));
+            let rt_rating = json_f64(props.get("rotten_tomatoes_rating"));
+            let mut rating_parts = Vec::new();
+            if let Some(v) = tmdb_rating {
+                rating_parts.push(format!("TMDB {v:.1}"));
+            }
+            if let Some(v) = imdb_rating {
+                rating_parts.push(format!("IMDb {v:.1}"));
+            }
+            if let Some(v) = rt_rating {
+                rating_parts.push(format!("RT {v:.0}%"));
+            }
+            let ratings = rating_parts.join(" · ");
+
+            let quality = props
+                .get("quality_cutoff")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+                .unwrap_or_default()
+                .to_owned();
+            let size_text = if size_bytes > 0 {
+                format_bytes(size_bytes)
+            } else {
+                String::new()
+            };
+            let studio = {
+                let s = format_prop_for_display(props.get("studio"));
+                if !s.is_empty() {
+                    s
+                } else {
+                    format_prop_for_display(props.get("network"))
+                }
+            };
+            let certification = presentation::certification(&props).unwrap_or_default();
+
+            EnrichedLibraryItem {
+                item,
+                props,
+                has_files,
+                size_bytes,
+                in_queue,
+                monitored,
+                status_kind,
+                status_label,
+                status_rank,
+                year_num,
+                year,
+                tmdb_rating,
+                imdb_rating,
+                rt_rating,
+                ratings,
+                quality,
+                size_text,
+                release_date,
+                studio,
+                certification,
+            }
+        })
+        .collect();
+
     let search_q = query.q.unwrap_or_default();
     if !search_q.trim().is_empty() {
         let needle = search_q.trim().to_ascii_lowercase();
@@ -327,55 +651,262 @@ pub(super) async fn library_page(
             .filter(|f| f.searchable)
             .map(|f| f.name.as_str())
             .collect();
-        items.retain(|item| {
-            if item.title.to_ascii_lowercase().contains(&needle) {
+        enriched.retain(|entry| {
+            if entry.item.title.to_ascii_lowercase().contains(&needle) {
                 return true;
             }
-            if let Ok(obj) = serde_json::from_str::<serde_json::Value>(&item.properties_json) {
-                return searchable_fields.iter().any(|fname| {
-                    obj.get(*fname)
-                        .map(|v| v.to_string().to_ascii_lowercase().contains(&needle))
-                        .unwrap_or(false)
-                });
-            }
-            false
+            searchable_fields.iter().any(|fname| {
+                entry
+                    .props
+                    .get(*fname)
+                    .map(|v| v.to_string().to_ascii_lowercase().contains(&needle))
+                    .unwrap_or(false)
+            })
         });
     }
 
-    let hints = &loaded.schema.ui.library;
-    let layout = match query.view.as_deref() {
-        Some(view @ ("poster_grid" | "cover_grid" | "data_table")) => view,
-        _ => &hints.layout,
+    const FILTERS: &[(&str, &str)] = &[
+        ("all", "All"),
+        ("monitored", "Monitored Only"),
+        ("unmonitored", "Unmonitored"),
+        ("downloaded", "Downloaded"),
+        ("missing", "Missing"),
+        ("queued", "Queued"),
+    ];
+    let (active_filter, active_filter_label) = FILTERS
+        .iter()
+        .copied()
+        .find(|(v, _)| query.filter.as_deref() == Some(*v))
+        .unwrap_or(("all", "All"));
+    let filter_is_active = active_filter != "all";
+
+    match active_filter {
+        "monitored" => enriched.retain(|e| e.monitored),
+        "unmonitored" => enriched.retain(|e| !e.monitored),
+        "downloaded" => enriched.retain(|e| e.has_files),
+        "missing" => enriched.retain(|e| !e.has_files && !e.in_queue),
+        "queued" => enriched.retain(|e| e.in_queue),
+        _ => {}
+    }
+
+    const SORTS: &[(&str, &str)] = &[
+        ("title", "Title"),
+        ("year", "Year"),
+        ("added", "Date Added"),
+        ("release_date", "Release Date"),
+        ("status", "Status"),
+        ("tmdb", "TMDB Rating"),
+        ("imdb", "IMDb Rating"),
+        ("rt", "Rotten Tomatoes"),
+        ("size", "Size"),
+        ("studio", "Studio"),
+        ("certification", "Certification"),
+    ];
+    let (active_sort, active_sort_label) = SORTS
+        .iter()
+        .copied()
+        .find(|(v, _)| query.sort.as_deref() == Some(*v))
+        .unwrap_or(("title", "Title"));
+    let active_dir = match query.dir.as_deref() {
+        Some("asc") => "asc",
+        Some("desc") => "desc",
+        _ => default_sort_dir(active_sort),
     };
-    let collection = if items.is_empty() {
+    let desc = active_dir == "desc";
+    let sort_dir_icon = if desc { "↓" } else { "↑" };
+
+    enriched.sort_by(|a, b| {
+        let primary = match active_sort {
+            "year" => {
+                if desc {
+                    b.year_num.cmp(&a.year_num)
+                } else {
+                    a.year_num.cmp(&b.year_num)
+                }
+            }
+            "added" => {
+                if desc {
+                    b.item.id.cmp(&a.item.id)
+                } else {
+                    a.item.id.cmp(&b.item.id)
+                }
+            }
+            "release_date" => cmp_opt_str(&a.release_date, &b.release_date, desc),
+            "status" => {
+                if desc {
+                    b.status_rank.cmp(&a.status_rank)
+                } else {
+                    a.status_rank.cmp(&b.status_rank)
+                }
+            }
+            "tmdb" => cmp_opt_f64(a.tmdb_rating, b.tmdb_rating, desc),
+            "imdb" => cmp_opt_f64(a.imdb_rating, b.imdb_rating, desc),
+            "rt" => cmp_opt_f64(a.rt_rating, b.rt_rating, desc),
+            "size" => {
+                if desc {
+                    b.size_bytes.cmp(&a.size_bytes)
+                } else {
+                    a.size_bytes.cmp(&b.size_bytes)
+                }
+            }
+            "studio" => cmp_opt_str(&a.studio, &b.studio, desc),
+            "certification" => cmp_opt_str(&a.certification, &b.certification, desc),
+            _ => {
+                let ord = a
+                    .item
+                    .title
+                    .to_ascii_lowercase()
+                    .cmp(&b.item.title.to_ascii_lowercase());
+                if desc { ord.reverse() } else { ord }
+            }
+        };
+        primary.then_with(|| {
+            a.item
+                .title
+                .to_ascii_lowercase()
+                .cmp(&b.item.title.to_ascii_lowercase())
+        })
+    });
+
+    let hints = &loaded.schema.ui.library;
+    let explicit_view = match query.view.as_deref() {
+        Some(view @ ("poster_grid" | "cover_grid" | "data_table")) => Some(view),
+        _ => None,
+    };
+    let layout = explicit_view.unwrap_or(&hints.layout);
+
+    let filter_options: Vec<LibOption> = FILTERS
+        .iter()
+        .map(|&(value, label)| LibOption {
+            label,
+            href: build_library_href(
+                &loaded.name,
+                explicit_view,
+                &search_q,
+                value,
+                active_sort,
+                active_dir,
+            ),
+            active: value == active_filter,
+        })
+        .collect();
+
+    let sort_options: Vec<LibOption> = SORTS
+        .iter()
+        .map(|&(value, label)| {
+            let next_dir = if value == active_sort {
+                if active_dir == "asc" { "desc" } else { "asc" }
+            } else {
+                default_sort_dir(value)
+            };
+            LibOption {
+                label,
+                href: build_library_href(
+                    &loaded.name,
+                    explicit_view,
+                    &search_q,
+                    active_filter,
+                    value,
+                    next_dir,
+                ),
+                active: value == active_sort,
+            }
+        })
+        .collect();
+
+    let mut az_letters = Vec::new();
+    let compute_az = active_sort == "title"
+        && matches!(layout, "poster_grid" | "cover_grid")
+        && enriched.len() >= 12;
+
+    let collection = if enriched.is_empty() {
         LibraryCollection::Empty
     } else if matches!(layout, "poster_grid" | "cover_grid") {
-        LibraryCollection::Grid(presentation::grid(
-            &loaded,
-            &items,
-            &paths,
-            layout,
+        let layout_class = if layout == "cover_grid" {
+            "covers"
+        } else {
+            "posters"
+        };
+        let mut seen_letters = std::collections::HashSet::new();
+        let cards: Vec<presentation::MediaCard> = enriched
+            .iter()
+            .enumerate()
+            .map(|(idx, entry)| {
+                let subtitle = hints
+                    .subtitle
+                    .as_ref()
+                    .map(|k| format_prop_for_display(entry.props.get(k)))
+                    .unwrap_or_default();
+                let badges = hints
+                    .badges
+                    .iter()
+                    .map(|k| format_prop_for_display(entry.props.get(k)))
+                    .filter(|t| !t.is_empty())
+                    .collect();
+                let letter_anchor = if compute_az {
+                    let bucket = title_letter_bucket(&entry.item.title);
+                    if seen_letters.insert(bucket.clone()) {
+                        az_letters.push(bucket.clone());
+                        Some(bucket)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                presentation::MediaCard {
+                    id: entry.item.id,
+                    detail: paths[&entry.item.id].clone(),
+                    image: dashboard::artwork_with_loading(entry.item, idx >= 12),
+                    title: entry.item.title.clone(),
+                    status: if entry.monitored {
+                        "Monitored".to_owned()
+                    } else {
+                        "Paused".to_owned()
+                    },
+                    subtitle,
+                    badges,
+                    status_kind: entry.status_kind,
+                    status_label: entry.status_label,
+                    year: entry.year.clone(),
+                    ratings: entry.ratings.clone(),
+                    quality: entry.quality.clone(),
+                    size_text: entry.size_text.clone(),
+                    release_date: entry.release_date.clone(),
+                    studio: entry.studio.clone(),
+                    monitored: entry.monitored,
+                    letter_anchor,
+                }
+            })
+            .collect();
+        LibraryCollection::Grid(presentation::media_grid(
+            &loaded.name,
+            layout_class,
+            cards,
             &sess.csrf_token,
+            loaded.enrich_enabled,
         ))
     } else {
         let columns = presentation::fields(&loaded.schema, &hints.columns);
         let headers = columns.iter().map(|f| f.label.as_str()).collect();
-        let rows = items
+        let rows = enriched
             .iter()
-            .map(|item| {
-                let props: serde_json::Value = serde_json::from_str(&item.properties_json)
-                    .unwrap_or_else(|_| serde_json::json!({}));
+            .map(|entry| {
                 let cells = columns
                     .iter()
-                    .map(|f| format_prop_for_display(props.get(&f.name)))
+                    .map(|f| format_prop_for_display(entry.props.get(&f.name)))
                     .collect();
                 LibraryTableRow {
-                    id: item.id,
-                    title: item.title.clone(),
-                    monitored: item.monitored != 0,
+                    id: entry.item.id,
+                    title: entry.item.title.clone(),
+                    monitored: entry.monitored,
                     cells,
-                    enrich_status: item.enrich_status.clone().unwrap_or_else(|| "-".into()),
-                    href: paths[&item.id].clone(),
+                    enrich_status: entry
+                        .item
+                        .enrich_status
+                        .clone()
+                        .unwrap_or_else(|| "-".into()),
+                    href: paths[&entry.item.id].clone(),
                 }
             })
             .collect();
@@ -392,6 +923,20 @@ pub(super) async fn library_page(
         enrich_enabled: loaded.enrich_enabled,
         csrf: &sess.csrf_token,
         collection,
+        subtitle_summary,
+        add_href: format!("/library/{}/add", loaded.name),
+        active_filter,
+        active_sort,
+        active_dir,
+        active_filter_label,
+        filter_is_active,
+        filter_options,
+        active_sort_label,
+        sort_dir_icon,
+        sort_options,
+        az_letters,
+        footer,
+        has_items: total_items > 0,
     }
     .render()
     .expect("render library page");
@@ -1402,6 +1947,11 @@ const PROVIDER_FIELDS: &[&str] = &[
     "imdb_rating",
     "rotten_tomatoes_rating",
     "youtube_trailer_id",
+    "collection_id",
+    "collection_name",
+    "collection_overview",
+    "collection_poster_path",
+    "collection_parts",
 ];
 
 pub(super) async fn media_edit_action(

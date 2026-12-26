@@ -3,6 +3,7 @@
 mod api_keys;
 mod calendar;
 mod catalog;
+mod collections;
 mod connections;
 mod dashboard;
 mod discover;
@@ -71,6 +72,31 @@ pub(crate) fn routes() -> Router<WebState> {
         .route("/libraries/manage", post(catalog::manage))
         .route("/library/{plugin}/title/{title}", get(media_edit_page))
         .route("/library/{plugin}", get(library_page))
+        .route("/library/{plugin}/collections", get(collections::page))
+        .route(
+            "/library/{plugin}/collections/create",
+            post(collections::create_action),
+        )
+        .route(
+            "/library/{plugin}/collections/add-movie",
+            post(collections::add_movie_action),
+        )
+        .route(
+            "/library/{plugin}/collections/add-missing",
+            post(collections::add_missing_action),
+        )
+        .route(
+            "/library/{plugin}/collections/{id}/delete",
+            post(collections::delete_action),
+        )
+        .route(
+            "/library/{plugin}/collections/{id}/items/add",
+            post(collections::add_item_action),
+        )
+        .route(
+            "/library/{plugin}/collections/{id}/items/{media_id}/remove",
+            post(collections::remove_item_action),
+        )
         .route(
             "/library/{plugin}/add",
             get(media_add_page).post(media_create_action),

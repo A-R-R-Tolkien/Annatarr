@@ -926,63 +926,43 @@ pub(super) fn metadata(schema: &MediaSchema, props: &serde_json::Value) -> Strin
         .expect("render metadata panel")
 }
 
-struct GridCard<'a> {
-    detail: &'a str,
-    image: String,
-    title: &'a str,
-    monitored: bool,
-    subtitle: String,
-    badges: Vec<String>,
+pub(super) struct MediaCard {
+    pub(super) id: i64,
+    pub(super) detail: String,
+    pub(super) image: String,
+    pub(super) title: String,
+    pub(super) status: String,
+    pub(super) subtitle: String,
+    pub(super) badges: Vec<String>,
+    pub(super) status_kind: &'static str,
+    pub(super) status_label: &'static str,
+    pub(super) year: String,
+    pub(super) ratings: String,
+    pub(super) quality: String,
+    pub(super) size_text: String,
+    pub(super) release_date: String,
+    pub(super) studio: String,
+    pub(super) monitored: bool,
+    pub(super) letter_anchor: Option<String>,
 }
 
 #[derive(Template)]
 #[template(path = "media-grid.html")]
 struct MediaGridTemplate<'a> {
-    layout_class: &'static str,
-    cards: Vec<GridCard<'a>>,
+    plugin_name: &'a str,
+    layout_class: &'a str,
+    cards: Vec<MediaCard>,
 }
 
-pub(super) fn grid(
-    plugin: &LoadedPlugin,
-    items: &[MediaItemRow],
-    paths: &std::collections::HashMap<i64, String>,
-    layout: &str,
+pub(super) fn media_grid(
+    plugin_name: &str,
+    layout_class: &str,
+    cards: Vec<MediaCard>,
     _csrf: &str,
+    _enrich_enabled: bool,
 ) -> String {
-    let hints = &plugin.schema.ui.library;
-    let layout_class = if layout == "cover_grid" {
-        "covers"
-    } else {
-        "posters"
-    };
-    let cards = items
-        .iter()
-        .enumerate()
-        .map(|(idx, item)| {
-            let props: serde_json::Value =
-                serde_json::from_str(&item.properties_json).unwrap_or_default();
-            let subtitle = hints
-                .subtitle
-                .as_ref()
-                .map(|k| format_prop_for_display(props.get(k)))
-                .unwrap_or_default();
-            let badges = hints
-                .badges
-                .iter()
-                .map(|k| format_prop_for_display(props.get(k)))
-                .filter(|t| !t.is_empty())
-                .collect();
-            GridCard {
-                detail: paths[&item.id].as_str(),
-                image: dashboard::artwork_with_loading(item, idx >= 12),
-                title: &item.title,
-                monitored: item.monitored != 0,
-                subtitle,
-                badges,
-            }
-        })
-        .collect();
     MediaGridTemplate {
+        plugin_name,
         layout_class,
         cards,
     }
@@ -1038,23 +1018,44 @@ pub(super) fn trailer(props: &serde_json::Value, title: &str) -> String {
 #[derive(Template)]
 #[template(path = "backdrop.html")]
 struct BackdropTemplate<'a> {
-    file: &'a str,
+    src: &'a str,
 }
 
 pub(super) fn backdrop(props: &serde_json::Value) -> String {
-    let Some(path) = props["backdrop_path"].as_str() else {
+    let Some(path) = props["backdrop_path"].as_str().map(str::trim) else {
         return String::new();
     };
     if props["poster_path"] == path {
         return String::new();
     }
-    let Some(file) = path
+    let src = if let Some(rel) = path.strip_prefix("https://artworks.thetvdb.com/") {
+        if posters::validate_nested_path(rel).is_some() {
+            format!("/posters/tvdb/{rel}")
+        } else {
+            return String::new();
+        }
+    } else if let Some(rest) = path.strip_prefix("https://thetvdb.com/banners/") {
+        let rel = format!("banners/{rest}");
+        if posters::validate_nested_path(&rel).is_some() {
+            format!("/posters/tvdb/{rel}")
+        } else {
+            return String::new();
+        }
+    } else if let Some(rel) = path.strip_prefix("https://static.tvmaze.com/uploads/images/") {
+        if posters::validate_tvmaze_path(rel).is_some() {
+            format!("/posters/tvmaze/{rel}")
+        } else {
+            return String::new();
+        }
+    } else if let Some(file) = path
         .strip_prefix('/')
         .filter(|f| posters::validate_filename(f).is_some())
-    else {
+    {
+        format!("/backdrops/{file}")
+    } else {
         return String::new();
     };
-    BackdropTemplate { file }
+    BackdropTemplate { src: &src }
         .render()
         .expect("render backdrop")
 }

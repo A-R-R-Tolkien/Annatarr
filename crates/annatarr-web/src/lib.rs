@@ -50,7 +50,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// Only integrity-pinned UI scripts are allowed by default.
-pub const STRICT_CSP: &str = "default-src 'self'; script-src 'sha256-aIlWCOf8wYkCye96F/TdxoMRIGcdxH5ca0YHZ9I7ODU=' 'sha256-e8/PbpH7o2nnzCmJeR+DcugqEfomvtIK9reXn9fy5gY=' 'sha256-YmzZ2i8eG3WHyMJ+4ASXgHkN4W4fHznmoGcG8DgS9sk='; style-src 'self'; img-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
+pub const STRICT_CSP: &str = "default-src 'self'; script-src 'sha256-aIlWCOf8wYkCye96F/TdxoMRIGcdxH5ca0YHZ9I7ODU=' 'sha256-/hdizVp4PFaokELSrGjLajcR0M7Ox4Ew3LENuSRYW04=' 'sha256-YmzZ2i8eG3WHyMJ+4ASXgHkN4W4fHznmoGcG8DgS9sk='; style-src 'self'; img-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
 
 const SESSION_COOKIE_NAME: &str = "annatarr_session";
 const SESSION_TTL: TimeDelta = TimeDelta::hours(12);
@@ -175,6 +175,28 @@ pub trait CoreApiClient: Send + Sync {
         &self,
         raw_key: &str,
     ) -> Result<annatarr_core::api::VerifyApiKeyResponse>;
+    /// Lists custom collections for a library.
+    async fn list_collections(
+        &self,
+        library_slug: &str,
+    ) -> Result<Vec<annatarr_core::db::CollectionRecord>>;
+    /// Creates a new custom collection.
+    async fn create_collection(
+        &self,
+        req: &annatarr_core::db::CreateCollectionRequest,
+    ) -> Result<annatarr_core::db::CollectionRecord>;
+    /// Updates a custom collection.
+    async fn update_collection(
+        &self,
+        id: i64,
+        req: &annatarr_core::db::UpdateCollectionRequest,
+    ) -> Result<annatarr_core::db::CollectionRecord>;
+    /// Deletes a custom collection.
+    async fn delete_collection(&self, id: i64) -> Result<()>;
+    /// Adds a media item to a custom collection.
+    async fn add_collection_item(&self, collection_id: i64, media_id: i64) -> Result<()>;
+    /// Removes a media item from a custom collection.
+    async fn remove_collection_item(&self, collection_id: i64, media_id: i64) -> Result<()>;
     /// Forwards an already-authorized REST request to the core daemon.
     async fn dispatch_raw(
         &self,
@@ -371,6 +393,34 @@ impl CoreApiClient for UnixApiClient {
     ) -> Result<annatarr_core::api::VerifyApiKeyResponse> {
         UnixApiClient::verify_api_key(self, raw_key).await
     }
+    async fn list_collections(
+        &self,
+        library_slug: &str,
+    ) -> Result<Vec<annatarr_core::db::CollectionRecord>> {
+        UnixApiClient::list_collections(self, library_slug).await
+    }
+    async fn create_collection(
+        &self,
+        req: &annatarr_core::db::CreateCollectionRequest,
+    ) -> Result<annatarr_core::db::CollectionRecord> {
+        UnixApiClient::create_collection(self, req).await
+    }
+    async fn update_collection(
+        &self,
+        id: i64,
+        req: &annatarr_core::db::UpdateCollectionRequest,
+    ) -> Result<annatarr_core::db::CollectionRecord> {
+        UnixApiClient::update_collection(self, id, req).await
+    }
+    async fn delete_collection(&self, id: i64) -> Result<()> {
+        UnixApiClient::delete_collection(self, id).await
+    }
+    async fn add_collection_item(&self, collection_id: i64, media_id: i64) -> Result<()> {
+        UnixApiClient::add_collection_item(self, collection_id, media_id).await
+    }
+    async fn remove_collection_item(&self, collection_id: i64, media_id: i64) -> Result<()> {
+        UnixApiClient::remove_collection_item(self, collection_id, media_id).await
+    }
     async fn dispatch_raw(
         &self,
         method: &str,
@@ -424,6 +474,7 @@ pub struct WebState {
     posters: Arc<posters::PosterCache>,
     backdrops: Arc<posters::PosterCache>,
     tvmaze_posters: Arc<posters::PosterCache>,
+    tvdb_posters: Arc<posters::PosterCache>,
 }
 
 impl WebState {
@@ -437,6 +488,7 @@ impl WebState {
             posters: Arc::new(posters::PosterCache::new(None)),
             backdrops: Arc::new(posters::PosterCache::backdrops(None)),
             tvmaze_posters: Arc::new(posters::PosterCache::tvmaze(None)),
+            tvdb_posters: Arc::new(posters::PosterCache::tvdb(None)),
         }
     }
 
@@ -444,6 +496,7 @@ impl WebState {
     pub fn with_poster_cache_dir(mut self, dir: std::path::PathBuf) -> Self {
         self.backdrops = Arc::new(posters::PosterCache::backdrops(Some(dir.join("w1280"))));
         self.tvmaze_posters = Arc::new(posters::PosterCache::tvmaze(Some(dir.join("tvmaze"))));
+        self.tvdb_posters = Arc::new(posters::PosterCache::tvdb(Some(dir.join("tvdb"))));
         self.posters = Arc::new(posters::PosterCache::new(Some(dir)));
         self
     }
@@ -665,6 +718,7 @@ fn save_persisted_sessions(path: &Path, sessions: &HashMap<String, SessionEntry>
 pub fn build_router(state: WebState) -> Router {
     html::routes()
         .route("/posters/tvmaze/{*path}", get(posters::serve_tvmaze))
+        .route("/posters/tvdb/{*path}", get(posters::serve_tvdb))
         .route("/posters/{file}", get(posters::serve::<false>))
         .route("/backdrops/{file}", get(posters::serve::<true>))
         .route("/api/v1/{*rest}", axum::routing::any(api_keys::proxy_api))
@@ -1111,6 +1165,85 @@ mod tests {
                 .dispatch("DELETE", &format!("/api/v1/api-keys/{id}"), &[])
                 .await;
             anyhow::ensure!(resp.status < 400, "API key not found");
+            Ok(())
+        }
+        async fn list_collections(
+            &self,
+            library_slug: &str,
+        ) -> Result<Vec<annatarr_core::db::CollectionRecord>> {
+            let resp = self
+                .api
+                .dispatch(
+                    "GET",
+                    &format!("/api/v1/libraries/{library_slug}/collections"),
+                    &[],
+                )
+                .await;
+            anyhow::ensure!(resp.status < 400, "failed to list collections");
+            Ok(serde_json::from_slice(&resp.body)?)
+        }
+        async fn create_collection(
+            &self,
+            req: &annatarr_core::db::CreateCollectionRequest,
+        ) -> Result<annatarr_core::db::CollectionRecord> {
+            let resp = self
+                .api
+                .dispatch(
+                    "POST",
+                    &format!("/api/v1/libraries/{}/collections", req.library_slug),
+                    &serde_json::to_vec(req)?,
+                )
+                .await;
+            anyhow::ensure!(resp.status < 400, "failed to create collection");
+            Ok(serde_json::from_slice(&resp.body)?)
+        }
+        async fn update_collection(
+            &self,
+            id: i64,
+            req: &annatarr_core::db::UpdateCollectionRequest,
+        ) -> Result<annatarr_core::db::CollectionRecord> {
+            let resp = self
+                .api
+                .dispatch(
+                    "PATCH",
+                    &format!("/api/v1/collections/{id}"),
+                    &serde_json::to_vec(req)?,
+                )
+                .await;
+            anyhow::ensure!(resp.status < 400, "failed to update collection");
+            Ok(serde_json::from_slice(&resp.body)?)
+        }
+        async fn delete_collection(&self, id: i64) -> Result<()> {
+            let resp = self
+                .api
+                .dispatch("DELETE", &format!("/api/v1/collections/{id}"), &[])
+                .await;
+            anyhow::ensure!(resp.status < 400, "failed to delete collection");
+            Ok(())
+        }
+        async fn add_collection_item(&self, collection_id: i64, media_id: i64) -> Result<()> {
+            let body = serde_json::to_vec(&annatarr_core::db::AddCollectionItemRequest { media_id })?;
+            let resp = self
+                .api
+                .dispatch(
+                    "POST",
+                    &format!("/api/v1/collections/{collection_id}/items"),
+                    &body,
+                )
+                .await;
+            anyhow::ensure!(resp.status < 400, "failed to add collection item");
+            Ok(())
+        }
+        async fn remove_collection_item(&self, collection_id: i64, media_id: i64) -> Result<()> {
+            let resp = self
+                .api
+                .dispatch(
+                    "DELETE",
+                    &format!("/api/v1/collections/{collection_id}/items/{media_id}"),
+                    &[],
+                )
+                .await;
+            anyhow::ensure!(resp.status < 400, "failed to remove collection item");
             Ok(())
         }
         async fn verify_api_key(

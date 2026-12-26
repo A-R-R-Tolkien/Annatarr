@@ -17,7 +17,10 @@ use crate::api::service::{
     LibraryImportResponse, LibraryScanResponse, PollRequest, PollResponse, QueueSnapshotResponse,
     UpdateMediaRequest,
 };
-use crate::db::{DefinitionRow, FileEventRow, LibraryView, MediaItemRow, ReleaseRow};
+use crate::db::{
+    AddCollectionItemRequest, CollectionRecord, CreateCollectionRequest, DefinitionRow,
+    FileEventRow, LibraryView, MediaItemRow, ReleaseRow, UpdateCollectionRequest,
+};
 use crate::library_scan::DiscoveredFileView;
 use crate::plugin::{LoadedPlugin, PluginStatus};
 
@@ -507,6 +510,71 @@ impl UnixApiClient {
     pub async fn delete_library(&self, id: i64) -> Result<()> {
         let _: serde_json::Value = self
             .call_json::<(), _>("DELETE", &format!("/api/v1/libraries/{id}"), None)
+            .await?;
+        Ok(())
+    }
+
+    /// Lists all collections belonging to a library slug.
+    pub async fn list_collections(&self, library_slug: &str) -> Result<Vec<CollectionRecord>> {
+        self.call_json::<(), _>(
+            "GET",
+            &format!("/api/v1/libraries/{library_slug}/collections"),
+            None,
+        )
+        .await
+    }
+
+    /// Creates a new collection in `req.library_slug`.
+    pub async fn create_collection(
+        &self,
+        req: &CreateCollectionRequest,
+    ) -> Result<CollectionRecord> {
+        self.call_json(
+            "POST",
+            &format!("/api/v1/libraries/{}/collections", req.library_slug),
+            Some(req),
+        )
+        .await
+    }
+
+    /// Updates editable fields on an existing collection.
+    pub async fn update_collection(
+        &self,
+        id: i64,
+        req: &UpdateCollectionRequest,
+    ) -> Result<CollectionRecord> {
+        self.call_json("PATCH", &format!("/api/v1/collections/{id}"), Some(req))
+            .await
+    }
+
+    /// Deletes a collection by ID.
+    pub async fn delete_collection(&self, id: i64) -> Result<()> {
+        let _: serde_json::Value = self
+            .call_json::<(), _>("DELETE", &format!("/api/v1/collections/{id}"), None)
+            .await?;
+        Ok(())
+    }
+
+    /// Adds a media item to a collection.
+    pub async fn add_collection_item(&self, collection_id: i64, media_id: i64) -> Result<()> {
+        let _: serde_json::Value = self
+            .call_json(
+                "POST",
+                &format!("/api/v1/collections/{collection_id}/items"),
+                Some(&AddCollectionItemRequest { media_id }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Removes a media item from a collection.
+    pub async fn remove_collection_item(&self, collection_id: i64, media_id: i64) -> Result<()> {
+        let _: serde_json::Value = self
+            .call_json::<(), _>(
+                "DELETE",
+                &format!("/api/v1/collections/{collection_id}/items/{media_id}"),
+                None,
+            )
             .await?;
         Ok(())
     }

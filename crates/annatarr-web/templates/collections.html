@@ -1,0 +1,183 @@
+<header class="page-head">
+  <div>
+    <h1>{{ display_name }} · Collections</h1>
+    <p>Browse franchises and build custom collections.</p>
+  </div>
+  <div class="page-actions lib-controls">
+    <a class="lib-trigger" href="/library/{{ plugin_name }}">Back to {{ display_name }}</a>
+    <button type="button" class="add-link" commandfor="new-collection" command="show-modal">+ New collection</button>
+  </div>
+</header>
+
+{% if show_auto_section %}
+<section class="collections-section">
+  <div class="section-head">
+    <h2>TMDB / Radarr Collections</h2>
+  </div>
+  {% if auto_collections.is_empty() %}
+  <div class="empty-state">
+    <p>No collections detected yet.</p>
+    <p><small>Movie collections appear automatically after refreshing movie metadata with <code>kino</code>.</small></p>
+  </div>
+  {% else %}
+  <div class="collections-list">
+    {% for col in auto_collections %}
+    <article class="collection-card">
+      <div class="collection-head{% if col.poster_html.is_none() %} no-poster{% endif %}">
+        {% if let Some(poster) = col.poster_html %}{{ poster|safe }}{% endif %}
+        <div>
+          <h2>{{ col.title }}</h2>
+          <div class="collection-meta">
+            <span class="badge ok">{{ col.owned_count }} / {{ col.total_count }} in library</span>
+            {% if col.missing_count > 0 %}<span class="badge warn">{{ col.missing_count }} missing</span>{% endif %}
+          </div>
+          {% if !col.overview.is_empty() %}<p>{{ col.overview }}</p>{% endif %}
+        </div>
+        {% if col.missing_count > 0 %}
+        <div class="collection-actions">
+          <form method="post" action="/library/{{ plugin_name }}/collections/add-missing">
+            <input type="hidden" name="_csrf" value="{{ csrf }}">
+            <input type="hidden" name="collection_id" value="{{ col.collection_id }}">
+            <input type="hidden" name="collection_name" value="{{ col.title }}">
+            <input type="hidden" name="parts_json" value="{{ col.missing_json }}">
+            <button type="submit" class="secondary">Add all missing ({{ col.missing_count }})</button>
+          </form>
+        </div>
+        {% endif %}
+      </div>
+      <div class="collection-parts">
+        {% for part in col.parts %}
+        <div class="part-card {% if part.in_library %}part-owned{% else %}part-missing{% endif %}">
+          {% if let Some(href) = part.detail_href %}
+          <a href="{{ href }}">
+            <div class="poster-wrap">{{ part.art_html|safe }}<span class="status-bar status-downloaded-monitored"></span></div>
+            <strong>{{ part.title }}</strong>
+            {% if !part.year.is_empty() %}<small>{{ part.year }}</small>{% endif %}
+          </a>
+          {% else %}
+          <div class="poster-wrap">{{ part.art_html|safe }}<span class="status-bar status-missing-unmonitored"></span></div>
+          <strong>{{ part.title }}</strong>
+          {% if !part.year.is_empty() %}<small>{{ part.year }}</small>{% endif %}
+          {% if !part.tmdb_id.is_empty() %}
+          <form method="post" action="/library/{{ plugin_name }}/collections/add-movie">
+            <input type="hidden" name="_csrf" value="{{ csrf }}">
+            <input type="hidden" name="tmdb_id" value="{{ part.tmdb_id }}">
+            <input type="hidden" name="title" value="{{ part.title }}">
+            <input type="hidden" name="year" value="{{ part.year }}">
+            <input type="hidden" name="poster_path" value="{{ part.poster_path }}">
+            <input type="hidden" name="collection_id" value="{{ col.collection_id }}">
+            <input type="hidden" name="collection_name" value="{{ col.title }}">
+            <button type="submit" class="secondary">+ Add</button>
+          </form>
+          {% endif %}
+          {% endif %}
+        </div>
+        {% endfor %}
+      </div>
+    </article>
+    {% endfor %}
+  </div>
+  {% endif %}
+</section>
+{% endif %}
+
+<section class="collections-section">
+  <div class="section-head">
+    <h2>Custom Collections</h2>
+  </div>
+  {% if custom_collections.is_empty() %}
+  <div class="empty-state">
+    <p>No custom collections yet.</p>
+    <p><small>Group titles into marathons, themes, or personal lists with <strong>+ New collection</strong>.</small></p>
+  </div>
+  {% else %}
+  <div class="collections-list">
+    {% for col in custom_collections %}
+    <article class="collection-card">
+      <div class="collection-head no-poster">
+        <div>
+          <h2>{{ col.title }}</h2>
+          <div class="collection-meta">
+            <span class="badge muted">{{ col.item_count }} {% if col.item_count == 1 %}title{% else %}titles{% endif %}</span>
+          </div>
+          {% if !col.overview.is_empty() %}<p>{{ col.overview }}</p>{% endif %}
+        </div>
+        <div class="collection-actions">
+          <form method="post" action="/library/{{ plugin_name }}/collections/{{ col.id }}/delete">
+            <input type="hidden" name="_csrf" value="{{ csrf }}">
+            <button type="submit" class="danger">Delete</button>
+          </form>
+        </div>
+      </div>
+      {% if col.members.is_empty() %}
+      <p><small>No titles in this collection yet.</small></p>
+      {% else %}
+      <div class="collection-parts">
+        {% for member in col.members %}
+        <div class="part-card part-owned">
+          <div class="poster-wrap">
+            <a href="{{ member.detail_href }}">{{ member.art_html|safe }}</a>
+            <form method="post" action="/library/{{ plugin_name }}/collections/{{ col.id }}/items/{{ member.media_id }}/remove">
+              <input type="hidden" name="_csrf" value="{{ csrf }}">
+              <button type="submit" class="part-remove" aria-label="Remove {{ member.title }} from {{ col.title }}" title="Remove from collection">×</button>
+            </form>
+          </div>
+          <a href="{{ member.detail_href }}">
+            <strong>{{ member.title }}</strong>
+            {% if !member.year.is_empty() %}<small>{{ member.year }}</small>{% endif %}
+          </a>
+        </div>
+        {% endfor %}
+      </div>
+      {% endif %}
+      {% if !col.available_items.is_empty() %}
+      <form class="collection-add-row" method="post" action="/library/{{ plugin_name }}/collections/{{ col.id }}/items/add">
+        <input type="hidden" name="_csrf" value="{{ csrf }}">
+        <select name="media_id" aria-label="Add item to {{ col.title }}" required>
+          <option value="">Add item to collection…</option>
+          {% for item in col.available_items %}
+          <option value="{{ item.id }}">{{ item.label }}</option>
+          {% endfor %}
+        </select>
+        <button type="submit" class="secondary">Add</button>
+      </form>
+      {% endif %}
+    </article>
+    {% endfor %}
+  </div>
+  {% endif %}
+</section>
+
+<dialog id="new-collection" aria-labelledby="new-collection-title">
+  <div class="dialog-bar">
+    <h2 id="new-collection-title">New collection</h2>
+    <button type="button" commandfor="new-collection" command="close" aria-label="Close">×</button>
+  </div>
+  <form method="post" action="/library/{{ plugin_name }}/collections/create">
+    <input type="hidden" name="_csrf" value="{{ csrf }}">
+    <div class="edit-fields">
+      <div class="field-row">
+        <label for="col-title">Title</label>
+        <input id="col-title" name="title" placeholder="e.g. Sci-Fi Favorites" required>
+      </div>
+      <div class="field-row">
+        <label for="col-overview">Overview</label>
+        <textarea id="col-overview" name="overview" placeholder="Optional description"></textarea>
+      </div>
+      {% if !all_library_items.is_empty() %}
+      <div class="field-row">
+        <label>Titles</label>
+        <div class="picker-list">
+          {% for item in all_library_items %}
+          <label class="switch"><input type="checkbox" name="media_id" value="{{ item.id }}"> {{ item.label }}</label>
+          {% endfor %}
+        </div>
+      </div>
+      {% endif %}
+    </div>
+    <div class="dialog-buttons">
+      <button type="button" class="secondary" commandfor="new-collection" command="close">Cancel</button>
+      <button type="submit">Create collection</button>
+    </div>
+  </form>
+</dialog>

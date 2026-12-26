@@ -1,10 +1,46 @@
 <header class="page-head">
-  <h1>{{ display_name }}</h1>
-  <div class="page-actions"><a class="add-link" href="/library/{{ plugin_name }}/add">+ Add to {{ display_name }}</a></div>
+  <div>
+    <h1>{{ display_name }}</h1>
+    {% if !subtitle_summary.is_empty() %}<p>{{ subtitle_summary }}</p>{% endif %}
+  </div>
+  <div class="page-actions lib-controls">
+    <details class="lib-menu">
+      <summary class="lib-trigger{% if filter_is_active %} is-active{% endif %}">Filter: {{ active_filter_label }}</summary>
+      <div class="lib-popover">
+        {% for opt in filter_options %}
+        <a href="{{ opt.href }}"{% if opt.active %} class="active"{% endif %}>{{ opt.label }}</a>
+        {% endfor %}
+      </div>
+    </details>
+    <details class="lib-menu">
+      <summary class="lib-trigger">Sort: {{ active_sort_label }} {{ sort_dir_icon }}</summary>
+      <div class="lib-popover">
+        {% for opt in sort_options %}
+        <a href="{{ opt.href }}"{% if opt.active %} class="active"{% endif %}>{{ opt.label }}</a>
+        {% endfor %}
+      </div>
+    </details>
+    {% if !is_table %}
+    <button type="button" class="secondary lib-trigger" commandfor="display-options" command="show-modal">Options</button>
+    {% endif %}
+    <a class="lib-trigger" href="/library/{{ plugin_name }}/collections">Collections</a>
+    <details class="lib-menu">
+      <summary class="lib-trigger lib-more" aria-label="Library actions" title="Library actions">⋯</summary>
+      <div class="lib-popover">
+        <a href="/libraries">Scan &amp; manage folders</a>
+        <a href="/missing">Search missing</a>
+        <a href="{{ add_href }}">Add to {{ display_name }}</a>
+      </div>
+    </details>
+    <a class="add-link" href="{{ add_href }}">+ Add</a>
+  </div>
 </header>
 <form method="get" action="/library/{{ plugin_name }}">
+  <input type="hidden" name="filter" value="{{ active_filter }}">
+  <input type="hidden" name="sort" value="{{ active_sort }}">
+  <input type="hidden" name="dir" value="{{ active_dir }}">
   <input type="text" name="q" value="{{ search_q }}" placeholder="Search title or searchable fields">
-  <button type="submit" name="view" value="{{ layout }}" class="secondary">Filter</button>
+  <button type="submit" name="view" value="{{ layout }}" class="secondary">Search</button>
   <div class="view-options" role="group" aria-label="View">
     <span>View</span>
     <button name="view" value="poster_grid" aria-pressed="{{ is_posters }}">Posters</button>
@@ -12,6 +48,7 @@
     <button name="view" value="data_table" aria-pressed="{{ is_table }}">Table</button>
   </div>
 </form>
+<div class="library-stage">
 {% match collection %}
 {% when LibraryCollection::Empty %}<div class="empty-state"><p>No titles found. Use Add to import a file or track a new title.</p></div>
 {% when LibraryCollection::Grid(html) %}{{ html|safe }}
@@ -27,3 +64,77 @@
 </tbody></table>
 </div>
 {% endmatch %}
+{% if !az_letters.is_empty() %}
+<nav class="az-rail" aria-label="Jump to letter">
+  {% for letter in az_letters %}<a href="#letter-{{ letter }}">{{ letter }}</a>{% endfor %}
+</nav>
+{% endif %}
+</div>
+{% if has_items %}
+<footer class="library-footer">
+  <div class="library-legend" aria-label="Status legend">
+    <div class="legend-group">
+      <span class="legend-heading">Downloaded</span>
+      <span class="legend-item"><i class="legend-dot status-downloaded-monitored"></i>Monitored</span>
+      <span class="legend-item"><i class="legend-dot status-downloaded-unmonitored"></i>Unmonitored</span>
+    </div>
+    <div class="legend-group">
+      <span class="legend-heading">Missing</span>
+      <span class="legend-item"><i class="legend-dot status-missing-monitored"></i>Monitored</span>
+      <span class="legend-item"><i class="legend-dot status-missing-unmonitored"></i>Unmonitored</span>
+    </div>
+    <div class="legend-group">
+      <span class="legend-heading">Status</span>
+      <span class="legend-item"><i class="legend-dot status-queued"></i>Queued</span>
+      <span class="legend-item"><i class="legend-dot status-unreleased"></i>Unreleased</span>
+    </div>
+  </div>
+  <dl class="library-totals">
+    <div><dt>Titles</dt><dd><strong>{{ footer.total_items }}</strong></dd></div>
+    <div><dt>Files</dt><dd><strong>{{ footer.total_files }}</strong></dd></div>
+    <div><dt>Monitored</dt><dd><strong>{{ footer.monitored_count }}</strong></dd></div>
+    <div><dt>Unmonitored</dt><dd><strong>{{ footer.unmonitored_count }}</strong></dd></div>
+    <div><dt>Total Size</dt><dd><strong>{{ footer.total_size }}</strong></dd></div>
+  </dl>
+</footer>
+{% endif %}
+<dialog id="display-options" class="display-options-dialog" aria-labelledby="display-options-title">
+  <div class="dialog-bar">
+    <h2 id="display-options-title">Display Options</h2>
+    <button type="button" commandfor="display-options" command="close" aria-label="Close">×</button>
+  </div>
+  <div class="dialog-body">
+    <div class="option-group">
+      <strong>Poster Size</strong>
+      <div class="option-pills">
+        <label><input type="radio" name="poster_size" value="sm"> Small</label>
+        <label><input type="radio" name="poster_size" value="md" checked> Medium</label>
+        <label><input type="radio" name="poster_size" value="lg"> Large</label>
+      </div>
+    </div>
+    <div class="option-group">
+      <strong>Status Bar</strong>
+      <div class="option-pills">
+        <label><input type="radio" name="status_bar" value="slim" checked> Slim</label>
+        <label><input type="radio" name="status_bar" value="detailed"> Detailed</label>
+        <label><input type="radio" name="status_bar" value="off"> Off</label>
+      </div>
+    </div>
+    <div class="option-group">
+      <strong>Show Under Posters</strong>
+      <div class="option-switches">
+        <label class="switch"><input type="checkbox" data-display-opt="title" checked> Title</label>
+        <label class="switch"><input type="checkbox" data-display-opt="year" checked> Year</label>
+        <label class="switch"><input type="checkbox" data-display-opt="ratings"> Ratings</label>
+        <label class="switch"><input type="checkbox" data-display-opt="quality"> Quality</label>
+        <label class="switch"><input type="checkbox" data-display-opt="size"> File Size</label>
+        <label class="switch"><input type="checkbox" data-display-opt="release"> Release Date</label>
+        <label class="switch"><input type="checkbox" data-display-opt="studio"> Studio</label>
+        <label class="switch"><input type="checkbox" data-display-opt="monitored"> Monitored</label>
+      </div>
+    </div>
+  </div>
+  <div class="dialog-buttons">
+    <button type="button" commandfor="display-options" command="close">Close</button>
+  </div>
+</dialog>

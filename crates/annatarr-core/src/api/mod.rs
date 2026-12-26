@@ -12,6 +12,9 @@ pub use keys::{
     ApiKeyInfo, ApiKeyScope, CreateApiKeyRequest, CreatedApiKey, VerifyApiKeyRequest,
     VerifyApiKeyResponse,
 };
+pub use crate::db::{
+    AddCollectionItemRequest, CollectionRecord, CreateCollectionRequest, UpdateCollectionRequest,
+};
 pub use service::{
     ApiError, ApiResponse, ApiService, CandidateView, CreateLibraryRequest, CreateMediaRequest,
     GrabView, HealthStatus, LibraryImportResponse, LibraryScanResponse, PollRequest, PollResponse,

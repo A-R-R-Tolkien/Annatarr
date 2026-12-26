@@ -44,11 +44,11 @@ pub(crate) fn validate_filename(file: &str) -> Option<&'static str> {
     }
 }
 
-/// Validates a TVmaze image path (relative to `https://static.tvmaze.com/uploads/images/`)
+/// Validates a nested relative image path (such as TVmaze or TVDB artwork paths)
 /// and returns its canonical image MIME type.
-pub(crate) fn validate_tvmaze_path(path: &str) -> Option<&'static str> {
+pub(crate) fn validate_nested_path(path: &str) -> Option<&'static str> {
     if path.is_empty()
-        || path.len() > 160
+        || path.len() > 240
         || path.starts_with('/')
         || path.contains("..")
         || path.contains("//")
@@ -69,6 +69,15 @@ pub(crate) fn validate_tvmaze_path(path: &str) -> Option<&'static str> {
         }
     }
     None
+}
+
+/// Validates a TVmaze image path (relative to `https://static.tvmaze.com/uploads/images/`)
+/// and returns its canonical image MIME type.
+pub(crate) fn validate_tvmaze_path(path: &str) -> Option<&'static str> {
+    if path.len() > 160 {
+        return None;
+    }
+    validate_nested_path(path)
 }
 
 #[derive(Debug)]
@@ -186,6 +195,10 @@ impl PosterCache {
 
     pub(crate) fn tvmaze(disk_dir: Option<PathBuf>) -> Self {
         Self::with_base("https://static.tvmaze.com/uploads/images".to_owned(), disk_dir)
+    }
+
+    pub(crate) fn tvdb(disk_dir: Option<PathBuf>) -> Self {
+        Self::with_base("https://artworks.thetvdb.com".to_owned(), disk_dir)
     }
 
     #[cfg(test)]
@@ -387,6 +400,37 @@ pub(super) async fn serve_tvmaze(
     }
 }
 
+pub(super) async fn serve_tvdb(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Path(path): Path<String>,
+) -> Response {
+    if state.validate_session(&headers).is_none() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some(content_type) = validate_nested_path(&path) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let cache_key = path.replace('/', "_");
+    match state.tvdb_posters.get_path(&path, &cache_key).await {
+        Ok(Some(bytes)) => (
+            StatusCode::OK,
+            [
+                (CONTENT_TYPE, content_type),
+                (CACHE_CONTROL, "private, max-age=31536000, immutable"),
+                (X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(err) => {
+            tracing::warn!(path = %path, error = %err, "failed to proxy tvdb poster");
+            StatusCode::BAD_GATEWAY.into_response()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -438,6 +482,13 @@ mod tests {
         }
         let too_long = format!("{}.jpg", "a".repeat(129));
         assert!(validate_filename(&too_long).is_none());
+        assert_eq!(
+            validate_nested_path("banners/v4/series/76290/posters/61f2a1.jpg"),
+            Some("image/jpeg")
+        );
+        for bad in ["../a.jpg", "/banners/a.jpg", "banners//a.jpg", "banners/a.svg"] {
+            assert!(validate_nested_path(bad).is_none(), "should reject {bad:?}");
+        }
     }
 
     #[tokio::test]

@@ -1799,6 +1799,310 @@ impl Database {
             entity_path: path_rev,
         }))
     }
+
+    async fn load_collection_item_ids(&self, collection_id: i64) -> Result<Vec<i64>> {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT media_id FROM media_collection_items WHERE collection_id = ?1 ORDER BY media_id ASC",
+        )
+        .bind(collection_id)
+        .fetch_all(&self.pool)
+        .await
+        .context("failed to load collection item IDs")
+    }
+
+    /// Lists all collections in a library ordered by title.
+    pub async fn list_collections(&self, library_slug: &str) -> Result<Vec<CollectionRecord>> {
+        let rows: Vec<CollectionRow> = sqlx::query_as(
+            "SELECT id, library_slug, kind, tmdb_id, title, overview, poster_path, monitored, created_at, updated_at
+             FROM media_collections
+             WHERE library_slug = ?1
+             ORDER BY title COLLATE NOCASE ASC, id ASC",
+        )
+        .bind(library_slug)
+        .fetch_all(&self.pool)
+        .await
+        .context("failed to list collections")?;
+
+        let mut records = Vec::with_capacity(rows.len());
+        for row in rows {
+            let item_ids = self.load_collection_item_ids(row.id).await?;
+            records.push(row.into_record(item_ids));
+        }
+        Ok(records)
+    }
+
+    /// Fetches a single collection by ID including its member `media_id`s.
+    pub async fn get_collection(&self, id: i64) -> Result<Option<CollectionRecord>> {
+        let row: Option<CollectionRow> = sqlx::query_as(
+            "SELECT id, library_slug, kind, tmdb_id, title, overview, poster_path, monitored, created_at, updated_at
+             FROM media_collections
+             WHERE id = ?1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .context("failed to fetch collection")?;
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let item_ids = self.load_collection_item_ids(row.id).await?;
+        Ok(Some(row.into_record(item_ids)))
+    }
+
+    /// Creates a new collection and attaches any initial `item_ids`.
+    pub async fn create_collection(
+        &self,
+        req: &CreateCollectionRequest,
+    ) -> Result<CollectionRecord> {
+        let title = req.title.trim();
+        anyhow::ensure!(!title.is_empty(), "collection title must not be empty");
+        let library_slug = req.library_slug.trim();
+        anyhow::ensure!(!library_slug.is_empty(), "library_slug must not be empty");
+        let kind = req.kind.trim();
+        let kind = if kind.is_empty() { "custom" } else { kind };
+        let tmdb_id = req
+            .tmdb_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let poster_path = req
+            .poster_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let now = now_iso8601();
+
+        let mut tx = self.pool.begin().await?;
+        let res = sqlx::query(
+            "INSERT INTO media_collections (library_slug, kind, tmdb_id, title, overview, poster_path, monitored, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        )
+        .bind(library_slug)
+        .bind(kind)
+        .bind(&tmdb_id)
+        .bind(title)
+        .bind(&req.overview)
+        .bind(&poster_path)
+        .bind(i64::from(req.monitored))
+        .bind(&now)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await
+        .context("failed to create collection")?;
+
+        let id = res.last_insert_rowid();
+        for &media_id in &req.item_ids {
+            sqlx::query(
+                "INSERT OR IGNORE INTO media_collection_items (collection_id, media_id, added_at)
+                 VALUES (?1, ?2, ?3)",
+            )
+            .bind(id)
+            .bind(media_id)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await
+            .context("failed to add initial collection item")?;
+        }
+        tx.commit().await?;
+
+        let item_ids = self.load_collection_item_ids(id).await?;
+        Ok(CollectionRecord {
+            id,
+            library_slug: library_slug.to_owned(),
+            kind: kind.to_owned(),
+            tmdb_id,
+            title: title.to_owned(),
+            overview: req.overview.clone(),
+            poster_path,
+            monitored: req.monitored,
+            item_ids,
+            created_at: now.clone(),
+            updated_at: now,
+        })
+    }
+
+    /// Updates editable fields of an existing collection.
+    pub async fn update_collection(
+        &self,
+        id: i64,
+        req: &UpdateCollectionRequest,
+    ) -> Result<Option<CollectionRecord>> {
+        let Some(existing) = self.get_collection(id).await? else {
+            return Ok(None);
+        };
+        let title = match &req.title {
+            Some(t) => {
+                let trimmed = t.trim();
+                anyhow::ensure!(!trimmed.is_empty(), "collection title must not be empty");
+                trimmed.to_owned()
+            }
+            None => existing.title,
+        };
+        let overview = req.overview.clone().unwrap_or(existing.overview);
+        let monitored = req.monitored.unwrap_or(existing.monitored);
+        let now = now_iso8601();
+
+        sqlx::query(
+            "UPDATE media_collections
+             SET title = ?1, overview = ?2, monitored = ?3, updated_at = ?4
+             WHERE id = ?5",
+        )
+        .bind(&title)
+        .bind(&overview)
+        .bind(i64::from(monitored))
+        .bind(&now)
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .context("failed to update collection")?;
+
+        self.get_collection(id).await
+    }
+
+    /// Deletes a collection by ID (cascading its item memberships).
+    pub async fn delete_collection(&self, id: i64) -> Result<bool> {
+        let res = sqlx::query("DELETE FROM media_collections WHERE id = ?1")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .context("failed to delete collection")?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Adds a media item to a collection (`INSERT OR IGNORE`).
+    pub async fn add_collection_item(&self, collection_id: i64, media_id: i64) -> Result<()> {
+        let now = now_iso8601();
+        sqlx::query(
+            "INSERT OR IGNORE INTO media_collection_items (collection_id, media_id, added_at)
+             VALUES (?1, ?2, ?3)",
+        )
+        .bind(collection_id)
+        .bind(media_id)
+        .bind(&now)
+        .execute(&self.pool)
+        .await
+        .context("failed to add collection item")?;
+        sqlx::query("UPDATE media_collections SET updated_at = ?1 WHERE id = ?2")
+            .bind(&now)
+            .bind(collection_id)
+            .execute(&self.pool)
+            .await
+            .context("failed to touch collection updated_at")?;
+        Ok(())
+    }
+
+    /// Removes a media item from a collection.
+    pub async fn remove_collection_item(&self, collection_id: i64, media_id: i64) -> Result<()> {
+        let now = now_iso8601();
+        sqlx::query(
+            "DELETE FROM media_collection_items WHERE collection_id = ?1 AND media_id = ?2",
+        )
+        .bind(collection_id)
+        .bind(media_id)
+        .execute(&self.pool)
+        .await
+        .context("failed to remove collection item")?;
+        sqlx::query("UPDATE media_collections SET updated_at = ?1 WHERE id = ?2")
+            .bind(&now)
+            .bind(collection_id)
+            .execute(&self.pool)
+            .await
+            .context("failed to touch collection updated_at")?;
+        Ok(())
+    }
+}
+
+fn default_collection_kind() -> String {
+    "custom".to_owned()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, FromRow)]
+struct CollectionRow {
+    id: i64,
+    library_slug: String,
+    kind: String,
+    tmdb_id: Option<String>,
+    title: String,
+    overview: String,
+    poster_path: Option<String>,
+    monitored: i64,
+    created_at: String,
+    updated_at: String,
+}
+
+impl CollectionRow {
+    fn into_record(self, item_ids: Vec<i64>) -> CollectionRecord {
+        CollectionRecord {
+            id: self.id,
+            library_slug: self.library_slug,
+            kind: self.kind,
+            tmdb_id: self.tmdb_id,
+            title: self.title,
+            overview: self.overview,
+            poster_path: self.poster_path,
+            monitored: self.monitored != 0,
+            item_ids,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        }
+    }
+}
+
+/// Persisted media collection with its member `media_items` IDs.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CollectionRecord {
+    pub id: i64,
+    pub library_slug: String,
+    pub kind: String,
+    pub tmdb_id: Option<String>,
+    pub title: String,
+    pub overview: String,
+    pub poster_path: Option<String>,
+    pub monitored: bool,
+    pub item_ids: Vec<i64>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Request payload for creating a media collection.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateCollectionRequest {
+    #[serde(default)]
+    pub library_slug: String,
+    #[serde(default = "default_collection_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub tmdb_id: Option<String>,
+    pub title: String,
+    #[serde(default)]
+    pub overview: String,
+    #[serde(default)]
+    pub poster_path: Option<String>,
+    #[serde(default = "default_true")]
+    pub monitored: bool,
+    #[serde(default)]
+    pub item_ids: Vec<i64>,
+}
+
+/// Request payload for updating a media collection.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateCollectionRequest {
+    pub title: Option<String>,
+    pub overview: Option<String>,
+    pub monitored: Option<bool>,
+}
+
+/// Request payload for adding a media item to a collection.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AddCollectionItemRequest {
+    pub media_id: i64,
 }
 
 /// Stored sidecar fetch outcome row from `sidecar_fetches`.
@@ -2049,6 +2353,114 @@ mod tests {
         assert!(db.set_managed_plugin_enabled("kino", false).await?);
         assert!(!db.set_managed_plugin_enabled("missing", false).await?);
         assert!(!db.get_managed_plugin("kino").await?.unwrap().enabled);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn media_collections_crud_membership_and_cascade_delete() -> Result<()> {
+        let db = Database::open_in_memory().await?;
+        let m1 = db
+            .insert_media_item("kino", "movie", "The Fellowship of the Ring", true, "{}")
+            .await?;
+        let m2 = db
+            .insert_media_item("kino", "movie", "The Two Towers", true, "{}")
+            .await?;
+
+        // Rejects empty title.
+        assert!(
+            db.create_collection(&CreateCollectionRequest {
+                library_slug: "movies".into(),
+                kind: "custom".into(),
+                tmdb_id: None,
+                title: "   ".into(),
+                overview: String::new(),
+                poster_path: None,
+                monitored: true,
+                item_ids: vec![],
+            })
+            .await
+            .is_err()
+        );
+
+        let created = db
+            .create_collection(&CreateCollectionRequest {
+                library_slug: "movies".into(),
+                kind: "tmdb".into(),
+                tmdb_id: Some("119".into()),
+                title: "The Lord of the Rings Collection".into(),
+                overview: "Middle-earth trilogy".into(),
+                poster_path: Some("/lotr.jpg".into()),
+                monitored: true,
+                item_ids: vec![m1.id],
+            })
+            .await?;
+        assert_eq!(created.library_slug, "movies");
+        assert_eq!(created.kind, "tmdb");
+        assert_eq!(created.tmdb_id.as_deref(), Some("119"));
+        assert_eq!(created.item_ids, vec![m1.id]);
+
+        // Duplicate (library_slug, tmdb_id) is rejected by unique index.
+        assert!(
+            db.create_collection(&CreateCollectionRequest {
+                library_slug: "movies".into(),
+                kind: "tmdb".into(),
+                tmdb_id: Some("119".into()),
+                title: "Duplicate".into(),
+                overview: String::new(),
+                poster_path: None,
+                monitored: true,
+                item_ids: vec![],
+            })
+            .await
+            .is_err()
+        );
+
+        // Add/idempotent re-add/remove membership.
+        db.add_collection_item(created.id, m2.id).await?;
+        db.add_collection_item(created.id, m2.id).await?;
+        let fetched = db.get_collection(created.id).await?.unwrap();
+        assert_eq!(fetched.item_ids, vec![m1.id, m2.id]);
+
+        db.remove_collection_item(created.id, m1.id).await?;
+        let fetched = db.get_collection(created.id).await?.unwrap();
+        assert_eq!(fetched.item_ids, vec![m2.id]);
+
+        // Deleting a media item cascades from media_collection_items.
+        assert!(db.delete_media_item(m2.id).await?);
+        let fetched = db.get_collection(created.id).await?.unwrap();
+        assert!(fetched.item_ids.is_empty());
+
+        // Update title, overview, and monitored.
+        let updated = db
+            .update_collection(
+                created.id,
+                &UpdateCollectionRequest {
+                    title: Some("LOTR Extended".into()),
+                    overview: Some("Extended editions".into()),
+                    monitored: Some(false),
+                },
+            )
+            .await?
+            .unwrap();
+        assert_eq!(updated.title, "LOTR Extended");
+        assert_eq!(updated.overview, "Extended editions");
+        assert!(!updated.monitored);
+
+        assert_eq!(db.list_collections("movies").await?.len(), 1);
+        assert!(db.list_collections("shows").await?.is_empty());
+
+        // Delete collection cascades its memberships cleanly.
+        db.add_collection_item(created.id, m1.id).await?;
+        assert!(db.delete_collection(created.id).await?);
+        assert!(!db.delete_collection(created.id).await?);
+        assert!(db.get_collection(created.id).await?.is_none());
+        let remaining: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM media_collection_items WHERE collection_id = ?1",
+        )
+        .bind(created.id)
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!(remaining, 0);
         Ok(())
     }
 }

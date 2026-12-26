@@ -457,16 +457,43 @@ pub(super) fn poster_image(properties: &str) -> Option<String> {
     poster_image_with_loading(properties, false)
 }
 
+pub(super) fn poster_src(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if let Some(path) = raw.strip_prefix("https://artworks.thetvdb.com/") {
+        posters::validate_nested_path(path)?;
+        return Some(format!("/posters/tvdb/{path}"));
+    }
+    if let Some(rest) = raw.strip_prefix("https://thetvdb.com/banners/") {
+        let path = format!("banners/{rest}");
+        posters::validate_nested_path(&path)?;
+        return Some(format!("/posters/tvdb/{path}"));
+    }
+    if let Some(path) = raw.strip_prefix("https://static.tvmaze.com/uploads/images/") {
+        posters::validate_tvmaze_path(path)?;
+        return Some(format!("/posters/tvmaze/{path}"));
+    }
+    if let Some(rest) = raw.strip_prefix("https://image.tmdb.org/t/p/") {
+        let (size, file) = rest.split_once('/')?;
+        if !size.is_empty() && size.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            posters::validate_filename(file)?;
+            return Some(format!("/posters/{file}"));
+        }
+        return None;
+    }
+    let file = raw.strip_prefix('/')?;
+    posters::validate_filename(file)?;
+    Some(format!("/posters/{file}"))
+}
+
 pub(super) fn poster_image_with_loading(properties: &str, lazy: bool) -> Option<String> {
     let props: serde_json::Value = serde_json::from_str(properties).ok()?;
-    let file = props["poster_path"].as_str()?.strip_prefix('/')?;
-    posters::validate_filename(file)?;
+    let src = poster_src(props["poster_path"].as_str()?)?;
     if lazy {
         Some(format!(
-            r#"<img src="/posters/{file}" alt="" loading="lazy" decoding="async">"#
+            r#"<img src="{src}" alt="" loading="lazy" decoding="async">"#
         ))
     } else {
-        Some(format!(r#"<img src="/posters/{file}" alt="">"#))
+        Some(format!(r#"<img src="{src}" alt="">"#))
     }
 }
 
@@ -478,7 +505,24 @@ fn poster_uses_only_tmdb_filenames() {
     let lazy = poster_image_with_loading(r#"{"poster_path":"/abc.jpg"}"#, true).unwrap();
     assert!(lazy.contains(r#"src="/posters/abc.jpg""#));
     assert!(lazy.contains(r#"loading="lazy""#));
-    for path in ["//other.org/a.jpg", "/../a.jpg", "/a.jpg?x", "/a\".jpg", ""] {
+    let tvdb = poster_image(
+        r#"{"poster_path":"https://artworks.thetvdb.com/banners/v4/series/76290/posters/61f2a1.jpg"}"#,
+    )
+    .unwrap();
+    assert!(tvdb.contains(r#"src="/posters/tvdb/banners/v4/series/76290/posters/61f2a1.jpg""#));
+    let tvmaze = poster_image(
+        r#"{"poster_path":"https://static.tvmaze.com/uploads/images/medium_portrait/1/2.jpg"}"#,
+    )
+    .unwrap();
+    assert!(tvmaze.contains(r#"src="/posters/tvmaze/medium_portrait/1/2.jpg""#));
+    for path in [
+        "//other.org/a.jpg",
+        "https://evil.example/a.jpg",
+        "/../a.jpg",
+        "/a.jpg?x",
+        "/a\".jpg",
+        "",
+    ] {
         assert!(poster_image(&serde_json::json!({"poster_path":path}).to_string()).is_none());
     }
     assert!(poster_image("{}").is_none());
